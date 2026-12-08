@@ -38,6 +38,7 @@ import {
   syncAndroidStatusBar,
   triggerNativeHaptic,
 } from '../../lib/androidBridge';
+import { handleNativeBrowserHardwareBack } from '../../lib/canvasBrowserBridge';
 import { resolveVideoProgressKey } from '../../lib/canvasHelpers';
 import { flushPendingDbWrites } from '../../lib/db';
 import { clampGeminiKeyIndex, normalizeGeminiKeys } from '../../lib/geminiEngine';
@@ -766,50 +767,64 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     return subscribeAndroidHardwareBack(() => {
-      const s = backStateRef.current;
-      const action = resolveBackButtonAction({
-        ...s,
-        sectionHistory: sectionHistoryRef.current,
-        lastBackPressAt: lastBackPressAtRef.current,
-        now: Date.now(),
-      });
-      switch (action.type) {
-        case 'close-gemini-vault':
-          setGeminiVaultOpen(false);
-          break;
-        case 'close-backup-modal':
-          setBackupModalOpen(false);
-          break;
-        case 'close-settings-modal':
-          setSettingsModalOpen(false);
-          break;
-        case 'close-pomodoro-overlay':
-          setPomodoroOverlayOpen(false);
-          break;
-        case 'close-theme-popover':
-          setThemePopoverOpen(false);
-          break;
-        case 'close-ai-drawer':
-          setAiDrawerOpen(false);
-          break;
-        case 'exit-focus-mode':
-          setSectionFocusMode(false);
-          break;
-        case 'navigate-section':
-          if (action.popHistory) {
-            sectionHistoryRef.current = sectionHistoryRef.current.slice(0, -1);
-          }
-          prevSectionRef.current = action.section;
-          setActiveSection(action.section);
-          break;
-        case 'prompt-exit':
-          lastBackPressAtRef.current = Date.now();
-          showToast('Press back again to exit BELIVER', 'info');
-          break;
-        case 'exit-app':
-          void flushPendingDbWrites().finally(() => exitAndroidApp());
-          break;
-      }
+      const runBack = async () => {
+        const s = backStateRef.current;
+        const noGlobalOverlay =
+          !s.geminiVaultOpen &&
+          !s.backupModalOpen &&
+          !s.settingsModalOpen &&
+          !s.pomodoroOverlayOpen &&
+          !s.themePopoverOpen &&
+          !s.aiDrawerOpen;
+        if (noGlobalOverlay && s.activeSection === 'canvas') {
+          const handledInBrowser = await handleNativeBrowserHardwareBack();
+          if (handledInBrowser) return;
+        }
+        const action = resolveBackButtonAction({
+          ...s,
+          sectionHistory: sectionHistoryRef.current,
+          lastBackPressAt: lastBackPressAtRef.current,
+          now: Date.now(),
+        });
+        switch (action.type) {
+          case 'close-gemini-vault':
+            setGeminiVaultOpen(false);
+            break;
+          case 'close-backup-modal':
+            setBackupModalOpen(false);
+            break;
+          case 'close-settings-modal':
+            setSettingsModalOpen(false);
+            break;
+          case 'close-pomodoro-overlay':
+            setPomodoroOverlayOpen(false);
+            break;
+          case 'close-theme-popover':
+            setThemePopoverOpen(false);
+            break;
+          case 'close-ai-drawer':
+            setAiDrawerOpen(false);
+            break;
+          case 'exit-focus-mode':
+            setSectionFocusMode(false);
+            break;
+          case 'navigate-section':
+            if (action.popHistory) {
+              sectionHistoryRef.current = sectionHistoryRef.current.slice(0, -1);
+            }
+            prevSectionRef.current = action.section;
+            setActiveSection(action.section);
+            break;
+          case 'prompt-exit':
+            lastBackPressAtRef.current = Date.now();
+            showToast('Press back again to exit BELIVER', 'info');
+            break;
+          case 'exit-app':
+            void flushPendingDbWrites().finally(() => exitAndroidApp());
+            break;
+        }
+      };
+      void runBack();
     });
   }, [
     setActiveSection,

@@ -3,6 +3,16 @@ import { useStudy } from '../../context/StudyContext';
 import type { CanvasTab } from '../../types/study';
 import { sanitizeExternalUrl, parseStudyUrl } from '../../lib/urlHelpers';
 import {
+  computeNativeWebViewRect,
+  isBrowserHomeUrl,
+} from '../../lib/canvasBrowserEngine';
+import {
+  isNativeBrowserAvailable,
+  nativeBrowserCloseTab,
+  nativeBrowserHideAll,
+  syncNativeBrowserSlot,
+} from '../../lib/canvasBrowserBridge';
+import {
   getRegisteredWebDriveSlot,
   registerWebDriveController,
   subscribeWebDriveSlots,
@@ -30,6 +40,10 @@ function SinglePersistentWebDriveHost({
     zIndex: number;
     opacity: number;
     clipPath?: string;
+    stageLeft?: number;
+    stageTop?: number;
+    stageRight?: number;
+    stageBottom?: number;
   } | null>(null);
 
   const hostRef = useRef<HTMLDivElement | null>(null);
@@ -39,17 +53,19 @@ function SinglePersistentWebDriveHost({
   const savedView = canvasWorkspace.tabViewStates?.[tab.id];
 
   const fallbackEmbedSrc = useMemo(() => {
+    if (isBrowserHomeUrl(tab.url)) return '';
     const safe = tab.url ? sanitizeExternalUrl(tab.url) : null;
     if (!safe) return '';
     return parseStudyUrl(safe)?.embedUrl || safe;
   }, [tab.url]);
 
   const effectiveEmbedSrc = slotReg?.embedSrc || fallbackEmbedSrc;
-  const effectiveTitle = slotReg?.title || tab.title || 'Google Drive Viewer';
+  const effectiveTitle = slotReg?.title || tab.title || 'Web Browser';
   const effectiveZoom = Math.max(0.4, Math.min(3.5, slotReg?.zoom ?? savedView?.docZoom ?? 1));
   const reloadNonce = slotReg?.reloadNonce ?? 0;
   const showFallback = Boolean(slotReg?.showFallback) || !effectiveEmbedSrc;
   const interactive = slotReg?.interactive ?? true;
+  const useNativeWebView = Boolean(slotReg?.useNativeWebView) && isNativeBrowserAvailable();
 
   // Register scroll controller for external page-step / pan restore commands
   useEffect(() => {
@@ -138,8 +154,16 @@ function SinglePersistentWebDriveHost({
       }
       const stageEl = reg.el.closest('[data-canvas-stage]');
       let clipPath: string | undefined;
+      let stageLeft: number | undefined;
+      let stageTop: number | undefined;
+      let stageRight: number | undefined;
+      let stageBottom: number | undefined;
       if (stageEl) {
         const sr = stageEl.getBoundingClientRect();
+        stageLeft = Math.round(sr.left);
+        stageTop = Math.round(sr.top);
+        stageRight = Math.round(sr.right);
+        stageBottom = Math.round(sr.bottom);
         if (r.right <= sr.left || r.left >= sr.right || r.bottom <= sr.top || r.top >= sr.bottom) {
           setSlotRect(null);
           return;
@@ -166,11 +190,27 @@ function SinglePersistentWebDriveHost({
           prev.height === h &&
           prev.zIndex === reg.zIndex &&
           prev.opacity === op &&
-          prev.clipPath === clipPath
+          prev.clipPath === clipPath &&
+          prev.stageLeft === stageLeft &&
+          prev.stageTop === stageTop &&
+          prev.stageRight === stageRight &&
+          prev.stageBottom === stageBottom
         ) {
           return prev;
         }
-        return { left: l, top: t, width: w, height: h, zIndex: reg.zIndex, opacity: op, clipPath };
+        return {
+          left: l,
+          top: t,
+          width: w,
+          height: h,
+          zIndex: reg.zIndex,
+          opacity: op,
+          clipPath,
+          stageLeft,
+          stageTop,
+          stageRight,
+          stageBottom,
+        };
       });
     };
 
@@ -219,9 +259,75 @@ function SinglePersistentWebDriveHost({
 
   const isVisible = Boolean(slotRect) && !showFallback;
 
+  // Synchronize native Android Chromium WebView bounds whenever running in Android APK
+  useEffect(() => {
+    if (!useNativeWebView) return;
+    if (!isVisible || !slotRect || occludedByModal || dividerDragActive || !interactive) {
+      syncNativeBrowserSlot({
+        tabId: tab.id,
+        url: effectiveEmbedSrc,
+        x: 0,
+        y: 0,
+        width: 0,
+        height: 0,
+        visible: false,
+        zIndex: slotRect?.zIndex ?? 14,
+        textZoom: Math.round(effectiveZoom * 100),
+        desktopMode: Boolean(slotReg?.desktopMode),
+      });
+      return;
+    }
+
+    const clipped = computeNativeWebViewRect({
+      slotLeft: slotRect.left,
+      slotTop: slotRect.top,
+      slotWidth: slotRect.width,
+      slotHeight: slotRect.height,
+      stageLeft: slotRect.stageLeft,
+      stageTop: slotRect.stageTop,
+      stageRight: slotRect.stageRight,
+      stageBottom: slotRect.stageBottom,
+      viewportWidth: window.innerWidth,
+      viewportHeight: window.innerHeight,
+    });
+
+    syncNativeBrowserSlot({
+      tabId: tab.id,
+      url: effectiveEmbedSrc,
+      x: clipped.x,
+      y: clipped.y,
+      width: clipped.width,
+      height: clipped.height,
+      visible: clipped.visible,
+      zIndex: slotRect.zIndex,
+      textZoom: Math.round(effectiveZoom * 100),
+      desktopMode: Boolean(slotReg?.desktopMode),
+    });
+  }, [
+    useNativeWebView,
+    tab.id,
+    effectiveEmbedSrc,
+    isVisible,
+    slotRect,
+    occludedByModal,
+    dividerDragActive,
+    interactive,
+    effectiveZoom,
+    slotReg?.desktopMode,
+  ]);
+
+  // Ensure native Android WebView is destroyed when this Canvas tab unmounts/closes
+  useEffect(() => {
+    return () => {
+      if (isNativeBrowserAvailable()) {
+        nativeBrowserCloseTab(tab.id);
+      }
+    };
+  }, [tab.id]);
+
   // Restore scroll position on initial load AND whenever returning from hidden/off-screen state
   useEffect(() => {
-    if (!isVisible || !scrollWrapRef.current) {
+    if (useNativeWebView || !isVisible || !scrollWrapRef.current) {
       wasVisibleRef.current = false;
       return;
     }
@@ -240,9 +346,18 @@ function SinglePersistentWebDriveHost({
         if (el.scrollTop === 0 && targetTop > 0) el.scrollTop = targetTop;
       });
     }
-  }, [isVisible, tab.id, effectiveEmbedSrc, slotReg?.initialScrollLeft, slotReg?.initialScrollTop, savedView?.docScrollX, savedView?.docScrollY]);
+  }, [
+    useNativeWebView,
+    isVisible,
+    tab.id,
+    effectiveEmbedSrc,
+    slotReg?.initialScrollLeft,
+    slotReg?.initialScrollTop,
+    savedView?.docScrollX,
+    savedView?.docScrollY,
+  ]);
 
-  if (!effectiveEmbedSrc) return null;
+  if (!effectiveEmbedSrc || useNativeWebView) return null;
 
   return (
     <div
@@ -354,8 +469,15 @@ export function PersistentWebDriveLayer() {
     return () => window.removeEventListener('canvas:divider-drag', onDragState);
   }, []);
 
+  // Immediately hide all native Android WebViews whenever any BELIVER overlay/modal/drawer opens or section switches
+  useEffect(() => {
+    if ((occluded || dividerDragActive) && isNativeBrowserAvailable()) {
+      nativeBrowserHideAll();
+    }
+  }, [occluded, dividerDragActive]);
+
   const webTabs = useMemo(
-    () => canvasWorkspace.tabs.filter((t) => t.kind === 'web' && Boolean(t.url)),
+    () => canvasWorkspace.tabs.filter((t) => t.kind === 'web' && Boolean(t.url) && !isBrowserHomeUrl(t.url)),
     [canvasWorkspace.tabs]
   );
 

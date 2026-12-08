@@ -310,11 +310,19 @@ export interface WebHistorySnapshot {
   currentUrl: string;
 }
 
+const BROWSER_HOME_URL = 'beliver://browser-home';
+
+function sanitizeWebHistoryUrl(raw?: string): string {
+  const trimmed = (raw || '').trim();
+  if (trimmed === BROWSER_HOME_URL) return BROWSER_HOME_URL;
+  return sanitizeExternalUrl(trimmed) || '';
+}
+
 export function initWebHistoryState(
   initialUrl?: string,
   viewState?: Partial<CanvasTabViewState>
 ): WebHistorySnapshot {
-  const safeInit = initialUrl ? sanitizeExternalUrl(initialUrl) || '' : '';
+  const safeInit = initialUrl ? sanitizeWebHistoryUrl(initialUrl) : '';
   const stored = Array.isArray(viewState?.webHistory)
     ? viewState!.webHistory.filter((u): u is string => typeof u === 'string' && u.length > 0)
     : [];
@@ -340,10 +348,13 @@ export function pushWebHistoryEntry(
   snapshot: WebHistorySnapshot,
   nextRawUrl: string
 ): WebHistorySnapshot {
-  const nextSafe = sanitizeExternalUrl(nextRawUrl);
+  const nextSafe = sanitizeWebHistoryUrl(nextRawUrl);
   if (!nextSafe) return snapshot;
 
-  if (snapshot.currentUrl && normalizeResourceUrlKey(snapshot.currentUrl) === normalizeResourceUrlKey(nextSafe) && snapshot.currentUrl === nextSafe) {
+  if (
+    snapshot.currentUrl &&
+    snapshot.currentUrl === nextSafe
+  ) {
     return snapshot;
   }
 

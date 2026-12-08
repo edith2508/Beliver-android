@@ -1,0 +1,219 @@
+import { registerPlugin, type PluginListenerHandle } from '@capacitor/core';
+import { isNativeAndroid } from './androidBridge';
+import { isSafeHttpUrl } from './canvasBrowserEngine';
+
+export interface NativeBrowserStateEvent {
+  tabId: string;
+  url: string;
+  title: string;
+  canGoBack: boolean;
+  canGoForward: boolean;
+  loading: boolean;
+  progress: number;
+  isSecure: boolean;
+  desktopMode: boolean;
+  error?: string;
+}
+
+export interface NativeBrowserDownloadEvent {
+  tabId: string;
+  url: string;
+  filename: string;
+  started: boolean;
+}
+
+interface BeliverBrowserPluginInterface {
+  syncSlot(options: {
+    tabId: string;
+    url?: string;
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+    visible: boolean;
+    zIndex?: number;
+    textZoom?: number;
+    desktopMode?: boolean;
+  }): Promise<void>;
+  loadUrl(options: { tabId: string; url: string }): Promise<void>;
+  goBack(options: { tabId: string }): Promise<{ stepped: boolean }>;
+  goForward(options: { tabId: string }): Promise<{ stepped: boolean }>;
+  reload(options: { tabId: string }): Promise<void>;
+  stopLoading(options: { tabId: string }): Promise<void>;
+  setDesktopMode(options: { tabId: string; enabled: boolean }): Promise<void>;
+  findInPage(options: { tabId: string; query: string }): Promise<void>;
+  findNext(options: { tabId: string; forward: boolean }): Promise<void>;
+  closeTab(options: { tabId: string }): Promise<void>;
+  hideAll(): Promise<void>;
+  handleHardwareBack(): Promise<{ handled: boolean }>;
+  openExternalBrowser(options: { url: string }): Promise<void>;
+  addListener(
+    eventName: 'browserState',
+    listenerFunc: (event: NativeBrowserStateEvent) => void
+  ): Promise<PluginListenerHandle>;
+  addListener(
+    eventName: 'browserDownload',
+    listenerFunc: (event: NativeBrowserDownloadEvent) => void
+  ): Promise<PluginListenerHandle>;
+}
+
+const BeliverBrowser = registerPlugin<BeliverBrowserPluginInterface>('BeliverBrowser');
+
+export function isNativeBrowserAvailable(): boolean {
+  return isNativeAndroid();
+}
+
+export function syncNativeBrowserSlot(options: {
+  tabId: string;
+  url?: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  visible: boolean;
+  zIndex?: number;
+  textZoom?: number;
+  desktopMode?: boolean;
+}): void {
+  if (!isNativeBrowserAvailable()) return;
+  const safeUrl = options.url && isSafeHttpUrl(options.url) ? options.url : undefined;
+  void BeliverBrowser.syncSlot({
+    ...options,
+    url: safeUrl,
+  }).catch(() => {
+    // Ignore transient native bridge errors during rapid resize
+  });
+}
+
+export async function nativeBrowserLoadUrl(tabId: string, url: string): Promise<boolean> {
+  if (!isNativeBrowserAvailable() || !isSafeHttpUrl(url)) return false;
+  try {
+    await BeliverBrowser.loadUrl({ tabId, url });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function nativeBrowserGoBack(tabId: string): Promise<boolean> {
+  if (!isNativeBrowserAvailable()) return false;
+  try {
+    const res = await BeliverBrowser.goBack({ tabId });
+    return Boolean(res?.stepped);
+  } catch {
+    return false;
+  }
+}
+
+export async function nativeBrowserGoForward(tabId: string): Promise<boolean> {
+  if (!isNativeBrowserAvailable()) return false;
+  try {
+    const res = await BeliverBrowser.goForward({ tabId });
+    return Boolean(res?.stepped);
+  } catch {
+    return false;
+  }
+}
+
+export function nativeBrowserReload(tabId: string): void {
+  if (!isNativeBrowserAvailable()) return;
+  void BeliverBrowser.reload({ tabId }).catch(() => {});
+}
+
+export function nativeBrowserStop(tabId: string): void {
+  if (!isNativeBrowserAvailable()) return;
+  void BeliverBrowser.stopLoading({ tabId }).catch(() => {});
+}
+
+export function nativeBrowserSetDesktopMode(tabId: string, enabled: boolean): void {
+  if (!isNativeBrowserAvailable()) return;
+  void BeliverBrowser.setDesktopMode({ tabId, enabled }).catch(() => {});
+}
+
+export function nativeBrowserFindInPage(tabId: string, query: string): void {
+  if (!isNativeBrowserAvailable()) return;
+  void BeliverBrowser.findInPage({ tabId, query }).catch(() => {});
+}
+
+export function nativeBrowserFindNext(tabId: string, forward: boolean): void {
+  if (!isNativeBrowserAvailable()) return;
+  void BeliverBrowser.findNext({ tabId, forward }).catch(() => {});
+}
+
+export function nativeBrowserCloseTab(tabId: string): void {
+  if (!isNativeBrowserAvailable()) return;
+  void BeliverBrowser.closeTab({ tabId }).catch(() => {});
+}
+
+export function nativeBrowserHideAll(): void {
+  if (!isNativeBrowserAvailable()) return;
+  void BeliverBrowser.hideAll().catch(() => {});
+}
+
+export async function handleNativeBrowserHardwareBack(): Promise<boolean> {
+  if (!isNativeBrowserAvailable()) return false;
+  try {
+    const res = await BeliverBrowser.handleHardwareBack();
+    return Boolean(res?.handled);
+  } catch {
+    return false;
+  }
+}
+
+export async function openInExternalAndroidBrowser(url: string): Promise<boolean> {
+  if (!isNativeBrowserAvailable() || !isSafeHttpUrl(url)) return false;
+  try {
+    await BeliverBrowser.openExternalBrowser({ url });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function subscribeNativeBrowserState(
+  listener: (event: NativeBrowserStateEvent) => void
+): () => void {
+  if (!isNativeBrowserAvailable()) return () => {};
+  let handle: PluginListenerHandle | null = null;
+  let disposed = false;
+
+  void BeliverBrowser.addListener('browserState', listener).then((h) => {
+    if (disposed) {
+      void h.remove();
+    } else {
+      handle = h;
+    }
+  });
+
+  return () => {
+    disposed = true;
+    if (handle) {
+      void handle.remove();
+      handle = null;
+    }
+  };
+}
+
+export function subscribeNativeBrowserDownload(
+  listener: (event: NativeBrowserDownloadEvent) => void
+): () => void {
+  if (!isNativeBrowserAvailable()) return () => {};
+  let handle: PluginListenerHandle | null = null;
+  let disposed = false;
+
+  void BeliverBrowser.addListener('browserDownload', listener).then((h) => {
+    if (disposed) {
+      void h.remove();
+    } else {
+      handle = h;
+    }
+  });
+
+  return () => {
+    disposed = true;
+    if (handle) {
+      void handle.remove();
+      handle = null;
+    }
+  };
+}

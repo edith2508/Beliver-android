@@ -6,8 +6,10 @@ import {
   Bookmark,
   BookmarkCheck,
   Camera,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
+  ChevronUp,
   ClipboardPaste,
   Clock,
   ExternalLink,
@@ -19,14 +21,19 @@ import {
   Hand,
   HardDrive,
   Highlighter,
+  Home,
   Link2,
+  Lock,
+  Monitor,
   MousePointerClick,
   PenTool,
   Plus,
   Quote,
   RotateCw,
+  Search,
   Send,
   Sliders,
+  Smartphone,
   Square,
   Star,
   StickyNote,
@@ -46,6 +53,35 @@ import {
   resolveVideoProgressKey,
 } from '../../lib/canvasHelpers';
 import { computeAnchoredZoomScroll } from '../../lib/canvasWindowManager';
+import {
+  BROWSER_HOME_SENTINEL,
+  BROWSER_SEARCH_ENGINES,
+  formatBrowserTabTitle,
+  isBrowserHomeUrl,
+  isGoogleAuthUrl,
+  readBrowserBookmarks,
+  readPreferredSearchEngine,
+  resolveBrowserInputToUrl,
+  toggleBrowserBookmarkList,
+  writeBrowserBookmarks,
+  writePreferredSearchEngine,
+  type BrowserBookmark,
+  type BrowserSearchEngineId,
+} from '../../lib/canvasBrowserEngine';
+import {
+  isNativeBrowserAvailable,
+  nativeBrowserFindInPage,
+  nativeBrowserFindNext,
+  nativeBrowserGoBack,
+  nativeBrowserGoForward,
+  nativeBrowserLoadUrl,
+  nativeBrowserReload,
+  nativeBrowserSetDesktopMode,
+  nativeBrowserStop,
+  openInExternalAndroidBrowser,
+  subscribeNativeBrowserDownload,
+  subscribeNativeBrowserState,
+} from '../../lib/canvasBrowserBridge';
 import {
   buildCrossResourceRelationships,
   canStepWebHistory,
@@ -67,6 +103,7 @@ import {
 } from '../../lib/urlHelpers';
 import type { CanvasTab, PdfHighlightAnnotation, StudyResource } from '../../types/study';
 import { NoteTtsControlBar } from '../notes/NoteTtsControlBar';
+import { CanvasBrowserHome } from './CanvasBrowserHome';
 import { CanvasDocPane } from './CanvasDocPane';
 import {
   getWebDriveController,
@@ -1177,8 +1214,35 @@ export function CanvasWebBrowserPane({
     [tab.url, savedView]
   );
 
+  const isNativeAndroidBrowser = isNativeBrowserAvailable();
+  const [searchEngine, setSearchEngine] = useState<BrowserSearchEngineId>(() =>
+    readPreferredSearchEngine()
+  );
+  const [browserBookmarks, setBrowserBookmarks] = useState<BrowserBookmark[]>(() =>
+    readBrowserBookmarks()
+  );
+  const [desktopMode, setDesktopMode] = useState(false);
+  const [findOpen, setFindOpen] = useState(false);
+  const [findQuery, setFindQuery] = useState('');
+  const [nativeState, setNativeState] = useState<{
+    canGoBack: boolean;
+    canGoForward: boolean;
+    loading: boolean;
+    progress: number;
+    isSecure: boolean;
+    error?: string;
+  }>({
+    canGoBack: false,
+    canGoForward: false,
+    loading: false,
+    progress: 0,
+    isSecure: true,
+  });
+
   const [historySnap, setHistorySnap] = useState<WebHistorySnapshot>(initialSnapshot);
-  const [addressDraft, setAddressDraft] = useState(initialSnapshot.currentUrl);
+  const [addressDraft, setAddressDraft] = useState(() =>
+    isBrowserHomeUrl(initialSnapshot.currentUrl) ? '' : initialSnapshot.currentUrl
+  );
   const [addressExpanded, setAddressExpanded] = useState(false);
   const [reloadNonce, setReloadNonce] = useState(0);
   const [iframeLoading, setIframeLoading] = useState(false);
@@ -1219,7 +1283,11 @@ export function CanvasWebBrowserPane({
   const lastTapRef = useRef<{ time: number; x: number; y: number } | null>(null);
 
   const currentUrl = historySnap.currentUrl || tab.url || '';
-  const safeUrl = useMemo(() => (currentUrl ? sanitizeExternalUrl(currentUrl) : null), [currentUrl]);
+  const isHomeView = isBrowserHomeUrl(currentUrl);
+  const safeUrl = useMemo(
+    () => (!isHomeView && currentUrl ? sanitizeExternalUrl(currentUrl) : null),
+    [currentUrl, isHomeView]
+  );
   const parsed = useMemo(() => (safeUrl ? parseStudyUrl(safeUrl) : null), [safeUrl]);
   const driveInfo = useMemo(() => classifyDriveUrl(safeUrl || ''), [safeUrl]);
   const driveDocAnnotStorageKey = `${DRIVE_DOC_ANNOT_KEY_PREFIX}${tab.id}:${safeUrl || 'blank'}`;
@@ -1228,6 +1296,38 @@ export function CanvasWebBrowserPane({
     setForceInteractiveFrame(false);
     setDriveDocAnnots(readDriveDocAnnots(driveDocAnnotStorageKey));
   }, [driveDocAnnotStorageKey]);
+
+  // Subscribe to live native Android WebView navigation, progress, and downloads
+  useEffect(() => {
+    if (!isNativeAndroidBrowser) return;
+    const unsubState = subscribeNativeBrowserState((ev) => {
+      if (ev.tabId !== tab.id) return;
+      setNativeState({
+        canGoBack: Boolean(ev.canGoBack),
+        canGoForward: Boolean(ev.canGoForward),
+        loading: Boolean(ev.loading),
+        progress: typeof ev.progress === 'number' ? ev.progress : 0,
+        isSecure: Boolean(ev.isSecure),
+        error: ev.error,
+      });
+      setIframeLoading(Boolean(ev.loading));
+      if (ev.url && !isBrowserHomeUrl(ev.url)) {
+        setAddressDraft(ev.url);
+        updateCanvasTabMeta(tab.id, {
+          url: ev.url,
+          title: formatBrowserTabTitle(ev.title, ev.url),
+        });
+      }
+    });
+    const unsubDownload = subscribeNativeBrowserDownload((ev) => {
+      if (ev.tabId !== tab.id) return;
+      showToast(`Downloading "${ev.filename}" to Android Downloads`, 'success');
+    });
+    return () => {
+      unsubState();
+      unsubDownload();
+    };
+  }, [isNativeAndroidBrowser, tab.id, updateCanvasTabMeta, showToast]);
 
   // Proxy public Google Drive Docs/PDFs/Slides/Images through /api/drive/proxy so they adopt CanvasDocPane natively
   useEffect(() => {
@@ -1324,12 +1424,12 @@ export function CanvasWebBrowserPane({
   useEffect(() => {
     const nextSnap = initWebHistoryState(tab.url, savedView);
     setHistorySnap(nextSnap);
-    setAddressDraft(nextSnap.currentUrl);
+    setAddressDraft(isBrowserHomeUrl(nextSnap.currentUrl) ? '' : nextSnap.currentUrl);
   }, [tab.id, tab.url, savedView]);
 
   useEffect(() => {
-    setGestureMode(driveInfo.isDocumentLike ? 'gesture' : 'interact');
-  }, [tab.id, driveInfo.isDocumentLike]);
+    setGestureMode(driveInfo.isDocumentLike && !isNativeAndroidBrowser ? 'gesture' : 'interact');
+  }, [tab.id, driveInfo.isDocumentLike, isNativeAndroidBrowser]);
 
   useEffect(() => {
     return () => {
@@ -1406,12 +1506,18 @@ export function CanvasWebBrowserPane({
   );
 
   const showFallback =
-    !safeUrl ||
-    sessionMode === 'external' ||
-    iframeError ||
-    (isBlockedHost && !forceEmbed && parsed?.kind !== 'drive');
+    !isHomeView &&
+    (!safeUrl ||
+      sessionMode === 'external' ||
+      (!isNativeAndroidBrowser &&
+        (iframeError || (isBlockedHost && !forceEmbed && parsed?.kind !== 'drive'))));
 
-  const embedSrc = parsed?.embedUrl || safeUrl || '';
+  const useNativeWebView =
+    isNativeAndroidBrowser && !isHomeView && !showFallback && Boolean(safeUrl);
+
+  const embedSrc = isNativeAndroidBrowser
+    ? safeUrl || ''
+    : parsed?.embedUrl || safeUrl || '';
 
   // Persist scroll positions from PersistentWebDriveLayer
   const handlePersistScroll = useCallback(
@@ -1500,9 +1606,9 @@ export function CanvasWebBrowserPane({
     driveDocAnnots,
   ]);
 
-  // Bind this pane's slot rectangle into the global PersistentWebDriveLayer so iframe never unmounts or reloads
+  // Bind this pane's slot rectangle into the global PersistentWebDriveLayer so iframe / native WebView never unmounts or reloads
   useEffect(() => {
-    if (parsed?.kind === 'youtube' || shouldAdoptDocViewer) {
+    if (isHomeView || parsed?.kind === 'youtube' || shouldAdoptDocViewer) {
       registerWebDriveSlot(tab.id, null);
       return;
     }
@@ -1516,11 +1622,13 @@ export function CanvasWebBrowserPane({
       zIndex: slotZIndex,
       opacity: slotOpacity,
       embedSrc,
-      title: tab.title || parsed?.displayHost || 'Google Drive Viewer',
+      title: tab.title || parsed?.displayHost || 'Web Browser',
       zoom,
       reloadNonce,
       showFallback,
       interactive: effectiveInteractiveFrame,
+      useNativeWebView,
+      desktopMode,
       onLoad: handleSlotLoad,
       onError: handleSlotError,
       onScrollPersist: handlePersistScroll,
@@ -1532,6 +1640,7 @@ export function CanvasWebBrowserPane({
       registerWebDriveSlot(tab.id, null);
     };
   }, [
+    isHomeView,
     tab.id,
     tab.title,
     parsed?.kind,
@@ -1544,6 +1653,8 @@ export function CanvasWebBrowserPane({
     reloadNonce,
     showFallback,
     effectiveInteractiveFrame,
+    useNativeWebView,
+    desktopMode,
     handleSlotLoad,
     handleSlotError,
     handlePersistScroll,
@@ -1650,7 +1761,8 @@ export function CanvasWebBrowserPane({
 
   const commitHistorySnapshot = (nextSnap: WebHistorySnapshot, explicitTitle?: string) => {
     setHistorySnap(nextSnap);
-    setAddressDraft(nextSnap.currentUrl);
+    const nextIsHome = isBrowserHomeUrl(nextSnap.currentUrl);
+    setAddressDraft(nextIsHome ? '' : nextSnap.currentUrl);
     setIframeError(false);
     setForceEmbed(false);
     setSessionMode('auto');
@@ -1661,20 +1773,29 @@ export function CanvasWebBrowserPane({
       docScrollX: 0,
       docScrollY: 0,
     });
-    const parsedNext = parseStudyUrl(nextSnap.currentUrl);
+    const parsedNext = nextIsHome ? null : parseStudyUrl(nextSnap.currentUrl);
     updateCanvasTabMeta(tab.id, {
       url: nextSnap.currentUrl,
-      title: explicitTitle || parsedNext?.displayHost || tab.title,
+      title: nextIsHome
+        ? 'Web Browser'
+        : explicitTitle || parsedNext?.displayHost || formatBrowserTabTitle('', nextSnap.currentUrl),
     });
-    if (parsedNext && parsedNext.kind !== 'youtube' && !isKnownIframeBlockedHost(nextSnap.currentUrl)) {
+    if (nextIsHome) {
+      setIframeLoading(false);
+      return;
+    }
+    if (isNativeAndroidBrowser) {
+      setIframeLoading(true);
+      void nativeBrowserLoadUrl(tab.id, nextSnap.currentUrl);
+    } else if (parsedNext && parsedNext.kind !== 'youtube' && !isKnownIframeBlockedHost(nextSnap.currentUrl)) {
       setIframeLoading(true);
     } else {
       setIframeLoading(false);
     }
   };
 
-  // Switch cleanly to full persistent YouTube pane if user navigated into a YouTube URL
-  if (parsed?.kind === 'youtube') {
+  // Switch cleanly to full persistent YouTube pane if user navigated into a YouTube watch/embed URL
+  if (!isNativeAndroidBrowser && parsed?.kind === 'youtube') {
     return (
       <CanvasYoutubePane
         tab={{ ...tab, url: currentUrl }}
@@ -1684,34 +1805,116 @@ export function CanvasWebBrowserPane({
     );
   }
 
-  const { canBack, canForward } = canStepWebHistory(historySnap);
+  const historyCanStep = canStepWebHistory(historySnap);
+  const canBack = isNativeAndroidBrowser
+    ? nativeState.canGoBack || historyCanStep.canBack || !isHomeView
+    : historyCanStep.canBack || !isHomeView;
+  const canForward = isNativeAndroidBrowser
+    ? nativeState.canGoForward || historyCanStep.canForward
+    : historyCanStep.canForward;
 
-  const handleNavigateSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    const candidate = parseLaunchpadUrl(addressDraft) || parseStudyUrl(addressDraft);
-    if (!candidate) {
-      showToast('Enter a valid website, Google Drive, or institutional URL', 'error');
+  const isCurrentBookmarked = safeUrl
+    ? browserBookmarks.some((b) => b.url.replace(/\/+$/, '') === safeUrl.replace(/\/+$/, ''))
+    : false;
+
+  const handleChangeSearchEngine = (engine: BrowserSearchEngineId) => {
+    setSearchEngine(engine);
+    writePreferredSearchEngine(engine);
+  };
+
+  const navigateBrowserInput = (rawInput: string) => {
+    const resolved = resolveBrowserInputToUrl(rawInput, searchEngine);
+    if (!resolved) {
+      showToast('Enter a valid website URL or search keywords', 'error');
       return;
     }
-    const nextSnap = pushWebHistoryEntry(historySnap, candidate.safeUrl);
-    commitHistorySnapshot(nextSnap, candidate.displayHost);
+    const nextSnap = pushWebHistoryEntry(historySnap, resolved.url);
+    commitHistorySnapshot(nextSnap, resolved.displayLabel);
     setAddressExpanded(false);
   };
 
+  const handleNavigateSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleaned = addressDraft.trim();
+    if (!cleaned) {
+      handleGoHome();
+      return;
+    }
+    navigateBrowserInput(cleaned);
+  };
+
+  const handleGoHome = () => {
+    setFindOpen(false);
+    setFindQuery('');
+    const nextSnap = pushWebHistoryEntry(historySnap, BROWSER_HOME_SENTINEL);
+    commitHistorySnapshot(nextSnap, 'Web Browser');
+  };
+
   const handleStepBack = () => {
+    if (isNativeAndroidBrowser && nativeState.canGoBack) {
+      void nativeBrowserGoBack(tab.id);
+      return;
+    }
     const prevSnap = stepWebHistoryBack(historySnap);
-    if (prevSnap !== historySnap) commitHistorySnapshot(prevSnap);
+    if (prevSnap !== historySnap) {
+      commitHistorySnapshot(prevSnap);
+    } else if (!isHomeView) {
+      handleGoHome();
+    }
   };
 
   const handleStepForward = () => {
+    if (isNativeAndroidBrowser && nativeState.canGoForward) {
+      void nativeBrowserGoForward(tab.id);
+      return;
+    }
     const nextSnap = stepWebHistoryForward(historySnap);
     if (nextSnap !== historySnap) commitHistorySnapshot(nextSnap);
   };
 
   const handleReload = () => {
+    if (isHomeView) return;
+    if (isNativeAndroidBrowser) {
+      if (nativeState.loading) {
+        nativeBrowserStop(tab.id);
+      } else {
+        setIframeLoading(true);
+        nativeBrowserReload(tab.id);
+      }
+      return;
+    }
     setIframeError(false);
     setIframeLoading(true);
     setReloadNonce((n) => n + 1);
+  };
+
+  const handleToggleDesktopMode = () => {
+    const next = !desktopMode;
+    setDesktopMode(next);
+    if (isNativeAndroidBrowser) {
+      nativeBrowserSetDesktopMode(tab.id, next);
+    }
+    showToast(next ? 'Switched to Desktop site view' : 'Switched to Mobile site view', 'info');
+  };
+
+  const handleToggleBrowserBookmark = () => {
+    if (!safeUrl) return;
+    const { bookmarks: nextList, added } = toggleBrowserBookmarkList(browserBookmarks, {
+      url: safeUrl,
+      title: tab.title || parsed?.displayHost || safeUrl,
+    });
+    setBrowserBookmarks(nextList);
+    writeBrowserBookmarks(nextList);
+    showToast(added ? 'Bookmarked in Study Browser' : 'Removed from Study Browser bookmarks', 'info');
+  };
+
+  const handleRemoveBrowserBookmarkByUrl = (targetUrl: string) => {
+    const { bookmarks: nextList } = toggleBrowserBookmarkList(browserBookmarks, {
+      url: targetUrl,
+      title: '',
+    });
+    setBrowserBookmarks(nextList);
+    writeBrowserBookmarks(nextList);
   };
 
   const handleSaveToLibrary = () => {
@@ -2107,18 +2310,18 @@ export function CanvasWebBrowserPane({
           <button
             type="button"
             onClick={() => isDocLikeDrive && setAddressExpanded((v) => !v)}
-            title={isDocLikeDrive ? 'Toggle Drive URL bar' : driveInfo.displayLabel}
+            title={isDocLikeDrive ? 'Toggle Drive URL bar' : isHomeView ? 'Study Browser Home' : driveInfo.displayLabel}
             className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md border border-[var(--theme-border)] bg-[var(--theme-bg-surface)] text-[11px] font-bold cursor-pointer shrink-0 whitespace-nowrap"
           >
             {driveInfo.isDrive ? (
               <HardDrive className="w-3.5 h-3.5 text-sky-500 shrink-0" />
             ) : (
-              <Globe className="w-3.5 h-3.5 text-[var(--theme-accent)] shrink-0" />
+              <Globe className="w-3.5 h-3.5 text-cyan-500 shrink-0" />
             )}
-            <span>{driveInfo.displayLabel}</span>
+            <span>{isHomeView ? 'Browser' : driveInfo.displayLabel}</span>
           </button>
 
-          {/* Back / Forward / Reload */}
+          {/* Back / Forward / Reload / Home */}
           <div className="inline-flex items-center gap-0.5 shrink-0">
             <button
               type="button"
@@ -2142,12 +2345,31 @@ export function CanvasWebBrowserPane({
             </button>
             <button
               type="button"
-              aria-label="Reload page"
+              aria-label={isNativeAndroidBrowser && nativeState.loading ? 'Stop loading' : 'Reload page'}
+              disabled={isHomeView}
               onClick={handleReload}
-              className="p-1.5 rounded-md border border-[var(--theme-border)] bg-[var(--theme-bg-surface)] hover:border-[var(--theme-border-strong)] cursor-pointer"
-              title="Reload Drive frame"
+              className="p-1.5 rounded-md border border-[var(--theme-border)] bg-[var(--theme-bg-surface)] disabled:opacity-35 hover:border-[var(--theme-border-strong)] cursor-pointer disabled:cursor-default"
+              title={isNativeAndroidBrowser && nativeState.loading ? 'Stop loading' : 'Reload page'}
             >
-              <RotateCw className={`w-3.5 h-3.5 ${iframeLoading ? 'animate-spin text-[var(--theme-accent)]' : ''}`} />
+              {isNativeAndroidBrowser && nativeState.loading ? (
+                <X className="w-3.5 h-3.5 text-rose-500" />
+              ) : (
+                <RotateCw className={`w-3.5 h-3.5 ${iframeLoading ? 'animate-spin text-[var(--theme-accent)]' : ''}`} />
+              )}
+            </button>
+            <button
+              type="button"
+              aria-label="Browser home speed dial"
+              data-testid={`browser-home-btn-${tab.id}`}
+              onClick={handleGoHome}
+              className={`p-1.5 rounded-md border cursor-pointer ${
+                isHomeView
+                  ? 'border-[var(--theme-accent)] bg-[var(--theme-accent)]/12 text-[var(--theme-accent)]'
+                  : 'border-[var(--theme-border)] bg-[var(--theme-bg-surface)] hover:border-[var(--theme-border-strong)]'
+              }`}
+              title="Browser Home & Quick Shortcuts"
+            >
+              <Home className="w-3.5 h-3.5" />
             </button>
           </div>
 
@@ -2177,7 +2399,8 @@ export function CanvasWebBrowserPane({
             </div>
           )}
 
-          {/* Unified Scrollbar Zoom Slider */}
+          {/* Unified Scrollbar Zoom Slider (for Google Drive & document frames) */}
+          {!isHomeView && driveInfo.isDrive && (
           <div className="inline-flex items-center gap-1 text-xs border border-[var(--theme-border)] rounded-lg px-2 py-0.5 bg-[var(--theme-bg-surface)] shrink-0">
             <button
               type="button"
@@ -2217,11 +2440,12 @@ export function CanvasWebBrowserPane({
               <ZoomIn className="w-3.5 h-3.5" />
             </button>
           </div>
+          )}
         </div>
 
         {/* Right Controls: Flip/Interact mode, Tools Toggle, Move to Note, Save, Cite, Open */}
         <div className="flex items-center gap-1 flex-nowrap shrink-0">
-          {!showFallback && (
+          {!showFallback && !isHomeView && !useNativeWebView && driveInfo.isDrive && (
             <div className="inline-flex p-0.5 rounded-lg bg-[var(--theme-bg-surface)] border border-[var(--theme-border)] shrink-0">
               <button
                 type="button"
@@ -2275,7 +2499,7 @@ export function CanvasWebBrowserPane({
           </button>
 
           {/* Temporary PDF Annotation Tools Toggle */}
-          {!showFallback && (
+          {!showFallback && !isHomeView && !useNativeWebView && driveInfo.isDrive && (
             <button
               type="button"
               data-testid={`drive-tools-toggle-${tab.id}`}
@@ -2307,12 +2531,77 @@ export function CanvasWebBrowserPane({
             <span>Move to Note</span>
           </button>
 
+          {/* Desktop / Mobile Site Mode Toggle & Find-in-Page for Web Browser */}
+          {!isHomeView && !driveInfo.isDrive && (
+            <>
+              <button
+                type="button"
+                aria-label={desktopMode ? 'Switch to mobile site' : 'Switch to desktop site'}
+                data-testid={`browser-desktop-toggle-${tab.id}`}
+                onClick={handleToggleDesktopMode}
+                className={`inline-flex items-center gap-1 px-2 py-1 rounded-md border text-[11px] font-semibold cursor-pointer whitespace-nowrap shrink-0 ${
+                  desktopMode
+                    ? 'bg-indigo-600 text-white border-indigo-600'
+                    : 'border-[var(--theme-border)] bg-[var(--theme-bg-surface)] text-[var(--theme-text-secondary)] hover:border-[var(--theme-accent)]'
+                }`}
+                title={desktopMode ? 'Desktop Site ON (tap for Mobile)' : 'Mobile Site (tap for Desktop)'}
+              >
+                {desktopMode ? (
+                  <Monitor className="w-3 h-3 shrink-0" />
+                ) : (
+                  <Smartphone className="w-3 h-3 shrink-0" />
+                )}
+                <span>{desktopMode ? 'Desktop' : 'Mobile'}</span>
+              </button>
+
+              {isNativeAndroidBrowser && (
+                <button
+                  type="button"
+                  aria-label="Find in page"
+                  onClick={() => {
+                    const next = !findOpen;
+                    setFindOpen(next);
+                    if (!next) {
+                      setFindQuery('');
+                      nativeBrowserFindInPage(tab.id, '');
+                    }
+                  }}
+                  className={`p-1.5 rounded-md border cursor-pointer shrink-0 ${
+                    findOpen
+                      ? 'bg-indigo-600 text-white border-indigo-600'
+                      : 'border-[var(--theme-border)] bg-[var(--theme-bg-surface)] text-[var(--theme-text-secondary)] hover:border-[var(--theme-accent)]'
+                  }`}
+                  title="Find text on page"
+                >
+                  <Search className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </>
+          )}
+
+          {safeUrl && (
+            <button
+              type="button"
+              onClick={handleToggleBrowserBookmark}
+              data-testid={`browser-bookmark-btn-${tab.id}`}
+              aria-label={isCurrentBookmarked ? 'Remove browser bookmark' : 'Bookmark page in browser'}
+              title={isCurrentBookmarked ? 'Bookmarked in Study Browser' : 'Bookmark in Study Browser'}
+              className={`p-1.5 rounded-md border border-[var(--theme-border)] bg-[var(--theme-bg-surface)] cursor-pointer shrink-0 ${
+                isCurrentBookmarked
+                  ? 'text-amber-500 border-amber-400/50'
+                  : 'text-[var(--theme-text-muted)] hover:text-[var(--theme-text-primary)]'
+              }`}
+            >
+              <Bookmark className={`w-3.5 h-3.5 ${isCurrentBookmarked ? 'fill-amber-400' : ''}`} />
+            </button>
+          )}
+
           {safeUrl && (
             <button
               type="button"
               onClick={handleTogglePinBookmark}
-              aria-label={matchedResource?.pinned ? 'Remove bookmark star' : 'Bookmark URL'}
-              title={matchedResource?.pinned ? 'Starred in Library' : 'Star / Bookmark to Library'}
+              aria-label={matchedResource?.pinned ? 'Remove library star' : 'Pin in Resource Library'}
+              title={matchedResource?.pinned ? 'Starred in Library' : 'Star / Pin to Resource Library'}
               className={`p-1.5 rounded-md border border-[var(--theme-border)] bg-[var(--theme-bg-surface)] cursor-pointer shrink-0 ${
                 matchedResource?.pinned ? 'text-amber-500 border-amber-400/50' : 'text-[var(--theme-text-muted)] hover:text-[var(--theme-text-primary)]'
               }`}
@@ -2477,28 +2766,124 @@ export function CanvasWebBrowserPane({
         </div>
       )}
 
-      {/* Collapsible Address Bar (always shown for Folders/Sheets/Forms/Web; toggleable for Docs) */}
+      {/* Smart Omni-Bar: Accepts any Website URL or Web Search Query */}
       {showAddressBar && (
         <form
           onSubmit={handleNavigateSubmit}
           className="px-2 py-1.5 border-b border-[var(--theme-border)] bg-[var(--theme-bg-surface)] flex items-center gap-1.5 shrink-0"
         >
-          <input
-            type="text"
-            aria-label="Browser address bar"
-            data-testid={`web-address-input-${tab.id}`}
-            value={addressDraft}
-            onChange={(e) => setAddressDraft(e.target.value)}
-            placeholder="Enter website, Google Drive, or institutional URL..."
-            className="flex-1 px-2.5 py-1 rounded-lg border border-[var(--theme-border)] bg-[var(--theme-bg-elevated)] text-xs font-mono text-[var(--theme-text-primary)] focus:outline-none focus:border-[var(--theme-accent)]"
-          />
+          <select
+            aria-label="Search engine"
+            data-testid={`browser-engine-select-${tab.id}`}
+            value={searchEngine}
+            onChange={(e) => handleChangeSearchEngine(e.target.value as BrowserSearchEngineId)}
+            className="px-2 py-1 rounded-lg border border-[var(--theme-border)] bg-[var(--theme-bg-elevated)] text-[11px] font-semibold text-[var(--theme-text-secondary)] focus:outline-none focus:border-[var(--theme-accent)] shrink-0 cursor-pointer"
+          >
+            {BROWSER_SEARCH_ENGINES.map((eng) => (
+              <option key={eng.id} value={eng.id}>
+                {eng.shortLabel}
+              </option>
+            ))}
+          </select>
+
+          <div className="relative flex-1 min-w-0 flex items-center">
+            {safeUrl?.startsWith('https://') ? (
+              <Lock className="w-3 h-3 text-emerald-500 absolute left-2.5 pointer-events-none" />
+            ) : (
+              <Search className="w-3 h-3 text-[var(--theme-text-muted)] absolute left-2.5 pointer-events-none" />
+            )}
+            <input
+              type="text"
+              aria-label="Browser address or search bar"
+              data-testid={`web-address-input-${tab.id}`}
+              value={addressDraft}
+              onChange={(e) => setAddressDraft(e.target.value)}
+              placeholder="Search the web or enter URL (e.g. wikipedia.org, ncert.nic.in)..."
+              className="w-full pl-7 pr-7 py-1 rounded-lg border border-[var(--theme-border)] bg-[var(--theme-bg-elevated)] text-xs font-mono text-[var(--theme-text-primary)] focus:outline-none focus:border-[var(--theme-accent)]"
+            />
+            {addressDraft && (
+              <button
+                type="button"
+                aria-label="Clear address bar"
+                onClick={() => setAddressDraft('')}
+                className="absolute right-1.5 p-0.5 text-[var(--theme-text-muted)] hover:text-[var(--theme-text-primary)] cursor-pointer"
+              >
+                <X className="w-3 h-3" />
+              </button>
+            )}
+          </div>
+
           <button
             type="submit"
+            data-testid={`web-address-go-${tab.id}`}
             className="px-2.5 py-1 rounded-lg bg-[var(--theme-accent)] text-white text-[11px] font-semibold cursor-pointer shrink-0"
           >
             Go
           </button>
         </form>
+      )}
+
+      {/* Native Android Find-in-Page Strip */}
+      {findOpen && isNativeAndroidBrowser && !isHomeView && (
+        <div className="px-2 py-1 border-b border-[var(--theme-border)] bg-[var(--theme-bg-elevated)] flex items-center gap-1.5 shrink-0">
+          <Search className="w-3.5 h-3.5 text-[var(--theme-text-muted)] shrink-0" />
+          <input
+            type="text"
+            aria-label="Find text on webpage"
+            value={findQuery}
+            onChange={(e) => {
+              const q = e.target.value;
+              setFindQuery(q);
+              nativeBrowserFindInPage(tab.id, q);
+            }}
+            placeholder="Find on page..."
+            className="flex-1 px-2 py-1 rounded-md border border-[var(--theme-border)] bg-[var(--theme-bg-surface)] text-xs focus:outline-none focus:border-[var(--theme-accent)]"
+          />
+          <button
+            type="button"
+            aria-label="Previous match"
+            onClick={() => nativeBrowserFindNext(tab.id, false)}
+            className="p-1 rounded-md border border-[var(--theme-border)] bg-[var(--theme-bg-surface)] cursor-pointer"
+          >
+            <ChevronUp className="w-3.5 h-3.5" />
+          </button>
+          <button
+            type="button"
+            aria-label="Next match"
+            onClick={() => nativeBrowserFindNext(tab.id, true)}
+            className="p-1 rounded-md border border-[var(--theme-border)] bg-[var(--theme-bg-surface)] cursor-pointer"
+          >
+            <ChevronDown className="w-3.5 h-3.5" />
+          </button>
+          <button
+            type="button"
+            aria-label="Close find bar"
+            onClick={() => {
+              setFindOpen(false);
+              setFindQuery('');
+              nativeBrowserFindInPage(tab.id, '');
+            }}
+            className="p-1 rounded-md text-[var(--theme-text-muted)] hover:text-[var(--theme-text-primary)] cursor-pointer"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
+      {/* Google Account OAuth helper banner (Google blocks embedded WebView OAuth by policy) */}
+      {isNativeAndroidBrowser && safeUrl && isGoogleAuthUrl(safeUrl) && (
+        <div className="px-3 py-1.5 border-b border-amber-400/40 bg-amber-500/10 flex items-center justify-between gap-2 text-[11px] shrink-0">
+          <span className="text-amber-800 dark:text-amber-200 font-medium truncate">
+            Google blocks account sign-in inside embedded views. Open in Chrome if sign-in fails.
+          </span>
+          <button
+            type="button"
+            onClick={() => void openInExternalAndroidBrowser(safeUrl)}
+            className="px-2.5 py-1 rounded-md bg-amber-600 text-white text-[11px] font-semibold cursor-pointer whitespace-nowrap shrink-0"
+          >
+            Open in Chrome
+          </button>
+        </div>
       )}
 
       {/* Upgraded 5-Voice Studio Narrator for Fallback/Interactive Drive & Web Pages */}
@@ -2527,10 +2912,19 @@ export function CanvasWebBrowserPane({
         />
       )}
 
-      {/* Subtle top load progress bar */}
-      {(iframeLoading || proxyState?.status === 'loading') && !showFallback && (
+      {/* Real-time top load progress bar */}
+      {(iframeLoading || nativeState.loading || proxyState?.status === 'loading') && !showFallback && !isHomeView && (
         <div className="h-0.5 w-full bg-[var(--theme-border)] overflow-hidden shrink-0">
-          <div className="h-full w-2/5 bg-[var(--theme-accent)] transition-all duration-500" />
+          <div
+            style={{
+              width: `${
+                isNativeAndroidBrowser && nativeState.progress > 0
+                  ? Math.max(12, Math.min(100, nativeState.progress))
+                  : 42
+              }%`,
+            }}
+            className="h-full bg-[var(--theme-accent)] transition-all duration-300"
+          />
         </div>
       )}
 
@@ -2538,7 +2932,17 @@ export function CanvasWebBrowserPane({
       <div className="flex-1 min-h-0 flex overflow-hidden relative">
         {/* Persistent Slot Container + Transparent Gesture Overlay */}
         <div className="flex-1 min-w-0 min-h-0 relative flex flex-col">
-          {showFallback ? (
+          {isHomeView ? (
+            <CanvasBrowserHome
+              tabId={tab.id}
+              searchEngine={searchEngine}
+              onChangeSearchEngine={handleChangeSearchEngine}
+              bookmarks={browserBookmarks}
+              onNavigateInput={navigateBrowserInput}
+              onRemoveBookmark={handleRemoveBrowserBookmarkByUrl}
+              isNativeAndroidBrowser={isNativeAndroidBrowser}
+            />
+          ) : showFallback ? (
             <div
               data-testid={`web-fallback-${tab.id}`}
               className="flex-1 overflow-y-auto p-6 flex items-center justify-center bg-[var(--theme-bg-surface)]"
@@ -2564,8 +2968,8 @@ export function CanvasWebBrowserPane({
                     </h3>
                     <p className="text-xs text-[var(--theme-text-muted)] leading-relaxed">
                       {safeUrl
-                        ? `${parsed?.displayHost || 'This site'} restricts embedded framing (X-Frame-Options / CSP) or works best in a full authenticated tab. Launch it externally and move notes directly below.`
-                        : 'Enter any Wikipedia, arXiv, Google Drive, institutional lecture, or documentation link in the address bar above.'}
+                        ? `${parsed?.displayHost || 'This site'} restricts embedded web frames in desktop browsers (X-Frame-Options / CSP). Open it externally here — or open it directly inside the BELIVER Android APK where native browsing works without frame limits.`
+                        : 'Enter any search query, Wikipedia, arXiv, Google Drive, or website URL in the address bar above.'}
                     </p>
                     {safeUrl && (
                       <div className="text-[11px] font-mono text-[var(--theme-text-muted)] truncate pt-0.5">

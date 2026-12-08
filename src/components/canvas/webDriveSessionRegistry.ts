@@ -8,6 +8,8 @@ export interface WebDriveSlotRegistration {
   reloadNonce: number;
   showFallback: boolean;
   interactive: boolean;
+  useNativeWebView?: boolean;
+  desktopMode?: boolean;
   onLoad?: () => void;
   onError?: () => void;
   onScrollPersist?: (scrollLeft: number, scrollTop: number) => void;

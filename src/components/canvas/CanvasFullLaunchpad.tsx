@@ -45,6 +45,11 @@ import { ensureWorkspaceBoards } from '../../lib/canvasBoardEngine';
 import { computeQuestStats, QUEST_TEMPLATES } from '../../lib/canvasQuestEngine';
 import { BUILT_IN_WORKSPACE_TEMPLATES, type WorkspaceBounds } from '../../lib/canvasWindowManager';
 import { deriveOpenCanvasStageState } from '../../lib/openCanvasEngine';
+import {
+  BROWSER_HOME_SENTINEL,
+  readPreferredSearchEngine,
+  resolveBrowserInputToUrl,
+} from '../../lib/canvasBrowserEngine';
 import { parseLaunchpadUrl } from '../../lib/urlHelpers';
 import { LaunchableCard, useActiveCardDragPayload } from '../common/useCardCanvasLaunch';
 import type { CanvasTabKind } from '../../types/study';
@@ -817,6 +822,42 @@ export function CanvasFullLaunchpad({
         </form>
       )}
 
+      {/* Instant Web Search in Browser bar when user types keywords */}
+      {!parsedUrl && query.trim().length >= 2 && (
+        <div
+          data-testid="launchpad-web-search-strip"
+          className="px-4 py-1.5 bg-[var(--theme-bg-elevated)]/70 border-b border-[var(--theme-border)] flex items-center justify-between gap-2 shrink-0"
+        >
+          <span className="text-xs text-[var(--theme-text-secondary)] inline-flex items-center gap-1.5 truncate">
+            <Globe className="w-3.5 h-3.5 text-cyan-500 shrink-0" />
+            <span className="truncate">
+              Search web for <strong className="text-[var(--theme-text-primary)]">&ldquo;{query.trim()}&rdquo;</strong> in Canvas Browser
+            </span>
+          </span>
+          <button
+            type="button"
+            data-testid="launchpad-search-web-btn"
+            onClick={() => {
+              const resolved = resolveBrowserInputToUrl(query.trim(), readPreferredSearchEngine());
+              if (!resolved) return;
+              openInCanvas({
+                kind: 'web',
+                entityId: `browser-${Date.now()}`,
+                title: resolved.displayLabel,
+                url: resolved.url,
+                temporary: true,
+                targetPane: destination,
+              });
+              setQuery('');
+              handleClose();
+            }}
+            className="px-2.5 py-1 rounded-lg bg-[var(--theme-accent)] text-white text-[11px] font-semibold cursor-pointer whitespace-nowrap shrink-0"
+          >
+            Search in Browser
+          </button>
+        </div>
+      )}
+
       {/* Quick Create, File Upload & Target Destination Bar */}
       <div
         className={`${
@@ -842,6 +883,24 @@ export function CanvasFullLaunchpad({
             className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[var(--theme-bg-elevated)] border border-[var(--theme-border)] hover:border-[var(--theme-accent)] text-xs font-semibold cursor-pointer whitespace-nowrap"
           >
             <Upload className="w-3.5 h-3.5 text-[var(--theme-accent)]" /> Upload PDF/Doc
+          </button>
+          <button
+            type="button"
+            data-testid="launchpad-open-browser-btn"
+            onClick={() => {
+              openInCanvas({
+                kind: 'web',
+                entityId: `browser-${Date.now()}`,
+                title: 'Web Browser',
+                url: BROWSER_HOME_SENTINEL,
+                temporary: true,
+                targetPane: destination,
+              });
+              handleClose();
+            }}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-cyan-500/10 border border-cyan-500/30 hover:border-cyan-500 text-cyan-700 dark:text-cyan-300 text-xs font-semibold cursor-pointer whitespace-nowrap"
+          >
+            <Globe className="w-3.5 h-3.5 text-cyan-500" /> Web Browser
           </button>
           <button
             type="button"

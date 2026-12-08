@@ -1,0 +1,676 @@
+package com.beliver.studio;
+
+import android.app.Activity;
+import android.app.DownloadManager;
+import android.content.Context;
+import android.content.Intent;
+import android.graphics.Bitmap;
+import android.graphics.Color;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Environment;
+import android.os.Message;
+import android.util.DisplayMetrics;
+import android.view.View;
+import android.view.ViewGroup;
+import android.webkit.CookieManager;
+import android.webkit.URLUtil;
+import android.webkit.WebChromeClient;
+import android.webkit.WebResourceError;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
+import android.widget.FrameLayout;
+
+import com.getcapacitor.JSObject;
+import com.getcapacitor.Plugin;
+import com.getcapacitor.PluginCall;
+import com.getcapacitor.PluginMethod;
+import com.getcapacitor.annotation.CapacitorPlugin;
+
+import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.Map;
+
+@CapacitorPlugin(name = "BeliverBrowser")
+public class BeliverBrowserPlugin extends Plugin {
+    private static final int MAX_LIVE_WEBVIEWS = 4;
+    private static final String DESKTOP_USER_AGENT =
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+    private static final class BrowserSession {
+        final String tabId;
+        final WebView webView;
+        final String defaultUserAgent;
+        String currentUrl = "";
+        String currentTitle = "";
+        boolean desktopMode = false;
+        boolean visible = false;
+        int zIndex = 10;
+        long lastTouchedAt = System.currentTimeMillis();
+
+        BrowserSession(String tabId, WebView webView, String defaultUserAgent) {
+            this.tabId = tabId;
+            this.webView = webView;
+            this.defaultUserAgent = defaultUserAgent;
+        }
+    }
+
+    private final LinkedHashMap<String, BrowserSession> sessions = new LinkedHashMap<>();
+    private FrameLayout overlayContainer;
+
+    private static boolean isSafeHttpUrl(String rawUrl) {
+        if (rawUrl == null) return false;
+        String trimmed = rawUrl.trim();
+        if (trimmed.isEmpty()) return false;
+        Uri uri = Uri.parse(trimmed);
+        String scheme = uri.getScheme();
+        return "http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme);
+    }
+
+    private FrameLayout ensureOverlayContainer() {
+        Activity activity = getActivity();
+        if (activity == null) return null;
+        if (overlayContainer != null && overlayContainer.getParent() != null) {
+            return overlayContainer;
+        }
+        ViewGroup contentRoot = activity.findViewById(android.R.id.content);
+        if (contentRoot == null) return null;
+
+        FrameLayout container = new FrameLayout(activity);
+        container.setBackgroundColor(Color.TRANSPARENT);
+        container.setClickable(false);
+        container.setFocusable(false);
+        FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+        );
+        contentRoot.addView(container, params);
+        overlayContainer = container;
+        return overlayContainer;
+    }
+
+    private BrowserSession getOrCreateSession(String tabId) {
+        BrowserSession existing = sessions.get(tabId);
+        if (existing != null) {
+            existing.lastTouchedAt = System.currentTimeMillis();
+            return existing;
+        }
+
+        evictOldestHiddenIfNeeded();
+
+        Activity activity = getActivity();
+        FrameLayout container = ensureOverlayContainer();
+        if (activity == null || container == null) return null;
+
+        WebView webView = new WebView(activity);
+        webView.setBackgroundColor(Color.WHITE);
+        webView.setVisibility(View.GONE);
+        webView.setOverScrollMode(View.OVER_SCROLL_IF_CONTENT_SCROLLS);
+
+        WebSettings settings = webView.getSettings();
+        settings.setJavaScriptEnabled(true);
+        settings.setDomStorageEnabled(true);
+        settings.setDatabaseEnabled(true);
+        settings.setUseWideViewPort(true);
+        settings.setLoadWithOverviewMode(true);
+        settings.setSupportZoom(true);
+        settings.setBuiltInZoomControls(true);
+        settings.setDisplayZoomControls(false);
+        settings.setMediaPlaybackRequiresUserGesture(false);
+        settings.setJavaScriptCanOpenWindowsAutomatically(false);
+        settings.setSupportMultipleWindows(true);
+        settings.setAllowFileAccess(false);
+        settings.setAllowContentAccess(false);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN) {
+            settings.setAllowFileAccessFromFileURLs(false);
+            settings.setAllowUniversalAccessFromFileURLs(false);
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            settings.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            settings.setSafeBrowsingEnabled(true);
+        }
+
+        CookieManager cookieManager = CookieManager.getInstance();
+        cookieManager.setAcceptCookie(true);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            cookieManager.setAcceptThirdPartyCookies(webView, true);
+        }
+
+        String defaultUa = settings.getUserAgentString();
+        BrowserSession session = new BrowserSession(tabId, webView, defaultUa != null ? defaultUa : "");
+
+        webView.setWebViewClient(new WebViewClient() {
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                Uri uri = request != null ? request.getUrl() : null;
+                if (uri == null) return true;
+                String urlStr = uri.toString();
+                if (isSafeHttpUrl(urlStr)) {
+                    return false;
+                }
+                String scheme = uri.getScheme();
+                if ("mailto".equalsIgnoreCase(scheme) || "tel".equalsIgnoreCase(scheme)) {
+                    try {
+                        Intent intent = new Intent(Intent.ACTION_VIEW, uri);
+                        activity.startActivity(intent);
+                    } catch (Exception ignored) {
+                        // Ignore missing handler
+                    }
+                }
+                return true;
+            }
+
+            @Override
+            public void onPageStarted(WebView view, String url, Bitmap favicon) {
+                super.onPageStarted(view, url, favicon);
+                if (isSafeHttpUrl(url)) {
+                    session.currentUrl = url;
+                }
+                emitBrowserState(session, true, 15, null);
+            }
+
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                super.onPageFinished(view, url);
+                if (isSafeHttpUrl(url)) {
+                    session.currentUrl = url;
+                }
+                String title = view.getTitle();
+                if (title != null && !title.trim().isEmpty()) {
+                    session.currentTitle = title.trim();
+                }
+                emitBrowserState(session, false, 100, null);
+            }
+
+            @Override
+            public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
+                super.onReceivedError(view, request, error);
+                if (request != null && request.isForMainFrame()) {
+                    String desc = Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && error != null && error.getDescription() != null
+                            ? error.getDescription().toString()
+                            : "Unable to load webpage";
+                    emitBrowserState(session, false, 100, desc);
+                }
+            }
+        });
+
+        webView.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public void onProgressChanged(WebView view, int newProgress) {
+                super.onProgressChanged(view, newProgress);
+                emitBrowserState(session, newProgress < 100, newProgress, null);
+            }
+
+            @Override
+            public void onReceivedTitle(WebView view, String title) {
+                super.onReceivedTitle(view, title);
+                if (title != null && !title.trim().isEmpty()) {
+                    session.currentTitle = title.trim();
+                    emitBrowserState(session, view.getProgress() < 100, view.getProgress(), null);
+                }
+            }
+
+            @Override
+            public boolean onCreateWindow(WebView view, boolean isDialog, boolean isUserGesture, Message resultMsg) {
+                WebView.HitTestResult hit = view.getHitTestResult();
+                String extra = hit != null ? hit.getExtra() : null;
+                if (isSafeHttpUrl(extra)) {
+                    view.loadUrl(extra);
+                    return false;
+                }
+                WebView tempView = new WebView(activity);
+                tempView.setWebViewClient(new WebViewClient() {
+                    @Override
+                    public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest req) {
+                        String target = req != null && req.getUrl() != null ? req.getUrl().toString() : null;
+                        if (isSafeHttpUrl(target)) {
+                            view.loadUrl(target);
+                        }
+                        v.destroy();
+                        return true;
+                    }
+                });
+                WebView.WebViewTransport transport = (WebView.WebViewTransport) resultMsg.obj;
+                transport.setWebView(tempView);
+                resultMsg.sendToTarget();
+                return true;
+            }
+        });
+
+        webView.setDownloadListener((url, userAgent, contentDisposition, mimeType, contentLength) -> {
+            if (!isSafeHttpUrl(url)) return;
+            try {
+                String filename = URLUtil.guessFileName(url, contentDisposition, mimeType);
+                DownloadManager dm = (DownloadManager) activity.getSystemService(Context.DOWNLOAD_SERVICE);
+                if (dm != null) {
+                    DownloadManager.Request req = new DownloadManager.Request(Uri.parse(url));
+                    req.setTitle(filename);
+                    req.setDescription("Downloading from BELIVER Browser");
+                    req.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
+                    req.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, filename);
+                    String cookies = CookieManager.getInstance().getCookie(url);
+                    if (cookies != null && !cookies.isEmpty()) {
+                        req.addRequestHeader("Cookie", cookies);
+                    }
+                    if (userAgent != null && !userAgent.isEmpty()) {
+                        req.addRequestHeader("User-Agent", userAgent);
+                    }
+                    dm.enqueue(req);
+                    JSObject ev = new JSObject();
+                    ev.put("tabId", tabId);
+                    ev.put("url", url);
+                    ev.put("filename", filename);
+                    ev.put("started", true);
+                    notifyListeners("browserDownload", ev);
+                }
+            } catch (Exception ex) {
+                try {
+                    Intent fallback = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+                    activity.startActivity(fallback);
+                } catch (Exception ignored) {
+                    // Ignore missing external handler
+                }
+            }
+        });
+
+        container.addView(webView, new FrameLayout.LayoutParams(1, 1));
+        sessions.put(tabId, session);
+        return session;
+    }
+
+    private void evictOldestHiddenIfNeeded() {
+        if (sessions.size() < MAX_LIVE_WEBVIEWS) return;
+        BrowserSession candidate = null;
+        for (BrowserSession s : sessions.values()) {
+            if (!s.visible && (candidate == null || s.lastTouchedAt < candidate.lastTouchedAt)) {
+                candidate = s;
+            }
+        }
+        if (candidate != null) {
+            destroySession(candidate.tabId);
+        }
+    }
+
+    private void destroySession(String tabId) {
+        BrowserSession session = sessions.remove(tabId);
+        if (session == null) return;
+        try {
+            if (session.webView.getParent() instanceof ViewGroup) {
+                ((ViewGroup) session.webView.getParent()).removeView(session.webView);
+            }
+            session.webView.stopLoading();
+            session.webView.loadUrl("about:blank");
+            session.webView.clearHistory();
+            session.webView.removeAllViews();
+            session.webView.destroy();
+        } catch (Exception ignored) {
+            // Ignore teardown errors
+        }
+    }
+
+    private void emitBrowserState(BrowserSession session, boolean loading, int progress, String errorMessage) {
+        JSObject data = new JSObject();
+        data.put("tabId", session.tabId);
+        data.put("url", session.currentUrl);
+        data.put("title", session.currentTitle);
+        data.put("canGoBack", session.webView.canGoBack());
+        data.put("canGoForward", session.webView.canGoForward());
+        data.put("loading", loading);
+        data.put("progress", Math.max(0, Math.min(100, progress)));
+        data.put("isSecure", session.currentUrl != null && session.currentUrl.startsWith("https://"));
+        data.put("desktopMode", session.desktopMode);
+        if (errorMessage != null) {
+            data.put("error", errorMessage);
+        }
+        notifyListeners("browserState", data);
+    }
+
+    private void applyBounds(BrowserSession session, double xCss, double yCss, double wCss, double hCss, boolean visible, int zIndex) {
+        Activity activity = getActivity();
+        FrameLayout container = ensureOverlayContainer();
+        if (activity == null || container == null) return;
+
+        session.visible = visible;
+        session.zIndex = zIndex;
+        session.lastTouchedAt = System.currentTimeMillis();
+
+        if (!visible || wCss < 24 || hCss < 24) {
+            session.webView.setVisibility(View.GONE);
+            return;
+        }
+
+        DisplayMetrics metrics = activity.getResources().getDisplayMetrics();
+        float density = metrics != null ? metrics.density : 1f;
+
+        int offsetX = 0;
+        int offsetY = 0;
+        if (this.bridge != null && this.bridge.getWebView() != null) {
+            int[] capLoc = new int[2];
+            int[] rootLoc = new int[2];
+            this.bridge.getWebView().getLocationInWindow(capLoc);
+            container.getLocationInWindow(rootLoc);
+            offsetX = capLoc[0] - rootLoc[0];
+            offsetY = capLoc[1] - rootLoc[1];
+        }
+
+        int leftPx = Math.max(0, offsetX + Math.round((float) (xCss * density)));
+        int topPx = Math.max(0, offsetY + Math.round((float) (yCss * density)));
+        int widthPx = Math.max(1, Math.round((float) (wCss * density)));
+        int heightPx = Math.max(1, Math.round((float) (hCss * density)));
+
+        FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) session.webView.getLayoutParams();
+        if (lp == null) {
+            lp = new FrameLayout.LayoutParams(widthPx, heightPx);
+        }
+        if (lp.width != widthPx || lp.height != heightPx || lp.leftMargin != leftPx || lp.topMargin != topPx) {
+            lp.width = widthPx;
+            lp.height = heightPx;
+            lp.leftMargin = leftPx;
+            lp.topMargin = topPx;
+            session.webView.setLayoutParams(lp);
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            session.webView.setElevation(Math.max(1f, Math.min(100f, zIndex)));
+        }
+        if (session.webView.getVisibility() != View.VISIBLE) {
+            session.webView.setVisibility(View.VISIBLE);
+        }
+    }
+
+    @PluginMethod
+    public void syncSlot(PluginCall call) {
+        final String tabId = call.getString("tabId", "");
+        final String url = call.getString("url", "");
+        final double x = call.getDouble("x", 0.0);
+        final double y = call.getDouble("y", 0.0);
+        final double width = call.getDouble("width", 0.0);
+        final double height = call.getDouble("height", 0.0);
+        final boolean visible = call.getBoolean("visible", false);
+        final int zIndex = call.getInt("zIndex", 10);
+        final int textZoom = call.getInt("textZoom", 100);
+        final boolean desktopMode = call.getBoolean("desktopMode", false);
+
+        if (tabId == null || tabId.trim().isEmpty()) {
+            call.reject("tabId is required");
+            return;
+        }
+
+        getActivity().runOnUiThread(() -> {
+            if (!visible && !sessions.containsKey(tabId)) {
+                call.resolve();
+                return;
+            }
+            BrowserSession session = getOrCreateSession(tabId);
+            if (session == null) {
+                call.resolve();
+                return;
+            }
+
+            int clampedZoom = Math.max(50, Math.min(250, textZoom));
+            if (session.webView.getSettings().getTextZoom() != clampedZoom) {
+                session.webView.getSettings().setTextZoom(clampedZoom);
+            }
+
+            if (session.desktopMode != desktopMode) {
+                session.desktopMode = desktopMode;
+                session.webView.getSettings().setUserAgentString(
+                        desktopMode ? DESKTOP_USER_AGENT : session.defaultUserAgent
+                );
+            }
+
+            applyBounds(session, x, y, width, height, visible, zIndex);
+
+            if (isSafeHttpUrl(url) && session.currentUrl.isEmpty()) {
+                session.currentUrl = url.trim();
+                session.webView.loadUrl(session.currentUrl);
+            }
+
+            call.resolve();
+        });
+    }
+
+    @PluginMethod
+    public void loadUrl(PluginCall call) {
+        final String tabId = call.getString("tabId", "");
+        final String url = call.getString("url", "");
+        if (tabId == null || tabId.trim().isEmpty() || !isSafeHttpUrl(url)) {
+            call.reject("Valid tabId and http(s) URL are required");
+            return;
+        }
+
+        getActivity().runOnUiThread(() -> {
+            BrowserSession session = getOrCreateSession(tabId);
+            if (session != null) {
+                session.currentUrl = url.trim();
+                session.webView.loadUrl(session.currentUrl);
+            }
+            call.resolve();
+        });
+    }
+
+    @PluginMethod
+    public void goBack(PluginCall call) {
+        final String tabId = call.getString("tabId", "");
+        getActivity().runOnUiThread(() -> {
+            BrowserSession session = sessions.get(tabId);
+            boolean stepped = false;
+            if (session != null && session.webView.canGoBack()) {
+                session.webView.goBack();
+                stepped = true;
+            }
+            JSObject ret = new JSObject();
+            ret.put("stepped", stepped);
+            call.resolve(ret);
+        });
+    }
+
+    @PluginMethod
+    public void goForward(PluginCall call) {
+        final String tabId = call.getString("tabId", "");
+        getActivity().runOnUiThread(() -> {
+            BrowserSession session = sessions.get(tabId);
+            boolean stepped = false;
+            if (session != null && session.webView.canGoForward()) {
+                session.webView.goForward();
+                stepped = true;
+            }
+            JSObject ret = new JSObject();
+            ret.put("stepped", stepped);
+            call.resolve(ret);
+        });
+    }
+
+    @PluginMethod
+    public void reload(PluginCall call) {
+        final String tabId = call.getString("tabId", "");
+        getActivity().runOnUiThread(() -> {
+            BrowserSession session = sessions.get(tabId);
+            if (session != null) {
+                session.webView.reload();
+            }
+            call.resolve();
+        });
+    }
+
+    @PluginMethod
+    public void stopLoading(PluginCall call) {
+        final String tabId = call.getString("tabId", "");
+        getActivity().runOnUiThread(() -> {
+            BrowserSession session = sessions.get(tabId);
+            if (session != null) {
+                session.webView.stopLoading();
+                emitBrowserState(session, false, 100, null);
+            }
+            call.resolve();
+        });
+    }
+
+    @PluginMethod
+    public void setDesktopMode(PluginCall call) {
+        final String tabId = call.getString("tabId", "");
+        final boolean enabled = call.getBoolean("enabled", false);
+        getActivity().runOnUiThread(() -> {
+            BrowserSession session = sessions.get(tabId);
+            if (session != null) {
+                session.desktopMode = enabled;
+                session.webView.getSettings().setUserAgentString(
+                        enabled ? DESKTOP_USER_AGENT : session.defaultUserAgent
+                );
+                if (isSafeHttpUrl(session.currentUrl)) {
+                    session.webView.reload();
+                }
+                emitBrowserState(session, true, 20, null);
+            }
+            call.resolve();
+        });
+    }
+
+    @PluginMethod
+    public void findInPage(PluginCall call) {
+        final String tabId = call.getString("tabId", "");
+        final String query = call.getString("query", "");
+        getActivity().runOnUiThread(() -> {
+            BrowserSession session = sessions.get(tabId);
+            if (session != null) {
+                if (query == null || query.isEmpty()) {
+                    session.webView.clearMatches();
+                } else {
+                    session.webView.findAllAsync(query);
+                }
+            }
+            call.resolve();
+        });
+    }
+
+    @PluginMethod
+    public void findNext(PluginCall call) {
+        final String tabId = call.getString("tabId", "");
+        final boolean forward = call.getBoolean("forward", true);
+        getActivity().runOnUiThread(() -> {
+            BrowserSession session = sessions.get(tabId);
+            if (session != null) {
+                session.webView.findNext(forward);
+            }
+            call.resolve();
+        });
+    }
+
+    @PluginMethod
+    public void closeTab(PluginCall call) {
+        final String tabId = call.getString("tabId", "");
+        getActivity().runOnUiThread(() -> {
+            destroySession(tabId);
+            call.resolve();
+        });
+    }
+
+    @PluginMethod
+    public void hideAll(PluginCall call) {
+        getActivity().runOnUiThread(() -> {
+            for (BrowserSession session : sessions.values()) {
+                session.visible = false;
+                session.webView.setVisibility(View.GONE);
+            }
+            call.resolve();
+        });
+    }
+
+    @PluginMethod
+    public void handleHardwareBack(PluginCall call) {
+        getActivity().runOnUiThread(() -> {
+            BrowserSession active = null;
+            for (BrowserSession session : sessions.values()) {
+                if (session.visible && session.webView.canGoBack()) {
+                    if (active == null || session.zIndex >= active.zIndex) {
+                        active = session;
+                    }
+                }
+            }
+            boolean handled = false;
+            if (active != null) {
+                active.webView.goBack();
+                handled = true;
+            }
+            JSObject ret = new JSObject();
+            ret.put("handled", handled);
+            call.resolve(ret);
+        });
+    }
+
+    @PluginMethod
+    public void openExternalBrowser(PluginCall call) {
+        final String url = call.getString("url", "");
+        if (!isSafeHttpUrl(url)) {
+            call.reject("Valid http(s) URL is required");
+            return;
+        }
+        getActivity().runOnUiThread(() -> {
+            try {
+                Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(url.trim()));
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                getActivity().startActivity(intent);
+                call.resolve();
+            } catch (Exception ex) {
+                call.reject("Unable to launch external browser: " + ex.getMessage());
+            }
+        });
+    }
+
+    @Override
+    protected void handleOnPause() {
+        super.handleOnPause();
+        Activity activity = getActivity();
+        if (activity != null) {
+            activity.runOnUiThread(() -> {
+                for (BrowserSession session : sessions.values()) {
+                    session.webView.onPause();
+                }
+            });
+        }
+    }
+
+    @Override
+    protected void handleOnResume() {
+        super.handleOnResume();
+        Activity activity = getActivity();
+        if (activity != null) {
+            activity.runOnUiThread(() -> {
+                for (BrowserSession session : sessions.values()) {
+                    session.webView.onResume();
+                }
+            });
+        }
+    }
+
+    @Override
+    protected void handleOnDestroy() {
+        Activity activity = getActivity();
+        if (activity != null) {
+            activity.runOnUiThread(() -> {
+                Iterator<Map.Entry<String, BrowserSession>> it = sessions.entrySet().iterator();
+                while (it.hasNext()) {
+                    Map.Entry<String, BrowserSession> entry = it.next();
+                    BrowserSession session = entry.getValue();
+                    it.remove();
+                    try {
+                        if (session.webView.getParent() instanceof ViewGroup) {
+                            ((ViewGroup) session.webView.getParent()).removeView(session.webView);
+                        }
+                        session.webView.destroy();
+                    } catch (Exception ignored) {
+                        // Ignore destroy errors
+                    }
+                }
+                if (overlayContainer != null && overlayContainer.getParent() instanceof ViewGroup) {
+                    ((ViewGroup) overlayContainer.getParent()).removeView(overlayContainer);
+                }
+                overlayContainer = null;
+            });
+        }
+        super.handleOnDestroy();
+    }
+}

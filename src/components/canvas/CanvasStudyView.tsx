@@ -13,6 +13,7 @@ import {
   FilePlus2,
   FileText,
   GitBranch,
+  Globe,
   HardDrive,
   HelpCircle,
   Layers,
@@ -30,6 +31,7 @@ import {
 } from 'lucide-react';
 import { useStudy } from '../../context/StudyContext';
 import { createDefaultBoard, ensureWorkspaceBoards } from '../../lib/canvasBoardEngine';
+import { BROWSER_HOME_SENTINEL } from '../../lib/canvasBrowserEngine';
 import { resolveVideoProgressKey, sortCanvasTabsWithPins } from '../../lib/canvasHelpers';
 import type { WorkspaceBounds } from '../../lib/canvasWindowManager';
 import { deriveOpenCanvasStageState } from '../../lib/openCanvasEngine';
@@ -96,6 +98,7 @@ export function CanvasStudyView() {
     seekYoutubeTimestamp,
     unhibernateTab,
     setCanvasOverlayOpen,
+    openInCanvas,
     showToast,
   } = useStudy();
 
@@ -309,9 +312,14 @@ export function CanvasStudyView() {
     setSaveGroupModalOpen(true);
   }, [derived.splitTabIds, tabMap]);
 
-  const iconForKind = (kind: CanvasTabKind) => {
+  const iconForKind = (kind: CanvasTabKind, url?: string) => {
     if (kind === 'youtube') return <Youtube className="w-3.5 h-3.5 text-rose-500 shrink-0" />;
-    if (kind === 'web') return <HardDrive className="w-3.5 h-3.5 text-sky-500 shrink-0" />;
+    if (kind === 'web') {
+      if (url && (url.includes('drive.google.com') || url.includes('docs.google.com'))) {
+        return <HardDrive className="w-3.5 h-3.5 text-sky-500 shrink-0" />;
+      }
+      return <Globe className="w-3.5 h-3.5 text-cyan-500 shrink-0" />;
+    }
     if (kind === 'doc') return <FileText className="w-3.5 h-3.5 text-amber-500 shrink-0" />;
     if (kind === 'a4') return <PenTool className="w-3.5 h-3.5 text-emerald-500 shrink-0" />;
     if (kind === 'spatial') return <Layers className="w-3.5 h-3.5 text-teal-500 shrink-0" />;
@@ -927,7 +935,7 @@ export function CanvasStudyView() {
                   }
                 >
                   {tab.pinned && <Pin className="w-2.5 h-2.5 text-indigo-500 shrink-0 fill-current" />}
-                  {iconForKind(tab.kind)}
+                  {iconForKind(tab.kind, tab.url)}
                   <span className="truncate">{tab.title}</span>
                   {splitSlot !== undefined && (
                     <span className="text-[9.5px] font-bold font-mono text-[var(--theme-accent)] shrink-0 tabular-nums">
@@ -1021,6 +1029,27 @@ export function CanvasStudyView() {
                 {totalOpenCount}
               </span>
             )}
+          </button>
+
+          <button
+            type="button"
+            data-testid="canvas-open-browser-btn"
+            aria-label="Open Web Browser tab"
+            onClick={() => {
+              openInCanvas({
+                kind: 'web',
+                entityId: `browser-${Date.now()}`,
+                title: 'Web Browser',
+                url: BROWSER_HOME_SENTINEL,
+                temporary: true,
+                targetPane: 'split',
+              });
+            }}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-[var(--theme-border)] bg-[var(--theme-bg-elevated)] hover:border-[var(--theme-accent)] text-[11px] font-semibold text-[var(--theme-text-secondary)] hover:text-[var(--theme-text-primary)] cursor-pointer whitespace-nowrap shrink-0 transition-colors"
+            title="Open built-in Web Browser in Canvas Study"
+          >
+            <Globe className="w-3.5 h-3.5 text-cyan-500 shrink-0" />
+            <span>Browser</span>
           </button>
 
           {derived.splitTabIds.length >= 2 && (
