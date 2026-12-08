@@ -1,0 +1,1 @@
+import{Pn as e}from"./index-D40mTCHL.js";var t=e((e,t,n)=>{let r=new Set,i=t;for(;i!==void 0&&!r.has(i);){if(i===e)return!0;r.add(i),i=n(i)}return!1},`wouldCreateContainmentCycle`);export{t};
