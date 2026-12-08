@@ -1,0 +1,576 @@
+import React, { useMemo, useRef, useState } from 'react';
+import {
+  AlertTriangle,
+  Archive,
+  CheckCircle2,
+  Clock,
+  Download,
+  History,
+  KeyRound,
+  Layers,
+  Lock,
+  RotateCcw,
+  ShieldCheck,
+  Trash2,
+  Unlock,
+  Upload,
+  X,
+} from 'lucide-react';
+import { useStudy } from '../../context/StudyContext';
+import {
+  computeCountsFromState,
+  DEFAULT_MODULE_SELECTION,
+  type BackupInspectionResult,
+  type BackupModuleKey,
+  type BackupModuleSelection,
+  type BackupRestoreMode,
+} from '../../lib/backupEngine';
+import { shareOrDownloadFileNative } from '../../lib/androidBridge';
+
+const MODULE_META: Array<{ key: BackupModuleKey; label: string }> = [
+  { key: 'syllabus', label: 'Syllabus & Schedule' },
+  { key: 'notes', label: 'Notes & A4 Sheets' },
+  { key: 'flashcards', label: 'Flashcard Decks' },
+  { key: 'mcqs', label: 'MCQ & Case Banks' },
+  { key: 'resources', label: 'Resource Library' },
+  { key: 'preferences', label: 'Themes & Focus Setup' },
+];
+
+export function BackupVaultModal() {
+  const {
+    backupModalOpen,
+    setBackupModalOpen,
+    subjects,
+    topics,
+    scheduleConfig,
+    resources,
+    notes,
+    a4Sheets,
+    flashcards,
+    mcqs,
+    canvasWorkspace,
+    preferences,
+    backupCheckpoints,
+    hasPreRestoreCheckpoint,
+    exportBackupArchive,
+    inspectBackupFile,
+    unlockEncryptedBackup,
+    restoreBackupState,
+    undoLastRestore,
+    saveQuickSnapshot,
+    restoreQuickSnapshot,
+    deleteQuickSnapshot,
+    showToast,
+  } = useStudy();
+
+  const [encryptEnabled, setEncryptEnabled] = useState(false);
+  const [exportPassphrase, setExportPassphrase] = useState('');
+  const [snapshotLabel, setSnapshotLabel] = useState('');
+  const [inspection, setInspection] = useState<BackupInspectionResult | null>(null);
+  const [unlockPassphrase, setUnlockPassphrase] = useState('');
+  const [restoreMode, setRestoreMode] = useState<BackupRestoreMode>('replace');
+  const [moduleSelection, setModuleSelection] = useState<BackupModuleSelection>(
+    DEFAULT_MODULE_SELECTION
+  );
+  const [busy, setBusy] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const liveCounts = useMemo(
+    () =>
+      computeCountsFromState({
+        subjects,
+        topics,
+        scheduleConfig,
+        resources,
+        notes,
+        a4Sheets,
+        flashcards,
+        mcqs,
+        canvasWorkspace,
+        preferences,
+      }),
+    [
+      subjects,
+      topics,
+      scheduleConfig,
+      resources,
+      notes,
+      a4Sheets,
+      flashcards,
+      mcqs,
+      canvasWorkspace,
+      preferences,
+    ]
+  );
+
+  if (!backupModalOpen) return null;
+
+  const handleExport = async () => {
+    try {
+      setBusy(true);
+      if (encryptEnabled && exportPassphrase.trim().length < 4) {
+        showToast('Passphrase must be at least 4 characters for AES-256 export', 'error');
+        return;
+      }
+      const json = await exportBackupArchive(encryptEnabled ? exportPassphrase : undefined);
+      const dateTag = new Date().toISOString().slice(0, 10);
+      const filename = encryptEnabled
+        ? `beliver-encrypted-vault-${dateTag}.json`
+        : `beliver-archive-v2-${dateTag}.json`;
+      const outcome = await shareOrDownloadFileNative({
+        filename,
+        content: json,
+        mimeType: 'application/json',
+        title: encryptEnabled ? 'BELIVER Encrypted Vault Backup' : 'BELIVER Study Archive Backup',
+      });
+      showToast(
+        outcome === 'shared'
+          ? 'Backup archive ready to share on Android'
+          : encryptEnabled
+            ? 'AES-256 encrypted vault archive exported'
+            : 'Checksummed BELIVER v2 archive exported',
+        'success'
+      );
+      setExportPassphrase('');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Export failed', 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleFileSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const result = inspectBackupFile(text);
+      setInspection(result);
+      setUnlockPassphrase('');
+      showToast(`Inspected ${result.formatLabel}`, 'info');
+    } catch (err) {
+      setInspection(null);
+      showToast(err instanceof Error ? err.message : 'Invalid backup file', 'error');
+    }
+    e.target.value = '';
+  };
+
+  const handleUnlock = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!inspection?.encryptedEnvelope) return;
+    try {
+      setBusy(true);
+      const unlocked = await unlockEncryptedBackup(
+        inspection.encryptedEnvelope,
+        unlockPassphrase
+      );
+      setInspection(unlocked);
+      showToast('Encrypted vault unlocked & verified', 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to decrypt vault', 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleApplyRestore = async () => {
+    if (!inspection?.state) return;
+    const anySelected = Object.values(moduleSelection).some(Boolean);
+    if (!anySelected) {
+      showToast('Select at least one module to restore', 'info');
+      return;
+    }
+    try {
+      setBusy(true);
+      await restoreBackupState(inspection.state, {
+        mode: restoreMode,
+        modules: moduleSelection,
+      });
+      setInspection(null);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Restore failed', 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Backup and Restore Vault"
+      className="fixed inset-0 z-[80] bg-slate-950/75 flex items-center justify-center p-4 no-print"
+    >
+      <div className="w-full max-w-2xl rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-2xl flex flex-col max-h-[90vh] overflow-hidden">
+        {/* Header */}
+        <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3 shrink-0">
+          <div className="flex items-center gap-2.5">
+            <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-indigo-600 to-violet-600 text-white flex items-center justify-center shadow-sm">
+              <ShieldCheck className="w-4 h-4" />
+            </div>
+            <div>
+              <h3 className="font-display font-bold text-base text-slate-900 dark:text-white">
+                Snapshot &amp; Recovery Vault
+              </h3>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                Checksummed archives, AES-256 encryption, smart merge &amp; safety rollback
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            aria-label="Close backup modal"
+            onClick={() => setBackupModalOpen(false)}
+            className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        {/* Body */}
+        <div className="flex-1 overflow-y-auto p-5 space-y-5">
+          {/* Live IndexedDB Stats Strip */}
+          <div className="grid grid-cols-3 sm:grid-cols-6 gap-2">
+            {[
+              { label: 'Subjects', val: liveCounts.subjects },
+              { label: 'Topics', val: liveCounts.topics },
+              { label: 'Notes', val: liveCounts.notes },
+              { label: 'Cards', val: liveCounts.flashcardCards },
+              { label: 'MCQs', val: liveCounts.mcqQuestions },
+              { label: 'Resources', val: liveCounts.resources },
+            ].map((stat) => (
+              <div
+                key={stat.label}
+                className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-955 px-2.5 py-2 text-center"
+              >
+                <div className="text-sm font-extrabold font-mono text-indigo-600 dark:text-indigo-400 tabular-nums">
+                  {stat.val}
+                </div>
+                <div className="text-[10px] font-semibold text-slate-500 dark:text-slate-400">
+                  {stat.label}
+                </div>
+              </div>
+            ))}
+          </div>
+
+          {/* 1-Click Undo Last Restore Banner */}
+          {hasPreRestoreCheckpoint && (
+            <div className="rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 p-3 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2 text-xs text-amber-900 dark:text-amber-200 font-semibold">
+                <RotateCcw className="w-4 h-4 text-amber-600 shrink-0" />
+                <span>A pre-restore safety snapshot is stored locally.</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => void undoLastRestore()}
+                className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold cursor-pointer shrink-0"
+              >
+                Undo Last Restore
+              </button>
+            </div>
+          )}
+
+          {/* Export & Inspect Row */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            {/* Export Panel */}
+            <div className="rounded-2xl border border-slate-200 dark:border-slate-800 p-4 space-y-3 bg-slate-50/60 dark:bg-slate-955/40">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
+                  <Archive className="w-3.5 h-3.5 text-indigo-500" /> Export Backup Archive
+                </span>
+                <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-indigo-100 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 font-bold">
+                  v2 SHA
+                </span>
+              </div>
+              <label className="flex items-center gap-2 text-xs font-medium text-slate-700 dark:text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={encryptEnabled}
+                  onChange={(e) => setEncryptEnabled(e.target.checked)}
+                />
+                <Lock className="w-3.5 h-3.5 text-violet-500" />
+                <span>Encrypt with AES-256 passphrase</span>
+              </label>
+              {encryptEnabled && (
+                <input
+                  type="password"
+                  value={exportPassphrase}
+                  onChange={(e) => setExportPassphrase(e.target.value)}
+                  placeholder="Enter vault passphrase (min 4 chars)"
+                  className="w-full px-3 py-1.5 rounded-xl border text-xs"
+                />
+              )}
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void handleExport()}
+                className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold cursor-pointer disabled:opacity-50"
+              >
+                <Download className="w-4 h-4" />
+                {encryptEnabled ? 'Export Encrypted Vault' : 'Export Archive v2 (.json)'}
+              </button>
+            </div>
+
+            {/* Inspect & Restore Panel */}
+            <div className="rounded-2xl border border-slate-200 dark:border-slate-800 p-4 space-y-3 bg-slate-50/60 dark:bg-slate-955/40">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
+                  <Upload className="w-3.5 h-3.5 text-emerald-500" /> Inspect &amp; Restore File
+                </span>
+                <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 font-bold">
+                  v1/v2/HTML
+                </span>
+              </div>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                Supports BELIVER v2 archives, encrypted vaults, and legacy HTML backups. Preview counts before applying.
+              </p>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => fileInputRef.current?.click()}
+                className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 hover:border-indigo-400 text-xs font-bold cursor-pointer"
+              >
+                <Upload className="w-4 h-4 text-indigo-500" /> Select Backup to Inspect
+              </button>
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept=".json,application/json"
+                onChange={(e) => void handleFileSelect(e)}
+                className="hidden"
+              />
+            </div>
+          </div>
+
+          {/* File Inspection Preview & Selective Merge/Replace Controls */}
+          {inspection && (
+            <div className="rounded-2xl border-2 border-indigo-400/70 dark:border-indigo-700 bg-indigo-50/40 dark:bg-indigo-950/20 p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Layers className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+                  <span className="text-xs font-extrabold text-slate-900 dark:text-white">
+                    Preview: {inspection.formatLabel}
+                  </span>
+                  {inspection.checksumValid === true && (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 text-[10px] font-bold">
+                      <CheckCircle2 className="w-3 h-3" /> Checksum Verified
+                    </span>
+                  )}
+                  {inspection.checksumValid === false && (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-rose-100 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 text-[10px] font-bold">
+                      <AlertTriangle className="w-3 h-3" /> Checksum Mismatch
+                    </span>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setInspection(null)}
+                  className="text-xs text-slate-500 hover:text-slate-800 cursor-pointer"
+                >
+                  Clear
+                </button>
+              </div>
+
+              {inspection.warnings.length > 0 && (
+                <div className="text-[11px] text-amber-800 dark:text-amber-200 bg-amber-100/70 dark:bg-amber-950/40 px-3 py-1.5 rounded-lg">
+                  {inspection.warnings.join(' ')}
+                </div>
+              )}
+
+              {inspection.encrypted && inspection.encryptedEnvelope ? (
+                <form onSubmit={(e) => void handleUnlock(e)} className="flex items-center gap-2">
+                  <KeyRound className="w-4 h-4 text-violet-500 shrink-0" />
+                  <input
+                    type="password"
+                    required
+                    value={unlockPassphrase}
+                    onChange={(e) => setUnlockPassphrase(e.target.value)}
+                    placeholder="Enter vault passphrase to decrypt..."
+                    className="flex-1 px-3 py-1.5 rounded-xl border text-xs"
+                  />
+                  <button
+                    type="submit"
+                    disabled={busy}
+                    className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-violet-600 text-white text-xs font-bold cursor-pointer"
+                  >
+                    <Unlock className="w-3.5 h-3.5" /> Unlock
+                  </button>
+                </form>
+              ) : (
+                inspection.counts && (
+                  <>
+                    <div className="grid grid-cols-3 sm:grid-cols-6 gap-1.5 text-center text-[11px]">
+                      <div className="p-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                        <strong className="block font-mono">{inspection.counts.subjects}</strong>
+                        <span className="text-[10px] text-slate-500">Subjects</span>
+                      </div>
+                      <div className="p-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                        <strong className="block font-mono">{inspection.counts.topics}</strong>
+                        <span className="text-[10px] text-slate-500">Topics</span>
+                      </div>
+                      <div className="p-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                        <strong className="block font-mono">{inspection.counts.notes}</strong>
+                        <span className="text-[10px] text-slate-500">Notes</span>
+                      </div>
+                      <div className="p-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                        <strong className="block font-mono">{inspection.counts.flashcardCards}</strong>
+                        <span className="text-[10px] text-slate-500">Cards</span>
+                      </div>
+                      <div className="p-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                        <strong className="block font-mono">{inspection.counts.mcqQuestions}</strong>
+                        <span className="text-[10px] text-slate-500">MCQs</span>
+                      </div>
+                      <div className="p-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                        <strong className="block font-mono">{inspection.counts.resources}</strong>
+                        <span className="text-[10px] text-slate-500">Resources</span>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                      <span className="text-[11px] font-bold text-slate-700 dark:text-slate-200">
+                        Restore Strategy:
+                      </span>
+                      <div className="inline-flex p-0.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700">
+                        <button
+                          type="button"
+                          onClick={() => setRestoreMode('replace')}
+                          className={`px-3 py-1 rounded-md text-xs font-bold cursor-pointer ${
+                            restoreMode === 'replace'
+                              ? 'bg-indigo-600 text-white'
+                              : 'text-slate-600 dark:text-slate-300'
+                          }`}
+                        >
+                          Full Replace
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setRestoreMode('merge')}
+                          className={`px-3 py-1 rounded-md text-xs font-bold cursor-pointer ${
+                            restoreMode === 'merge'
+                              ? 'bg-emerald-600 text-white'
+                              : 'text-slate-600 dark:text-slate-300'
+                          }`}
+                        >
+                          Smart Merge
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                      {MODULE_META.map((m) => (
+                        <label
+                          key={m.key}
+                          className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-[11px] font-semibold cursor-pointer"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={moduleSelection[m.key]}
+                            onChange={(e) =>
+                              setModuleSelection((prev) => ({ ...prev, [m.key]: e.target.checked }))
+                            }
+                          />
+                          <span className="truncate">{m.label}</span>
+                        </label>
+                      ))}
+                    </div>
+
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void handleApplyRestore()}
+                      className="w-full py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold cursor-pointer"
+                    >
+                      Apply {restoreMode === 'merge' ? 'Smart Merge' : 'Restore'} (Saves Safety Rollback)
+                    </button>
+                  </>
+                )
+              )}
+            </div>
+          )}
+
+          {/* Local IndexedDB Checkpoint Slots */}
+          <div className="rounded-2xl border border-slate-200 dark:border-slate-800 p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 text-xs font-bold text-slate-900 dark:text-white">
+                <History className="w-4 h-4 text-indigo-500" />
+                <span>Quick Local Checkpoints ({backupCheckpoints.length}/5)</span>
+              </div>
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void saveQuickSnapshot(snapshotLabel);
+                  setSnapshotLabel('');
+                }}
+                className="flex items-center gap-1.5"
+              >
+                <input
+                  type="text"
+                  value={snapshotLabel}
+                  onChange={(e) => setSnapshotLabel(e.target.value)}
+                  placeholder="Checkpoint name..."
+                  className="px-2.5 py-1 rounded-lg border text-xs w-40"
+                />
+                <button
+                  type="submit"
+                  className="px-3 py-1 rounded-lg bg-slate-900 dark:bg-indigo-600 text-white text-xs font-bold cursor-pointer whitespace-nowrap"
+                >
+                  Save Checkpoint
+                </button>
+              </form>
+            </div>
+
+            {backupCheckpoints.length === 0 ? (
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Save instant before-exam or pre-edit local snapshots inside IndexedDB (no download needed).
+              </p>
+            ) : (
+              <div className="divide-y divide-slate-100 dark:divide-slate-800">
+                {backupCheckpoints.map((cp) => (
+                  <div key={cp.id} className="py-2 flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="text-xs font-bold text-slate-900 dark:text-white truncate">
+                        {cp.label}
+                      </div>
+                      <div className="text-[10px] text-slate-500 dark:text-slate-400 flex items-center gap-2 font-mono">
+                        <span className="inline-flex items-center gap-1">
+                          <Clock className="w-3 h-3" />
+                          {new Date(cp.createdAt).toLocaleString([], {
+                            month: 'short',
+                            day: '2-digit',
+                            hour: '2-digit',
+                            minute: '2-digit',
+                          })}
+                        </span>
+                        <span>·</span>
+                        <span>
+                          {cp.counts.topics}T / {cp.counts.notes}N / {cp.counts.mcqQuestions}Q
+                        </span>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => void restoreQuickSnapshot(cp.id)}
+                        className="px-2.5 py-1 rounded-lg border border-indigo-300 dark:border-indigo-700 text-indigo-600 dark:text-indigo-300 text-[11px] font-bold hover:bg-indigo-50 dark:hover:bg-indigo-950/40 cursor-pointer"
+                      >
+                        Restore
+                      </button>
+                      <button
+                        type="button"
+                        aria-label={`Delete checkpoint ${cp.label}`}
+                        onClick={() => void deleteQuickSnapshot(cp.id)}
+                        className="p-1 text-slate-400 hover:text-rose-500 cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

@@ -1,0 +1,59 @@
+<svg viewBox="0 0 512 512" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="beliverBgGrad" x1="0" y1="0" x2="512" y2="512" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#221E6B" />
+      <stop offset="52%" stop-color="#17144D" />
+      <stop offset="100%" stop-color="#0D0B30" />
+    </linearGradient>
+    <linearGradient id="beliverLetterGrad" x1="150" y1="78" x2="340" y2="320" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="60%" stop-color="#E0E7FF" />
+      <stop offset="100%" stop-color="#A5B4FC" />
+    </linearGradient>
+    <linearGradient id="beliverGrowthGrad" x1="155" y1="305" x2="395" y2="95" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3B82F6" />
+      <stop offset="45%" stop-color="#06B6D4" />
+      <stop offset="100%" stop-color="#10B981" />
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="116" fill="url(#beliverBgGrad)" />
+  <!-- Designer geometric B monogram -->
+  <path
+    d="M156 96H276C320 96 350 121 350 158C350 182 336 201 314 210C344 220 362 243 362 275C362 316 329 342 280 342H156V96Z"
+    stroke="url(#beliverLetterGrad)"
+    stroke-width="30"
+    stroke-linejoin="round"
+  />
+  <path d="M156 218H286" stroke="#C7D2FE" stroke-width="24" stroke-linecap="round" />
+  <!-- Cutout backdrop behind growth arrow for crisp layered overlap -->
+  <path
+    d="M148 326L252 222L284 252L374 146"
+    stroke="#17144D"
+    stroke-width="46"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+  <!-- Ascending emerald-cyan growth arrow -->
+  <path
+    d="M148 326L252 222L284 252L372 148"
+    stroke="url(#beliverGrowthGrad)"
+    stroke-width="26"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+  <path
+    d="M322 136L396 118L378 192L356 164L322 136Z"
+    fill="#10B981"
+  />
+  <!-- Crisp BELIVER wordmark -->
+  <text
+    x="256"
+    y="440"
+    text-anchor="middle"
+    fill="#FFFFFF"
+    font-family="Bricolage Grotesque, Plus Jakarta Sans, Arial, sans-serif"
+    font-weight="800"
+    font-size="68"
+    letter-spacing="7"
+  >BELIVER</text>
+</svg>

@@ -1,0 +1,98 @@
+name: Build BELIVER Android APK
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-android-apk:
+    name: Build Kotlin Android APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Ensure Gradle wrapper is executable
+        run: chmod +x android/gradlew
+
+      - name: Run Kotlin unit tests
+        working-directory: android
+        run: ./gradlew testDebugUnitTest --stacktrace
+
+      - name: Build Debug APK
+        working-directory: android
+        run: ./gradlew assembleDebug --stacktrace
+
+      - name: Prepare Debug APK output
+        run: |
+          mkdir -p dist-apk
+          cp android/app/build/outputs/apk/debug/app-debug.apk dist-apk/BELIVER-debug.apk
+          sha256sum dist-apk/BELIVER-debug.apk > dist-apk/BELIVER-debug.apk.sha256
+
+      - name: Build Signed Release APK & AAB (when signing secrets are set)
+        working-directory: android
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          RELEASE_STORE_FILE: release.keystore
+          RELEASE_STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > app/release.keystore
+            ./gradlew assembleRelease bundleRelease --stacktrace
+            cp app/build/outputs/apk/release/app-release.apk ../dist-apk/BELIVER-release.apk
+            cp app/build/outputs/bundle/release/app-release.aab ../dist-apk/BELIVER-release.aab
+            rm -f app/release.keystore
+          else
+            echo "No release signing secrets configured — skipping signed release build (Debug APK is ready)."
+          fi
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: BELIVER-Android-APK-${{ github.run_number }}
+          path: dist-apk/*
+          retention-days: 30
+
+      - name: Publish APK to GitHub Releases
+        if: ${{ github.event_name == 'push' || github.event_name == 'workflow_dispatch' }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'latest-apk' }}
+          name: ${{ startsWith(github.ref, 'refs/tags/') && format('BELIVER Android {0}', github.ref_name) || 'BELIVER Android — Latest Auto-Build APK' }}
+          body: |
+            Automated native Kotlin + Jetpack Compose Android APK build for **BELIVER** (`com.beliver.studio`).
+
+            - Download `BELIVER-debug.apk` directly on your Android device to install.
+            - Commit: `${{ github.sha }}`
+            - Run: `#${{ github.run_number }}`
+          prerelease: ${{ !startsWith(github.ref, 'refs/tags/') }}
+          make_latest: ${{ startsWith(github.ref, 'refs/tags/') }}
+          fail_on_unmatched_files: false
+          files: |
+            dist-apk/BELIVER-*.apk
+            dist-apk/BELIVER-*.aab
+            dist-apk/BELIVER-*.sha256

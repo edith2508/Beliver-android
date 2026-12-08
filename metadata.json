@@ -1,0 +1,6 @@
+{
+  "name": "BELIVER - Strategic Ranker v28.0 Engine & AI Studio",
+  "description": "Strategic Ranker v28.0 Engine & AI Studio with unified Syllabus Matrix, Spaced Repetition Scheduler, Smart Notes, Active Recall Flashcards, MCQ Arena, and Exam Studio Pro.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

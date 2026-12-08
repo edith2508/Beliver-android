@@ -1,0 +1,1823 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlarmClock,
+  ArrowUpRight,
+  CalendarClock,
+  CheckCircle2,
+  Clock,
+  Compass,
+  Download,
+  FileText,
+  FolderArchive,
+  KeyRound,
+  Layers,
+  Maximize,
+  Minimize,
+  Palette,
+  PanelLeftClose,
+  PanelLeftOpen,
+  Pause,
+  Play,
+  RotateCcw,
+  Settings,
+  Shuffle,
+  SlidersHorizontal,
+  Smartphone,
+  Sparkles,
+  X,
+  Youtube,
+} from 'lucide-react';
+import { usePomodoroSecondsLeft, useStudy, type PomodoroMode } from '../../context/StudyContext';
+import {
+  exitAndroidApp,
+  fireNativeStudyNotification,
+  hideNativeSplashScreen,
+  loadAndroidPrefs,
+  resolveBackButtonAction,
+  saveAndroidPrefs,
+  subscribeAndroidHardwareBack,
+  syncAndroidStatusBar,
+  triggerNativeHaptic,
+  type AndroidDevicePreferences,
+} from '../../lib/androidBridge';
+import { resolveVideoProgressKey } from '../../lib/canvasHelpers';
+import { clampGeminiKeyIndex, normalizeGeminiKeys } from '../../lib/geminiEngine';
+import { THEME_CATALOG } from '../../lib/themeCatalog';
+import type { WorkspaceSection } from '../../types/study';
+import { ContextualAiDrawer } from '../ai/ContextualAiDrawer';
+import { PersistentYouTubeLayer } from '../canvas/PersistentYouTubeLayer';
+import { PersistentWebDriveLayer } from '../canvas/PersistentWebDriveLayer';
+import { getVideoCommandController, registerVideoSlot } from '../canvas/youtubeSessionRegistry';
+import { AndroidAppModal } from './AndroidAppModal';
+import { BackupVaultModal } from './BackupVaultModal';
+import { GeminiVaultModal } from './GeminiVaultModal';
+import { BeliverBrandLogo } from '../common/BeliverBrandLogo';
+import { OfflineIndicator } from '../common/OfflineIndicator';
+import { PWAInstallButton } from '../common/PWAInstallButton';
+import { CardLaunchMenuHost } from '../common/useCardCanvasLaunch';
+
+const NAV_ITEMS: Array<{
+  id: WorkspaceSection;
+  label: string;
+  shortLabel: string;
+  iconColor: string;
+  badgeBg: string;
+  Icon: React.ComponentType<{ className?: string }>;
+}> = [
+  { id: 'brief', label: "Today's Brief", shortLabel: 'Brief', iconColor: 'text-indigo-500', badgeBg: 'from-indigo-500 to-violet-600', Icon: Compass },
+  { id: 'syllabus', label: 'Syllabus Matrix', shortLabel: 'Syllabus', iconColor: 'text-violet-500', badgeBg: 'from-violet-500 to-purple-600', Icon: CalendarClock },
+  { id: 'resources', label: 'Resource Library', shortLabel: 'Resources', iconColor: 'text-emerald-500', badgeBg: 'from-emerald-500 to-teal-600', Icon: FolderArchive },
+  { id: 'canvas', label: 'Canvas Studies', shortLabel: 'Canvas', iconColor: 'text-cyan-500', badgeBg: 'from-cyan-500 to-blue-600', Icon: Layers },
+  { id: 'notes', label: 'Smart Notes', shortLabel: 'Notes', iconColor: 'text-blue-500', badgeBg: 'from-blue-500 to-indigo-600', Icon: FileText },
+  { id: 'practice', label: 'Study Studio', shortLabel: 'Studio', iconColor: 'text-pink-500', badgeBg: 'from-pink-500 to-indigo-600', Icon: Sparkles },
+];
+
+const WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+
+function formatCountdownMMSS(totalSecs: number): string {
+  const m = Math.floor(Math.max(0, totalSecs) / 60);
+  const s = Math.max(0, totalSecs) % 60;
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+function LiveClockBadge() {
+  const [nowClock, setNowClock] = useState(() => new Date());
+
+  useEffect(() => {
+    let timeoutId: number | null = null;
+    const scheduleNextMinute = () => {
+      const now = new Date();
+      setNowClock(now);
+      const msToNextMinute = Math.max(1000, (60 - now.getSeconds()) * 1000 - now.getMilliseconds() + 50);
+      timeoutId = window.setTimeout(() => {
+        if (document.visibilityState === 'visible') {
+          setNowClock(new Date());
+        }
+        scheduleNextMinute();
+      }, msToNextMinute);
+    };
+    const onVis = () => {
+      if (document.visibilityState === 'visible') {
+        setNowClock(new Date());
+      }
+    };
+    scheduleNextMinute();
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      if (timeoutId !== null) window.clearTimeout(timeoutId);
+      document.removeEventListener('visibilitychange', onVis);
+    };
+  }, []);
+
+  return (
+    <span className="hidden xl:inline-flex items-center gap-1.5 text-[11px] font-mono font-medium text-slate-500 dark:text-slate-400 tabular-nums shrink-0 whitespace-nowrap">
+      <Clock className="w-3 h-3 text-indigo-500" />
+      <span>{nowClock.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>
+      <span aria-hidden="true">·</span>
+      <span>{nowClock.toLocaleDateString([], { weekday: 'short', day: '2-digit', month: 'short' })}</span>
+    </span>
+  );
+}
+
+function HeaderPomodoroControls({ activeFocusTopicTitle }: { activeFocusTopicTitle: string }) {
+  const {
+    preferences,
+    pomodoroMode,
+    pomodoroRunning,
+    pomodoroMinimized,
+    setPomodoroOverlayOpen,
+    startPomodoro,
+    pausePomodoro,
+    resetPomodoro,
+    stopAndExitPomodoro,
+    quickStartBackgroundFocus,
+    cyclePomodoroMode,
+  } = useStudy();
+  const pomodoroSecondsLeft = usePomodoroSecondsLeft();
+
+  const totalModeSeconds = useMemo(() => {
+    const m =
+      pomodoroMode === 'work'
+        ? preferences.pomodoroSettings.workMins
+        : pomodoroMode === 'short'
+          ? preferences.pomodoroSettings.shortMins
+          : preferences.pomodoroSettings.longMins;
+    return Math.max(10, Math.round((Number(m) || 25) * 60));
+  }, [pomodoroMode, preferences.pomodoroSettings]);
+
+  const showLivePomodoroPill =
+    pomodoroRunning || pomodoroMinimized || pomodoroSecondsLeft !== totalModeSeconds;
+
+  if (!showLivePomodoroPill) {
+    return (
+      <div
+        data-testid="quick-focus-launcher"
+        className="inline-flex items-center rounded-xl border border-rose-300/80 dark:border-rose-700/70 bg-gradient-to-r from-rose-50 to-amber-50 dark:from-rose-950/40 dark:to-amber-950/30 overflow-hidden shadow-xs shrink-0"
+      >
+        <button
+          type="button"
+          aria-label="Quick Focus"
+          onClick={quickStartBackgroundFocus}
+          className="inline-flex items-center gap-1.5 px-2 sm:px-2.5 py-1.5 text-xs font-bold text-rose-700 dark:text-rose-300 hover:bg-rose-100/70 dark:hover:bg-rose-900/40 whitespace-nowrap cursor-pointer"
+          title="Start Pomodoro sprint immediately in background"
+        >
+          <AlarmClock className="w-3.5 h-3.5 text-rose-600 dark:text-rose-400" />
+          <span><span className="hidden sm:inline">Quick </span>Focus</span>
+        </button>
+        <span className="hidden sm:inline-block w-px h-5 bg-rose-200 dark:bg-rose-800" />
+        <button
+          type="button"
+          aria-label="Open Focus Studio"
+          onClick={() => setPomodoroOverlayOpen(true)}
+          className="hidden sm:inline-flex px-2 sm:px-2.5 py-1.5 text-xs font-extrabold text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100/70 dark:hover:bg-indigo-950/60 whitespace-nowrap cursor-pointer"
+          title="Open Full Focus Mode Studio"
+        >
+          Studio
+        </button>
+      </div>
+    );
+  }
+
+  return (
+    <div
+      data-testid="live-focus-pill"
+      className="inline-flex items-center gap-1.5 px-2 py-1 rounded-xl border border-indigo-300 dark:border-indigo-700 bg-gradient-to-r from-indigo-50 via-violet-50 to-rose-50 dark:from-indigo-950/60 dark:via-violet-950/50 dark:to-rose-950/40 text-xs font-semibold shadow-xs shrink-0"
+    >
+      <button
+        type="button"
+        onClick={cyclePomodoroMode}
+        className="px-1.5 py-0.5 rounded-md bg-gradient-to-r from-indigo-600 to-violet-600 text-white text-[10px] font-extrabold uppercase tracking-wide cursor-pointer"
+        title="Cycle Study / Short / Long mode"
+      >
+        {pomodoroMode}
+      </button>
+      <button
+        type="button"
+        onClick={() => setPomodoroOverlayOpen(true)}
+        className="font-mono font-extrabold text-indigo-800 dark:text-indigo-200 tabular-nums px-1 py-0.5 rounded hover:bg-white/70 dark:hover:bg-slate-800 cursor-pointer"
+        title="Open Focus Mode Studio"
+      >
+        {formatCountdownMMSS(pomodoroSecondsLeft)}
+      </button>
+      {activeFocusTopicTitle && (
+        <span
+          className="hidden xl:inline-block max-w-[120px] truncate text-[10px] font-semibold text-slate-600 dark:text-slate-300 px-1.5 py-0.5 rounded bg-white/80 dark:bg-slate-900/70 border border-indigo-200/70 dark:border-indigo-800"
+          title={activeFocusTopicTitle}
+        >
+          {activeFocusTopicTitle}
+        </span>
+      )}
+      <button
+        type="button"
+        aria-label={pomodoroRunning ? 'Pause Focus Timer' : 'Resume Focus Timer'}
+        onClick={pomodoroRunning ? pausePomodoro : startPomodoro}
+        className="p-1 rounded-lg hover:bg-white/80 dark:hover:bg-slate-800 text-indigo-700 dark:text-indigo-300 cursor-pointer"
+        title={pomodoroRunning ? 'Pause' : 'Resume'}
+      >
+        {pomodoroRunning ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
+      </button>
+      <button
+        type="button"
+        aria-label="Reset Focus Timer"
+        onClick={resetPomodoro}
+        className="hidden sm:inline-flex p-1 rounded-lg hover:bg-white/80 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 cursor-pointer"
+        title="Reset timer"
+      >
+        <RotateCcw className="w-3 h-3" />
+      </button>
+      <button
+        type="button"
+        aria-label="Expand Focus Studio"
+        onClick={() => setPomodoroOverlayOpen(true)}
+        className="p-1 rounded-lg hover:bg-white/80 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 cursor-pointer"
+        title="Open Focus Mode Studio"
+      >
+        <Maximize className="w-3 h-3" />
+      </button>
+      <button
+        type="button"
+        aria-label="Stop and Exit Focus"
+        onClick={stopAndExitPomodoro}
+        className="p-1 rounded-lg hover:bg-rose-100 dark:hover:bg-rose-950/60 text-rose-600 dark:text-rose-400 cursor-pointer"
+        title="Stop & Exit Focus"
+      >
+        <X className="w-3.5 h-3.5" />
+      </button>
+    </div>
+  );
+}
+
+function FocusBarPomodoroControls() {
+  const {
+    preferences,
+    pomodoroMode,
+    pomodoroRunning,
+    pomodoroMinimized,
+    setPomodoroOverlayOpen,
+    startPomodoro,
+    pausePomodoro,
+    stopAndExitPomodoro,
+    quickStartBackgroundFocus,
+    cyclePomodoroMode,
+  } = useStudy();
+  const pomodoroSecondsLeft = usePomodoroSecondsLeft();
+
+  const totalModeSeconds = useMemo(() => {
+    const m =
+      pomodoroMode === 'work'
+        ? preferences.pomodoroSettings.workMins
+        : pomodoroMode === 'short'
+          ? preferences.pomodoroSettings.shortMins
+          : preferences.pomodoroSettings.longMins;
+    return Math.max(10, Math.round((Number(m) || 25) * 60));
+  }, [pomodoroMode, preferences.pomodoroSettings]);
+
+  const showLivePomodoroPill =
+    pomodoroRunning || pomodoroMinimized || pomodoroSecondsLeft !== totalModeSeconds;
+
+  if (!showLivePomodoroPill) {
+    return (
+      <div
+        data-testid="focus-bar-quick-focus"
+        className="inline-flex items-center rounded-xl border border-rose-300/80 dark:border-rose-700/70 bg-gradient-to-r from-rose-50 to-amber-50 dark:from-rose-950/40 dark:to-amber-950/30 overflow-hidden shadow-2xs shrink-0"
+      >
+        <button
+          type="button"
+          aria-label="Quick Focus"
+          onClick={quickStartBackgroundFocus}
+          className="inline-flex items-center gap-1 px-2 py-1 text-xs font-bold text-rose-700 dark:text-rose-300 hover:bg-rose-100/70 dark:hover:bg-rose-900/40 whitespace-nowrap cursor-pointer"
+          title="Start Pomodoro sprint immediately in background"
+        >
+          <AlarmClock className="w-3.5 h-3.5 text-rose-600 dark:text-rose-400" />
+          <span><span className="hidden sm:inline">Quick </span>Focus</span>
+        </button>
+        <span className="w-px h-4 bg-rose-200 dark:bg-rose-800" />
+        <button
+          type="button"
+          aria-label="Open Focus Studio"
+          onClick={() => setPomodoroOverlayOpen(true)}
+          className="px-2 py-1 text-xs font-extrabold text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100/70 dark:hover:bg-indigo-950/60 whitespace-nowrap cursor-pointer"
+          title="Open Full Focus Mode Studio"
+        >
+          Studio
+        </button>
+      </div>
+    );
+  }
+
+  return (
+    <div
+      data-testid="focus-bar-live-pill"
+      className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-xl border border-indigo-300 dark:border-indigo-700 bg-gradient-to-r from-indigo-50 via-violet-50 to-rose-50 dark:from-indigo-950/60 dark:via-violet-950/50 dark:to-rose-950/40 text-xs font-semibold shadow-2xs shrink-0"
+    >
+      <button
+        type="button"
+        onClick={cyclePomodoroMode}
+        className="hidden sm:inline-flex px-1.5 py-0.5 rounded-md bg-gradient-to-r from-indigo-600 to-violet-600 text-white text-[10px] font-extrabold uppercase tracking-wide cursor-pointer"
+        title="Cycle Study / Short / Long mode"
+      >
+        {pomodoroMode}
+      </button>
+      <button
+        type="button"
+        onClick={() => setPomodoroOverlayOpen(true)}
+        className="font-mono font-extrabold text-indigo-800 dark:text-indigo-200 tabular-nums px-1 py-0.5 rounded hover:bg-white/70 dark:hover:bg-slate-800 cursor-pointer"
+        title="Open Focus Mode Studio"
+      >
+        {formatCountdownMMSS(pomodoroSecondsLeft)}
+      </button>
+      <button
+        type="button"
+        aria-label={pomodoroRunning ? 'Pause Focus Timer' : 'Resume Focus Timer'}
+        onClick={pomodoroRunning ? pausePomodoro : startPomodoro}
+        className="p-1 rounded-lg hover:bg-white/80 dark:hover:bg-slate-800 text-indigo-700 dark:text-indigo-300 cursor-pointer"
+        title={pomodoroRunning ? 'Pause' : 'Resume'}
+      >
+        {pomodoroRunning ? <Pause className="w-3 h-3" /> : <Play className="w-3 h-3" />}
+      </button>
+      <button
+        type="button"
+        aria-label="Open Quick Focus Studio"
+        onClick={() => setPomodoroOverlayOpen(true)}
+        className="p-1 rounded-lg hover:bg-white/80 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 cursor-pointer"
+        title="Open Focus Mode Studio"
+      >
+        <Maximize className="w-3 h-3" />
+      </button>
+      <button
+        type="button"
+        aria-label="Stop Quick Focus Timer"
+        onClick={stopAndExitPomodoro}
+        className="p-1 rounded-lg hover:bg-rose-100 dark:hover:bg-rose-950/60 text-rose-600 dark:text-rose-400 cursor-pointer"
+        title="Stop & Reset Timer"
+      >
+        <X className="w-3 h-3" />
+      </button>
+    </div>
+  );
+}
+
+function FocusModeStudioModal({ activeFocusTopicTitle }: { activeFocusTopicTitle: string }) {
+  const {
+    preferences,
+    subjects,
+    topics,
+    pomodoroMode,
+    pomodoroRunning,
+    pomodoroFocusLabel,
+    setPomodoroFocusLabel,
+    setPomodoroOverlayOpen,
+    setPomodoroMinimized,
+    startPomodoro,
+    pausePomodoro,
+    resetPomodoro,
+    stopAndExitPomodoro,
+    setPomodoroModeDirect,
+    applyPomodoroSettings,
+    clearPomodoroStats,
+  } = useStudy();
+  const pomodoroSecondsLeft = usePomodoroSecondsLeft();
+
+  const [workMinsDraft, setWorkMinsDraft] = useState(preferences.pomodoroSettings.workMins);
+  const [shortMinsDraft, setShortMinsDraft] = useState(preferences.pomodoroSettings.shortMins);
+  const [longMinsDraft, setLongMinsDraft] = useState(preferences.pomodoroSettings.longMins);
+
+  useEffect(() => {
+    setWorkMinsDraft(preferences.pomodoroSettings.workMins);
+    setShortMinsDraft(preferences.pomodoroSettings.shortMins);
+    setLongMinsDraft(preferences.pomodoroSettings.longMins);
+  }, [preferences.pomodoroSettings]);
+
+  const totalModeSeconds = useMemo(() => {
+    const m =
+      pomodoroMode === 'work'
+        ? preferences.pomodoroSettings.workMins
+        : pomodoroMode === 'short'
+          ? preferences.pomodoroSettings.shortMins
+          : preferences.pomodoroSettings.longMins;
+    return Math.max(10, Math.round((Number(m) || 25) * 60));
+  }, [pomodoroMode, preferences.pomodoroSettings]);
+
+  const ringRadius = 86;
+  const ringCircumference = 2 * Math.PI * ringRadius;
+  const ringProgress = Math.max(0, Math.min(1, pomodoroSecondsLeft / totalModeSeconds));
+  const ringOffset = ringCircumference * (1 - ringProgress);
+
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Focus Mode Studio"
+      className="fixed inset-0 z-[80] bg-slate-950/85 flex items-center justify-center p-4 no-print"
+    >
+      <div className="w-full max-w-lg rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 shadow-2xl p-6 space-y-5">
+        <div className="flex items-center justify-between">
+          <div className="flex items-center gap-2.5">
+            <span className="w-8 h-8 rounded-xl bg-gradient-to-br from-rose-500 to-indigo-600 text-white flex items-center justify-center">
+              <AlarmClock className="w-4 h-4" />
+            </span>
+            <div>
+              <h3 className="font-display font-bold text-base">Focus Mode Studio</h3>
+              <p className="text-[11px] text-slate-500">Pomodoro Sprint Engine • Auto-logs Consistency Heatmap</p>
+            </div>
+          </div>
+          <button
+            type="button"
+            aria-label="Minimize Focus Studio"
+            onClick={() => {
+              setPomodoroMinimized(true);
+              setPomodoroOverlayOpen(false);
+            }}
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+          >
+            <Minimize className="w-3.5 h-3.5" /> Run in Background
+          </button>
+        </div>
+
+        {/* Mode Switcher */}
+        <div className="grid grid-cols-3 gap-2 p-1 rounded-xl bg-slate-100 dark:bg-slate-800">
+          {([
+            ['work', 'Study Sprint'],
+            ['short', 'Short Break'],
+            ['long', 'Long Break'],
+          ] as Array<[PomodoroMode, string]>).map(([mode, label]) => (
+            <button
+              key={mode}
+              type="button"
+              onClick={() => setPomodoroModeDirect(mode)}
+              className={`py-2 rounded-lg text-xs font-bold cursor-pointer transition-all ${
+                pomodoroMode === mode
+                  ? 'bg-indigo-600 text-white shadow-sm'
+                  : 'text-slate-600 dark:text-slate-300 hover:bg-white/60 dark:hover:bg-slate-700'
+              }`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+
+        {/* Optional Focus Target Tagging */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+          <select
+            aria-label="Focus Subject"
+            value={pomodoroFocusLabel.subjectId}
+            onChange={(e) =>
+              setPomodoroFocusLabel((prev) => ({ ...prev, subjectId: e.target.value, topicId: '' }))
+            }
+            className="px-2.5 py-1.5 rounded-xl border text-xs font-semibold"
+          >
+            <option value="">Focus Subject (Optional)</option>
+            {subjects.map((s) => (
+              <option key={s.id} value={s.id}>
+                {s.code} — {s.name}
+              </option>
+            ))}
+          </select>
+          <select
+            aria-label="Focus Topic"
+            value={pomodoroFocusLabel.topicId}
+            onChange={(e) => setPomodoroFocusLabel((prev) => ({ ...prev, topicId: e.target.value }))}
+            className="px-2.5 py-1.5 rounded-xl border text-xs font-semibold"
+          >
+            <option value="">Focus Chapter (Optional)</option>
+            {topics
+              .filter((t) => !pomodoroFocusLabel.subjectId || t.subjectId === pomodoroFocusLabel.subjectId)
+              .map((t) => (
+                <option key={t.id} value={t.id}>
+                  {t.chapter}
+                </option>
+              ))}
+          </select>
+        </div>
+
+        {/* Animated SVG Progress Ring */}
+        <div className="flex flex-col items-center justify-center py-2">
+          <div className="relative w-48 h-48 flex items-center justify-center">
+            <svg className="w-48 h-48 -rotate-90" viewBox="0 0 200 200">
+              <circle
+                cx="100"
+                cy="100"
+                r={ringRadius}
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="10"
+                className="text-slate-200 dark:text-slate-800"
+              />
+              <circle
+                cx="100"
+                cy="100"
+                r={ringRadius}
+                fill="none"
+                stroke="url(#pomodoroGrad)"
+                strokeWidth="10"
+                strokeLinecap="round"
+                strokeDasharray={ringCircumference}
+                strokeDashoffset={ringOffset}
+                className="transition-[stroke-dashoffset] duration-700"
+              />
+              <defs>
+                <linearGradient id="pomodoroGrad" x1="0" y1="0" x2="1" y2="1">
+                  <stop offset="0%" stopColor="#6366f1" />
+                  <stop offset="100%" stopColor="#ec4899" />
+                </linearGradient>
+              </defs>
+            </svg>
+            <div className="absolute inset-0 flex flex-col items-center justify-center px-4 text-center">
+              <span className="font-mono font-black text-4xl tabular-nums">
+                {formatCountdownMMSS(pomodoroSecondsLeft)}
+              </span>
+              <span className="text-[11px] font-bold uppercase tracking-wider text-indigo-500 mt-1">
+                {pomodoroRunning ? 'Running' : 'Ready'}
+              </span>
+              {activeFocusTopicTitle && (
+                <span className="mt-1 text-[10px] font-semibold text-slate-500 truncate max-w-[140px]">
+                  {activeFocusTopicTitle}
+                </span>
+              )}
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2.5 mt-3">
+            <button
+              type="button"
+              onClick={pomodoroRunning ? pausePomodoro : startPomodoro}
+              className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-gradient-to-r from-indigo-600 to-purple-600 text-white text-xs font-bold shadow-md cursor-pointer"
+            >
+              {pomodoroRunning ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4" />}
+              {pomodoroRunning ? 'Pause' : 'Start Session'}
+            </button>
+            <button
+              type="button"
+              onClick={resetPomodoro}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold cursor-pointer"
+            >
+              <RotateCcw className="w-3.5 h-3.5" /> Reset
+            </button>
+            <button
+              type="button"
+              onClick={stopAndExitPomodoro}
+              className="px-3.5 py-2.5 rounded-xl border border-rose-300 dark:border-rose-700 text-rose-600 dark:text-rose-400 text-xs font-semibold cursor-pointer hover:bg-rose-50 dark:hover:bg-rose-950/40"
+            >
+              Stop & Exit
+            </button>
+          </div>
+        </div>
+
+        {/* Preset Minutes & Today Log */}
+        <div className="grid grid-cols-3 gap-2 pt-2 border-t border-slate-200 dark:border-slate-800">
+          <label className="text-[11px] font-semibold">
+            Work (m)
+            <input
+              type="number"
+              min={0.5}
+              max={180}
+              step={0.5}
+              value={workMinsDraft}
+              onChange={(e) => setWorkMinsDraft(Number(e.target.value))}
+              className="mt-1 w-full px-2 py-1.5 rounded-lg border text-xs"
+            />
+          </label>
+          <label className="text-[11px] font-semibold">
+            Short (m)
+            <input
+              type="number"
+              min={0.5}
+              max={60}
+              step={0.5}
+              value={shortMinsDraft}
+              onChange={(e) => setShortMinsDraft(Number(e.target.value))}
+              className="mt-1 w-full px-2 py-1.5 rounded-lg border text-xs"
+            />
+          </label>
+          <label className="text-[11px] font-semibold">
+            Long (m)
+            <input
+              type="number"
+              min={0.5}
+              max={90}
+              step={0.5}
+              value={longMinsDraft}
+              onChange={(e) => setLongMinsDraft(Number(e.target.value))}
+              className="mt-1 w-full px-2 py-1.5 rounded-lg border text-xs"
+            />
+          </label>
+        </div>
+
+        <div className="flex items-center justify-between gap-2 text-xs">
+          <div className="text-slate-600 dark:text-slate-300 font-semibold">
+            Today: <span className="text-indigo-500 font-bold">{preferences.pomodoroToday.sessions}</span> sessions •{' '}
+            <span className="text-emerald-500 font-bold">{preferences.pomodoroToday.minutes}m</span>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={clearPomodoroStats}
+              className="px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 text-[11px] font-semibold cursor-pointer"
+            >
+              Clear Stats
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                applyPomodoroSettings({
+                  workMins: workMinsDraft,
+                  shortMins: shortMinsDraft,
+                  longMins: longMinsDraft,
+                })
+              }
+              className="px-3 py-1 rounded-lg bg-indigo-600 text-white text-[11px] font-bold cursor-pointer"
+            >
+              Save Durations
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+export function AppShell({ children }: { children: React.ReactNode }) {
+  const {
+    activeSection,
+    setActiveSection,
+    sectionFocusMode,
+    setSectionFocusMode,
+    aiDrawerOpen,
+    setAiDrawerOpen,
+    settingsModalOpen,
+    setSettingsModalOpen,
+    backupModalOpen,
+    setBackupModalOpen,
+    geminiVaultOpen,
+    setGeminiVaultOpen,
+    preferences,
+    scheduleConfig,
+    updateScheduleConfig,
+    updatePreferences,
+    setThemeId,
+    cycleNextTheme,
+    toggleSidebarCollapsed,
+    resetSyllabusProgressSafe,
+    canvasWorkspace,
+    subjects,
+    topics,
+    pomodoroMode,
+    pomodoroOverlayOpen,
+    setPomodoroOverlayOpen,
+    alarmActive,
+    pomodoroFocusLabel,
+    cyclePomodoroMode,
+    dismissAlarm,
+    setLaunchpadMode,
+    toast,
+    showToast,
+  } = useStudy();
+
+  const [isAppFullscreen, setIsAppFullscreen] = useState(false);
+  const [themePopoverOpen, setThemePopoverOpen] = useState(false);
+  const [confirmResetProgress, setConfirmResetProgress] = useState(false);
+  const [tabletRailExpanded, setTabletRailExpanded] = useState(false);
+  const [androidHubOpen, setAndroidHubOpen] = useState(false);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [androidPrefs, setAndroidPrefs] = useState<AndroidDevicePreferences>(() => loadAndroidPrefs());
+  const sectionHistoryRef = useRef<WorkspaceSection[]>([]);
+  const lastRootBackPressRef = useRef<number>(0);
+
+  const updateAndroidPrefs = (patch: Partial<AndroidDevicePreferences>) => {
+    setAndroidPrefs((prev) => {
+      const next = { ...prev, ...patch };
+      saveAndroidPrefs(next);
+      return next;
+    });
+  };
+
+  const navigateToSection = (nextSection: WorkspaceSection) => {
+    if (nextSection !== activeSection) {
+      sectionHistoryRef.current = [...sectionHistoryRef.current.slice(-11), activeSection];
+      void triggerNativeHaptic('selection', androidPrefs.hapticsEnabled);
+      setActiveSection(nextSection);
+    }
+  };
+
+  // Hide native Android splash screen once shell mounts
+  useEffect(() => {
+    void hideNativeSplashScreen();
+  }, []);
+
+  // Sync Android system StatusBar & browser theme-color with active BELIVER theme
+  useEffect(() => {
+    void syncAndroidStatusBar(preferences.themeId, androidPrefs.statusBarSyncEnabled);
+  }, [preferences.themeId, androidPrefs.statusBarSyncEnabled]);
+
+  // Native Android hardware Back button & beliver:// deep-link listener
+  const backStateRef = useRef({
+    androidHubOpen,
+    mobileMenuOpen,
+    settingsModalOpen,
+    backupModalOpen,
+    geminiVaultOpen,
+    themePopoverOpen,
+    pomodoroOverlayOpen,
+    aiDrawerOpen,
+    sectionFocusMode,
+    activeSection,
+    doubleBackToExit: androidPrefs.doubleBackToExit,
+  });
+  backStateRef.current = {
+    androidHubOpen,
+    mobileMenuOpen,
+    settingsModalOpen,
+    backupModalOpen,
+    geminiVaultOpen,
+    themePopoverOpen,
+    pomodoroOverlayOpen,
+    aiDrawerOpen,
+    sectionFocusMode,
+    activeSection,
+    doubleBackToExit: androidPrefs.doubleBackToExit,
+  };
+
+  useEffect(() => {
+    return subscribeAndroidHardwareBack(
+      () => {
+        const snap = backStateRef.current;
+        const decision = resolveBackButtonAction({
+          ...snap,
+          sectionHistory: sectionHistoryRef.current,
+          lastRootBackPressMs: lastRootBackPressRef.current,
+          nowMs: Date.now(),
+        });
+
+        if (decision.action === 'close-overlay') {
+          if (decision.target === 'androidHub') setAndroidHubOpen(false);
+          else if (decision.target === 'mobileMenu') setMobileMenuOpen(false);
+          else if (decision.target === 'settings') setSettingsModalOpen(false);
+          else if (decision.target === 'backup') setBackupModalOpen(false);
+          else if (decision.target === 'geminiVault') setGeminiVaultOpen(false);
+          else if (decision.target === 'themePopover') setThemePopoverOpen(false);
+          else if (decision.target === 'pomodoroOverlay') setPomodoroOverlayOpen(false);
+          else if (decision.target === 'aiDrawer') setAiDrawerOpen(false);
+          return;
+        }
+        if (decision.action === 'exit-focus') {
+          setSectionFocusMode(false);
+          return;
+        }
+        if (decision.action === 'navigate-back') {
+          sectionHistoryRef.current = decision.remainingHistory;
+          setActiveSection(decision.nextSection);
+          return;
+        }
+        if (decision.action === 'navigate-home') {
+          setActiveSection(decision.nextSection);
+          return;
+        }
+        if (decision.action === 'prompt-exit-confirm') {
+          lastRootBackPressRef.current = Date.now();
+          showToast('Press back again to exit BELIVER', 'info');
+          return;
+        }
+        void exitAndroidApp();
+      },
+      (deepSection) => {
+        setActiveSection(deepSection);
+      }
+    );
+  }, [
+    setActiveSection,
+    setAiDrawerOpen,
+    setBackupModalOpen,
+    setGeminiVaultOpen,
+    setPomodoroOverlayOpen,
+    setSectionFocusMode,
+    setSettingsModalOpen,
+    showToast,
+  ]);
+
+  useEffect(() => {
+    if (!themePopoverOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setThemePopoverOpen(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [themePopoverOpen]);
+
+  useEffect(() => {
+    const onFsChange = () => {
+      setIsAppFullscreen(Boolean(document.fullscreenElement));
+    };
+    document.addEventListener('fullscreenchange', onFsChange);
+    return () => document.removeEventListener('fullscreenchange', onFsChange);
+  }, []);
+
+  // Gentle synthesized WebAudio chime + native Android notification when Pomodoro finishes
+  useEffect(() => {
+    if (!alarmActive) return;
+    void triggerNativeHaptic('success', androidPrefs.hapticsEnabled);
+    void fireNativeStudyNotification(
+      pomodoroMode === 'work' ? 'BELIVER Sprint Complete' : 'BELIVER Break Complete',
+      pomodoroMode === 'work'
+        ? 'Great focus session! Take a quick break or start your next sprint.'
+        : 'Break finished — ready to return to deep study.',
+      androidPrefs.studyNotificationsEnabled
+    );
+    try {
+      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (!AudioCtx) return;
+      const ctx = new AudioCtx();
+      const notes = [523.25, 659.25, 783.99, 1046.5];
+      notes.forEach((freq, idx) => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.value = freq;
+        const t0 = ctx.currentTime + idx * 0.14;
+        gain.gain.setValueAtTime(0.001, t0);
+        gain.gain.exponentialRampToValueAtTime(0.14, t0 + 0.03);
+        gain.gain.exponentialRampToValueAtTime(0.001, t0 + 0.42);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(t0);
+        osc.stop(t0 + 0.45);
+      });
+      window.setTimeout(() => {
+        void ctx.close().catch(() => {});
+      }, 1400);
+    } catch {
+      // Headless or blocked audio context — fallback banner remains visible
+    }
+  }, [alarmActive, androidPrefs.hapticsEnabled, androidPrefs.studyNotificationsEnabled, pomodoroMode]);
+
+  const toggleAppFullscreen = async () => {
+    try {
+      if (!document.fullscreenElement) {
+        await document.documentElement.requestFullscreen();
+      } else {
+        await document.exitFullscreen();
+      }
+    } catch {
+      showToast('Browser blocked fullscreen request inside embedded preview', 'info');
+    }
+  };
+
+  const activeNav = NAV_ITEMS.find((i) => i.id === activeSection) || NAV_ITEMS[0];
+  const hideChromeForSectionFocus = sectionFocusMode;
+
+  const handleGlobalContextMenu = (e: React.MouseEvent<HTMLDivElement>) => {
+    const target = e.target as HTMLElement | null;
+    if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) {
+      return;
+    }
+    e.preventDefault();
+  };
+
+  const activeThemeMeta = THEME_CATALOG.find((t) => t.id === preferences.themeId) || THEME_CATALOG[0];
+  const savedGeminiKeys = useMemo(() => normalizeGeminiKeys(preferences.geminiKeys), [preferences.geminiKeys]);
+  const activeKeySlotNum = clampGeminiKeyIndex(preferences.activeGeminiKeyIndex) + 1;
+  const populatedKeysCount = savedGeminiKeys.filter(Boolean).length;
+
+  const activeFocusTopicTitle = useMemo(() => {
+    if (pomodoroFocusLabel.topicId) {
+      const t = topics.find((item) => item.id === pomodoroFocusLabel.topicId);
+      if (t) return t.chapter;
+    }
+    if (pomodoroFocusLabel.subjectId) {
+      const s = subjects.find((item) => item.id === pomodoroFocusLabel.subjectId);
+      if (s) return s.code || s.name;
+    }
+    return pomodoroFocusLabel.customLabel.trim();
+  }, [pomodoroFocusLabel, subjects, topics]);
+
+  const activeCanvasWindowsCount = useMemo(
+    () => canvasWorkspace.tabs.filter((t) => t.kind !== 'launchpad').length,
+    [canvasWorkspace.tabs]
+  );
+
+  const compactWorkSurface = activeSection === 'canvas' || activeSection === 'notes';
+
+  const crossSectionVideoSlotRef = useRef<HTMLDivElement | null>(null);
+  const [dismissedCrossFloatTabId, setDismissedCrossFloatTabId] = useState<string | null>(null);
+
+  const playingCrossSectionTab = useMemo(() => {
+    if (activeSection === 'canvas' || canvasWorkspace.autoFloatPlayingVideo === false) return null;
+    const ytTabs = canvasWorkspace.tabs.filter((t) => t.kind === 'youtube');
+    for (const tab of ytTabs) {
+      if (tab.id === dismissedCrossFloatTabId) continue;
+      const key = resolveVideoProgressKey(tab);
+      const sess = canvasWorkspace.videoSessions?.[key] || canvasWorkspace.videoSessions?.[tab.id];
+      if (sess?.playbackState === 'playing') return tab;
+    }
+    return null;
+  }, [
+    activeSection,
+    canvasWorkspace.autoFloatPlayingVideo,
+    canvasWorkspace.tabs,
+    canvasWorkspace.videoSessions,
+    dismissedCrossFloatTabId,
+  ]);
+
+  useEffect(() => {
+    if (activeSection === 'canvas') {
+      setDismissedCrossFloatTabId(null);
+    }
+  }, [activeSection]);
+
+  useEffect(() => {
+    if (!playingCrossSectionTab || !crossSectionVideoSlotRef.current) return;
+    const tabId = playingCrossSectionTab.id;
+    registerVideoSlot(tabId, { el: crossSectionVideoSlotRef.current, zIndex: 45 });
+    return () => {
+      registerVideoSlot(tabId, null);
+    };
+  }, [playingCrossSectionTab]);
+
+  return (
+    <div
+      onContextMenu={handleGlobalContextMenu}
+      className="h-screen w-screen flex overflow-hidden text-slate-900 dark:text-slate-100 select-none md:select-auto"
+    >
+      {/* Adaptive Desktop / Laptop / Tablet Navigation Rail */}
+      {!hideChromeForSectionFocus && (
+        <aside
+          aria-label="Primary Navigation"
+          data-testid="primary-nav-sidebar"
+          className={`hidden md:flex flex-col border-r border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shrink-0 transition-[width] duration-150 relative z-30 no-print ${
+            preferences.sidebarCollapsed
+              ? 'w-[68px]'
+              : tabletRailExpanded
+                ? 'w-56 lg:w-56 xl:w-60'
+                : 'w-[68px] lg:w-56 xl:w-60'
+          }`}
+        >
+          {/* Edge-Docked Collapse / Expand Handle (Desktop/Laptop collapses; Tablet expands rail labels) */}
+          <button
+            type="button"
+            aria-label={preferences.sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+            onClick={() => {
+              if (window.innerWidth < 1024) {
+                setTabletRailExpanded((v) => !v);
+              } else {
+                toggleSidebarCollapsed();
+              }
+            }}
+            data-testid="sidebar-collapse-toggle"
+            className="absolute -right-3.5 top-10 z-40 w-7 h-7 rounded-full border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-500 hover:text-[var(--theme-accent)] hover:border-[var(--theme-accent)] shadow-sm flex items-center justify-center cursor-pointer transition-colors"
+            title={preferences.sidebarCollapsed ? 'Expand Sidebar' : 'Collapse Sidebar'}
+          >
+            {preferences.sidebarCollapsed ? <PanelLeftOpen className="w-3.5 h-3.5" /> : <PanelLeftClose className="w-3.5 h-3.5" />}
+          </button>
+
+          {/* Brand Row */}
+          <button
+            type="button"
+            onClick={() => setAndroidHubOpen(true)}
+            aria-label="Open BELIVER Android App Hub"
+            title="BELIVER Brand Logo & Native Android App Hub"
+            className={`h-14 flex items-center border-b border-slate-200 dark:border-slate-800 shrink-0 hover:bg-slate-50 dark:hover:bg-slate-800/60 transition-colors cursor-pointer text-left w-full ${
+              preferences.sidebarCollapsed
+                ? 'justify-center px-2'
+                : tabletRailExpanded
+                  ? 'px-3.5 gap-2.5'
+                  : 'justify-center px-2 lg:justify-start lg:px-3.5 lg:gap-2.5'
+            }`}
+          >
+            <BeliverBrandLogo className="w-9 h-9" />
+            <div
+              className={`min-w-0 ${
+                preferences.sidebarCollapsed
+                  ? 'hidden'
+                  : tabletRailExpanded
+                    ? 'block'
+                    : 'hidden lg:block'
+              }`}
+            >
+              <div className="font-display font-extrabold text-sm tracking-tight text-slate-900 dark:text-white truncate">
+                BELIVER
+              </div>
+              <div className="text-[10px] font-semibold text-[var(--theme-text-muted)] truncate">
+                {preferences.targetExam || 'Android Studio'}
+              </div>
+            </div>
+          </button>
+
+          {/* Primary Nav Links */}
+          <nav className="flex-1 p-2 space-y-1 overflow-y-auto">
+            {NAV_ITEMS.map(({ id, label, iconColor, Icon }) => {
+              const active = activeSection === id;
+              const showLabels =
+                !preferences.sidebarCollapsed && tabletRailExpanded ? true : !preferences.sidebarCollapsed;
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => navigateToSection(id)}
+                  title={label}
+                  className={`relative w-full min-h-[42px] flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-[13px] font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer studio-focus ${
+                    active
+                      ? 'bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white ring-1 ring-[var(--theme-accent)]/40'
+                      : 'text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800/80'
+                  } ${
+                    preferences.sidebarCollapsed
+                      ? 'justify-center'
+                      : tabletRailExpanded
+                        ? 'justify-start'
+                        : 'justify-center lg:justify-start'
+                  }`}
+                >
+                  {active && (
+                    <span
+                      aria-hidden="true"
+                      className="w-1 h-5 rounded-full bg-[var(--theme-accent)] shrink-0"
+                    />
+                  )}
+                  <Icon className={`w-4 h-4 shrink-0 ${active ? 'text-[var(--theme-accent)]' : iconColor}`} />
+                  {showLabels && (
+                    <span
+                      className={`truncate ${
+                        tabletRailExpanded ? 'inline' : 'hidden lg:inline'
+                      }`}
+                    >
+                      {label}
+                    </span>
+                  )}
+                  {showLabels && id === 'canvas' && activeCanvasWindowsCount > 0 && (
+                    <span
+                      className={`ml-auto text-[11px] font-mono font-semibold tabular-nums text-[var(--theme-text-muted)] ${
+                        tabletRailExpanded ? 'inline' : 'hidden lg:inline'
+                      }`}
+                    >
+                      {activeCanvasWindowsCount}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+
+          </nav>
+
+          {/* Bottom Utility Dock */}
+          <div className="p-2 border-t border-slate-200 dark:border-slate-800 space-y-1.5 shrink-0 relative">
+            <button
+              type="button"
+              data-testid="sidebar-gemini-vault-btn"
+              aria-label="Open Gemini API Keys and Model Selector"
+              onClick={() => setGeminiVaultOpen(true)}
+              title={`AI Keys & Model (${preferences.geminiModel || 'gemini-4-hydrogen'} · Key #${activeKeySlotNum})`}
+              className={`w-full min-h-[38px] flex items-center rounded-xl border transition-colors cursor-pointer ${
+                geminiVaultOpen
+                  ? 'border-violet-500 bg-violet-50 dark:bg-violet-950/40 text-violet-700 dark:text-violet-300'
+                  : 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/70 text-slate-800 dark:text-slate-100 hover:border-[var(--theme-accent)]'
+              } ${
+                preferences.sidebarCollapsed
+                  ? 'justify-center p-2'
+                  : tabletRailExpanded
+                    ? 'gap-2 px-2.5 py-1.5'
+                    : 'justify-center p-2 lg:justify-start lg:gap-2 lg:px-2.5 lg:py-1.5'
+              }`}
+            >
+              <KeyRound className="w-4 h-4 text-violet-500 shrink-0" />
+              {!preferences.sidebarCollapsed && (
+                <div
+                  className={`flex-1 min-w-0 items-center justify-between gap-1 ${
+                    tabletRailExpanded ? 'flex' : 'hidden lg:flex'
+                  }`}
+                >
+                  <span className="text-xs font-semibold truncate">AI Keys</span>
+                  <span className="text-[10px] font-mono font-bold text-[var(--theme-text-muted)] tabular-nums shrink-0">
+                    #{activeKeySlotNum}{populatedKeysCount > 0 ? `/${populatedKeysCount}` : ''}
+                  </span>
+                </div>
+              )}
+            </button>
+
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                onClick={() => setThemePopoverOpen((v) => !v)}
+                aria-label="Open Theme Studio"
+                title={`Theme: ${activeThemeMeta.name}`}
+                className={`flex-1 min-h-[36px] flex items-center gap-2 px-2 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/70 text-xs font-semibold hover:border-[var(--theme-accent)] cursor-pointer min-w-0 ${
+                  preferences.sidebarCollapsed
+                    ? 'justify-center'
+                    : tabletRailExpanded
+                      ? 'justify-start'
+                      : 'justify-center lg:justify-start'
+                }`}
+              >
+                <span
+                  className="w-3.5 h-3.5 rounded-full shrink-0 border border-slate-300"
+                  style={{ backgroundColor: activeThemeMeta.accentHex }}
+                />
+                {!preferences.sidebarCollapsed && (
+                  <span className={`truncate ${tabletRailExpanded ? 'inline' : 'hidden lg:inline'}`}>
+                    {activeThemeMeta.name}
+                  </span>
+                )}
+                {!preferences.sidebarCollapsed && (
+                  <Palette className={`w-3.5 h-3.5 text-slate-400 ml-auto shrink-0 ${tabletRailExpanded ? 'inline' : 'hidden lg:inline'}`} />
+                )}
+              </button>
+              {!preferences.sidebarCollapsed && (
+                <button
+                  type="button"
+                  aria-label="Cycle Next Theme"
+                  onClick={cycleNextTheme}
+                  title="Cycle Next Theme"
+                  className={`p-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/70 text-slate-600 dark:text-slate-300 hover:border-[var(--theme-accent)] cursor-pointer shrink-0 ${
+                    tabletRailExpanded ? 'inline-flex' : 'hidden lg:inline-flex'
+                  }`}
+                >
+                  <Shuffle className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+
+            <div
+              className={`grid gap-1 ${
+                preferences.sidebarCollapsed
+                  ? 'grid-cols-1'
+                  : tabletRailExpanded
+                    ? 'grid-cols-2'
+                    : 'grid-cols-1 lg:grid-cols-2'
+              }`}
+            >
+              <button
+                type="button"
+                aria-label="Open Study Settings"
+                onClick={() => setSettingsModalOpen(true)}
+                title="Study & Schedule Settings"
+                className="min-h-[34px] flex items-center justify-center gap-1 py-1.5 px-2 rounded-xl border border-slate-200 dark:border-slate-700 text-[11px] font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer whitespace-nowrap"
+              >
+                <Settings className="w-3.5 h-3.5 shrink-0" />
+                {!preferences.sidebarCollapsed && (
+                  <span className={tabletRailExpanded ? 'inline' : 'hidden lg:inline'}>Setup</span>
+                )}
+              </button>
+              <button
+                type="button"
+                aria-label="Open Backup and Restore"
+                onClick={() => setBackupModalOpen(true)}
+                title="Backup & Restore"
+                className="min-h-[34px] flex items-center justify-center gap-1 py-1.5 px-2 rounded-xl border border-slate-200 dark:border-slate-700 text-[11px] font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer whitespace-nowrap"
+              >
+                <Download className="w-3.5 h-3.5 shrink-0" />
+                {!preferences.sidebarCollapsed && (
+                  <span className={tabletRailExpanded ? 'inline' : 'hidden lg:inline'}>Backup</span>
+                )}
+              </button>
+            </div>
+
+            <button
+              type="button"
+              data-testid="sidebar-android-hub-btn"
+              aria-label="Open Native Android App Hub"
+              onClick={() => setAndroidHubOpen(true)}
+              title="Native Android App, Logo & APK Build"
+              className="w-full min-h-[36px] flex items-center justify-center gap-2 rounded-xl border border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 hover:border-emerald-500 cursor-pointer transition-colors whitespace-nowrap py-1.5 px-2 text-xs font-semibold"
+            >
+              <Smartphone className="w-3.5 h-3.5 shrink-0" />
+              {!preferences.sidebarCollapsed && (
+                <span className={tabletRailExpanded ? 'inline' : 'hidden lg:inline'}>
+                  Android App
+                </span>
+              )}
+            </button>
+
+            <button
+              type="button"
+              data-testid="sidebar-fullscreen-btn"
+              aria-label={isAppFullscreen ? 'Exit app fullscreen' : 'Enter app fullscreen'}
+              onClick={toggleAppFullscreen}
+              title={isAppFullscreen ? 'Exit App Fullscreen' : 'Enter App Fullscreen'}
+              className="w-full min-h-[36px] flex items-center justify-center gap-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/80 dark:bg-slate-800/70 text-slate-700 dark:text-slate-200 hover:border-[var(--theme-accent)] cursor-pointer transition-colors whitespace-nowrap py-1.5 px-2 text-xs font-semibold"
+            >
+              {isAppFullscreen ? (
+                <Minimize className="w-4 h-4 text-[var(--theme-accent)] shrink-0" />
+              ) : (
+                <Maximize className="w-4 h-4 text-[var(--theme-accent)] shrink-0" />
+              )}
+              {!preferences.sidebarCollapsed && (
+                <span className={tabletRailExpanded ? 'inline' : 'hidden lg:inline'}>
+                  {isAppFullscreen ? 'Exit Fullscreen' : 'Fullscreen'}
+                </span>
+              )}
+            </button>
+          </div>
+        </aside>
+      )}
+
+      {/* Main Column */}
+      <div className="flex-1 flex flex-col min-w-0 min-h-0 relative">
+        {/* Adaptive Context-Sensitive Header Bar */}
+        {!hideChromeForSectionFocus && (
+          <header
+            className={`${
+              compactWorkSurface ? 'h-11' : 'h-12'
+            } px-2.5 sm:px-4 md:px-5 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 glass-header flex items-center justify-between gap-2 sm:gap-3 shrink-0 no-print`}
+          >
+            {/* Zone 1: Mobile Brand Trigger + Active Section */}
+            <div className="flex items-center gap-2 min-w-0">
+              <button
+                type="button"
+                data-testid="mobile-brand-menu-btn"
+                aria-label="Open BELIVER mobile menu"
+                onClick={() => {
+                  void triggerNativeHaptic('light', androidPrefs.hapticsEnabled);
+                  setMobileMenuOpen(true);
+                }}
+                className="md:hidden min-h-[40px] min-w-[40px] -ml-1 flex items-center justify-center rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer shrink-0"
+              >
+                <BeliverBrandLogo className="w-8 h-8" roundedClassName="rounded-lg" />
+              </button>
+              <div
+                className={`hidden md:flex w-7 h-7 rounded-lg bg-gradient-to-br ${activeNav.badgeBg} text-white items-center justify-center shrink-0`}
+              >
+                <activeNav.Icon className="w-3.5 h-3.5" />
+              </div>
+              <h1 className="font-display font-bold text-[13px] sm:text-sm md:text-[15px] text-slate-900 dark:text-white truncate">
+                {activeNav.label}
+              </h1>
+              <LiveClockBadge />
+            </div>
+
+            {/* Zone 2 & 3: Workspace Jump + Pomodoro + AI Assist + Focus Mode */}
+            <div className="flex items-center gap-1 sm:gap-2 shrink-0">
+              <HeaderPomodoroControls activeFocusTopicTitle={activeFocusTopicTitle} />
+
+              <PWAInstallButton compact />
+
+              <button
+                type="button"
+                aria-label="AI Assist"
+                onClick={() => setAiDrawerOpen(!aiDrawerOpen)}
+                className={`inline-flex items-center gap-1.5 px-2 sm:px-3 py-1.5 rounded-xl text-xs font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  aiDrawerOpen
+                    ? 'bg-slate-900 text-white dark:bg-white dark:text-slate-900'
+                    : 'bg-[var(--theme-accent)] text-white hover:opacity-95'
+                }`}
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">AI Assist</span>
+              </button>
+
+              <button
+                type="button"
+                data-testid="header-focus-mode-btn"
+                aria-label={sectionFocusMode ? 'Exit Focus Mode' : 'Enter Focus Mode'}
+                onClick={() => setSectionFocusMode(!sectionFocusMode)}
+                title="Distraction-Free Workspace Focus (Esc to exit)"
+                className={`inline-flex items-center gap-1.5 px-2 sm:px-2.5 py-1.5 rounded-xl border text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  sectionFocusMode
+                    ? 'bg-slate-900 text-white border-slate-700 dark:bg-white dark:text-slate-900'
+                    : 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:border-[var(--theme-accent)]'
+                }`}
+              >
+                {sectionFocusMode ? <Minimize className="w-3.5 h-3.5" /> : <Maximize className="w-3.5 h-3.5" />}
+                <span className="hidden md:inline">{sectionFocusMode ? 'Unfocus' : 'Focus'}</span>
+              </button>
+            </div>
+          </header>
+        )}
+
+        {/* Persistent Alarm Banner when Focus Session Ends */}
+        {alarmActive && (
+          <div className="px-4 py-2 bg-gradient-to-r from-rose-600 to-amber-600 text-white flex items-center justify-between gap-3 text-xs font-bold shadow-md z-40 shrink-0 no-print">
+            <div className="flex items-center gap-2">
+              <AlarmClock className="w-4 h-4" />
+              <span>
+                {pomodoroMode === 'work'
+                  ? 'Study Sprint Complete! Log a quick break or start the next focus cycle.'
+                  : 'Break Timer Finished — Ready to jump back into deep focus.'}
+              </span>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  dismissAlarm();
+                  cyclePomodoroMode();
+                }}
+                className="px-2.5 py-1 rounded bg-white text-rose-700 font-bold cursor-pointer"
+              >
+                Switch Mode
+              </button>
+              <button
+                type="button"
+                onClick={dismissAlarm}
+                className="px-2.5 py-1 rounded bg-black/25 text-white hover:bg-black/40 cursor-pointer"
+              >
+                Dismiss
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Section Focus Docked Control Bar (Non-overlapping, clean typography) */}
+        {hideChromeForSectionFocus && (
+          <header
+            data-testid="focus-mode-dock-bar"
+            className="h-10 px-3 md:px-4 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex items-center justify-between gap-2 shrink-0 z-30 no-print"
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              <div
+                className={`w-6 h-6 rounded-lg bg-gradient-to-br ${activeNav.badgeBg} text-white flex items-center justify-center shrink-0`}
+              >
+                <activeNav.Icon className="w-3.5 h-3.5" />
+              </div>
+              <span className="font-display font-bold text-xs sm:text-sm text-slate-900 dark:text-white truncate">
+                {activeNav.label}
+              </span>
+              <span className="hidden sm:inline text-[11px] font-medium text-[var(--theme-text-muted)] shrink-0">
+                · Focus
+              </span>
+            </div>
+
+            <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+              <FocusBarPomodoroControls />
+
+              <button
+                type="button"
+                data-testid="focus-bar-ai-assist"
+                onClick={() => setAiDrawerOpen(!aiDrawerOpen)}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-semibold cursor-pointer whitespace-nowrap ${
+                  aiDrawerOpen
+                    ? 'bg-slate-900 text-white dark:bg-white dark:text-slate-900'
+                    : 'bg-[var(--theme-accent)] text-white'
+                }`}
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">AI Assist</span>
+              </button>
+
+              <button
+                type="button"
+                data-testid="exit-focus-mode-btn"
+                onClick={() => setSectionFocusMode(false)}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-900 dark:bg-slate-800 text-white text-xs font-semibold border border-slate-700 hover:bg-slate-800 cursor-pointer whitespace-nowrap"
+              >
+                <Minimize className="w-3.5 h-3.5" />
+                <span>Exit Focus<span className="hidden md:inline"> (Esc)</span></span>
+              </button>
+            </div>
+          </header>
+        )}
+
+        {/* Active Workspace View */}
+        <main className="flex-1 min-h-0 overflow-hidden">{children}</main>
+
+        {/* Mobile Bottom Thumb-Zone Navigation Bar (< 768px, strictly <= 15% aggregate height) */}
+        {!hideChromeForSectionFocus && (
+          <nav
+            aria-label="Mobile Navigation"
+            data-testid="mobile-bottom-nav"
+            className="md:hidden grid grid-cols-6 items-center border-t border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 h-14 pb-safe px-1 shrink-0 no-print"
+          >
+            {NAV_ITEMS.map(({ id, shortLabel, iconColor, Icon }) => {
+              const active = activeSection === id;
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => navigateToSection(id)}
+                  className={`relative min-h-[44px] flex flex-col items-center justify-center gap-0.5 px-1 py-1 rounded-xl text-[10px] font-semibold cursor-pointer ${
+                    active ? 'text-[var(--theme-accent)]' : 'text-slate-500 dark:text-slate-400'
+                  }`}
+                >
+                  {active && (
+                    <span
+                      aria-hidden="true"
+                      className="w-5 h-0.5 rounded-full bg-[var(--theme-accent)] absolute top-0.5"
+                    />
+                  )}
+                  <Icon className={`w-4 h-4 ${active ? 'text-[var(--theme-accent)]' : iconColor}`} />
+                  <span className="truncate max-w-full">{shortLabel}</span>
+                </button>
+              );
+            })}
+          </nav>
+        )}
+      </div>
+
+      {/* Contextual AI Drawer */}
+      <ContextualAiDrawer />
+
+      {/* Automatic Cross-Section Floating Video Slot (Zero duplicate players — binds directly to PersistentYouTubeLayer) */}
+      {playingCrossSectionTab && (
+        <aside
+          aria-label="Playing Lecture Floating Window"
+          className="fixed bottom-16 md:bottom-5 right-5 z-40 w-80 max-w-[calc(100vw-2rem)] rounded-2xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-2xl overflow-hidden no-print"
+        >
+          <div className="flex items-center justify-between gap-2 px-3 py-2 bg-slate-900 text-white text-xs font-semibold">
+            <div className="flex items-center gap-1.5 min-w-0">
+              <Youtube className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+              <span className="truncate">{playingCrossSectionTab.title}</span>
+            </div>
+            <div className="flex items-center gap-1 shrink-0">
+              <button
+                type="button"
+                onClick={() => getVideoCommandController(playingCrossSectionTab.id)?.pause()}
+                aria-label="Pause floating lecture"
+                className="p-1 rounded hover:bg-white/15 cursor-pointer"
+                title="Pause"
+              >
+                <Pause className="w-3 h-3" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveSection('canvas')}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-indigo-600 hover:bg-indigo-500 text-[11px] font-semibold cursor-pointer"
+                title="Return to Canvas Studies"
+              >
+                <ArrowUpRight className="w-3 h-3" /> Canvas
+              </button>
+              <button
+                type="button"
+                aria-label="Dismiss cross-section float"
+                onClick={() => {
+                  getVideoCommandController(playingCrossSectionTab.id)?.pause();
+                  setDismissedCrossFloatTabId(playingCrossSectionTab.id);
+                }}
+                className="p-1 rounded hover:bg-white/15 cursor-pointer"
+                title="Pause & hide mini-window"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+          <div ref={crossSectionVideoSlotRef} className="aspect-video w-full bg-black" />
+        </aside>
+      )}
+
+      {/* Global Persistent YouTube & Drive/Web Engines (Never unmount across pane/layout/section transitions) */}
+      <PersistentYouTubeLayer />
+      <PersistentWebDriveLayer />
+
+      {/* Focus Mode Studio Fullscreen Overlay */}
+      {pomodoroOverlayOpen && <FocusModeStudioModal activeFocusTopicTitle={activeFocusTopicTitle} />}
+
+      {/* Study & Schedule Settings Configuration Modal */}
+      {settingsModalOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Study and Schedule Settings"
+          className="fixed inset-0 z-[80] bg-slate-950/75 flex items-center justify-center p-4 no-print"
+        >
+          <div className="w-full max-w-lg rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 space-y-4 shadow-2xl max-h-[90vh] overflow-y-auto">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <SlidersHorizontal className="w-4 h-4 text-indigo-500" />
+                <h3 className="font-display font-bold text-base">Workspace & Study Horizon Setup</h3>
+              </div>
+              <button
+                type="button"
+                aria-label="Close Settings"
+                onClick={() => {
+                  setConfirmResetProgress(false);
+                  setSettingsModalOpen(false);
+                }}
+                className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+              <label className="font-semibold space-y-1">
+                <span>Target Exam Track</span>
+                <input
+                  type="text"
+                  value={preferences.targetExam}
+                  onChange={(e) => updatePreferences({ targetExam: e.target.value })}
+                  className="w-full px-3 py-2 rounded-lg border text-xs"
+                  placeholder="e.g. CA Inter / UPSC / NEET"
+                />
+              </label>
+              <label className="font-semibold space-y-1">
+                <span>Daily Study Capacity (hrs/day)</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={16}
+                  step={0.5}
+                  value={scheduleConfig.dailyStudyHours}
+                  onChange={(e) => updateScheduleConfig({ dailyStudyHours: Math.max(1, Number(e.target.value) || 6) })}
+                  className="w-full px-3 py-2 rounded-lg border text-xs"
+                />
+              </label>
+              <label className="font-semibold space-y-1">
+                <span>Plan Start Date</span>
+                <input
+                  type="date"
+                  value={preferences.planStartDate}
+                  onChange={(e) => updatePreferences({ planStartDate: e.target.value })}
+                  className="w-full px-3 py-2 rounded-lg border text-xs"
+                />
+              </label>
+              <label className="font-semibold space-y-1">
+                <span>Target Completion End Date</span>
+                <input
+                  type="date"
+                  value={preferences.targetEndDate}
+                  onChange={(e) => updatePreferences({ targetEndDate: e.target.value })}
+                  className="w-full px-3 py-2 rounded-lg border text-xs"
+                />
+              </label>
+              <label className="font-semibold space-y-1">
+                <span>Exam Cutoff Date</span>
+                <input
+                  type="date"
+                  value={scheduleConfig.examCutoffDate}
+                  onChange={(e) => updateScheduleConfig({ examCutoffDate: e.target.value })}
+                  className="w-full px-3 py-2 rounded-lg border text-xs"
+                />
+              </label>
+              <label className="font-semibold space-y-1">
+                <span>Daily Revision Cap</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={25}
+                  value={scheduleConfig.dailyRevisionCap}
+                  onChange={(e) => updateScheduleConfig({ dailyRevisionCap: Math.max(1, Number(e.target.value) || 6) })}
+                  className="w-full px-3 py-2 rounded-lg border text-xs"
+                />
+              </label>
+            </div>
+
+            <div className="space-y-1.5">
+              <div className="text-xs font-semibold">Off-Weekdays (Skipped in Catch-Up & Daily Pace)</div>
+              <div className="flex flex-wrap gap-1.5">
+                {WEEKDAYS.map((day, idx) => {
+                  const isOff = scheduleConfig.offWeekdays.includes(idx);
+                  return (
+                    <button
+                      key={day}
+                      type="button"
+                      onClick={() => {
+                        const next = isOff
+                          ? scheduleConfig.offWeekdays.filter((d) => d !== idx)
+                          : [...scheduleConfig.offWeekdays, idx];
+                        updateScheduleConfig({ offWeekdays: next });
+                      }}
+                      className={`px-2.5 py-1 rounded-lg text-xs font-semibold border cursor-pointer ${
+                        isOff
+                          ? 'bg-rose-600 text-white border-rose-600'
+                          : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                      }`}
+                    >
+                      {day}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Safe Progress Reset */}
+            <div className="pt-3 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3">
+              <div>
+                <div className="text-xs font-bold text-rose-600">Reset Syllabus Progress</div>
+                <div className="text-[11px] text-slate-500">Clears completion ticks & revision loops safely (keeps topics).</div>
+              </div>
+              {!confirmResetProgress ? (
+                <button
+                  type="button"
+                  onClick={() => setConfirmResetProgress(true)}
+                  className="px-3 py-1.5 rounded-lg border border-rose-300 text-rose-600 text-xs font-bold cursor-pointer shrink-0"
+                >
+                  Reset Ticks
+                </button>
+              ) : (
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      resetSyllabusProgressSafe();
+                      setConfirmResetProgress(false);
+                    }}
+                    className="px-3 py-1.5 rounded-lg bg-rose-600 text-white text-xs font-bold cursor-pointer"
+                  >
+                    Confirm Reset
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmResetProgress(false)}
+                    className="px-2 py-1.5 rounded-lg border text-xs cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Floating Theme Studio Popover (Detached from sidebar width so collapsing never clips it) */}
+      {themePopoverOpen && (
+        <>
+          <div
+            aria-hidden="true"
+            onClick={() => setThemePopoverOpen(false)}
+            className="fixed inset-0 z-[75] bg-slate-950/15 no-print"
+          />
+          <div
+            role="dialog"
+            aria-label="Theme Studio Catalog"
+            className={`fixed bottom-24 z-[80] w-72 rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-2xl p-3.5 space-y-2.5 no-print ${
+              preferences.sidebarCollapsed ? 'left-[82px]' : 'left-3'
+            }`}
+          >
+            <div className="flex items-center justify-between">
+              <span className="text-[11px] font-extrabold uppercase tracking-wider text-indigo-500">
+                Theme Studio (8)
+              </span>
+              <button
+                type="button"
+                aria-label="Close Theme Studio"
+                onClick={() => setThemePopoverOpen(false)}
+                className="p-1 rounded-md text-slate-400 hover:text-slate-600 cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+            <div className="grid grid-cols-2 gap-1.5">
+              {THEME_CATALOG.map((t) => {
+                const selected = preferences.themeId === t.id;
+                return (
+                  <button
+                    key={t.id}
+                    type="button"
+                    onClick={() => {
+                      setThemeId(t.id);
+                      setThemePopoverOpen(false);
+                    }}
+                    className={`flex items-center gap-2 px-2.5 py-2 rounded-xl border text-left text-[11px] font-semibold cursor-pointer transition-all ${
+                      selected
+                        ? 'border-indigo-500 ring-1 ring-indigo-500 bg-indigo-50/70 dark:bg-indigo-950/40'
+                        : 'border-slate-200 dark:border-slate-700 hover:border-indigo-400'
+                    }`}
+                  >
+                    <span
+                      className="w-3.5 h-3.5 rounded-full shrink-0 border border-white/40 shadow-xs"
+                      style={{ background: `linear-gradient(135deg, ${t.appHex} 45%, ${t.accentHex} 55%)` }}
+                    />
+                    <span className="truncate">{t.name.split(' ')[0]}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </>
+      )}
+
+      {/* Mobile Native Android Bottom Sheet Menu (< 768px) */}
+      {mobileMenuOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="BELIVER App Menu"
+          data-testid="mobile-android-sheet"
+          className="fixed inset-0 z-[82] md:hidden bg-slate-950/65 flex items-end justify-center no-print"
+          onClick={() => setMobileMenuOpen(false)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full rounded-t-3xl bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 px-4 pt-3 pb-safe shadow-2xl space-y-4"
+          >
+            <div className="w-10 h-1.5 rounded-full bg-slate-300 dark:bg-slate-700 mx-auto" aria-hidden="true" />
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex items-center gap-3 min-w-0">
+                <BeliverBrandLogo className="w-11 h-11" />
+                <div className="min-w-0">
+                  <div className="font-display font-extrabold text-base text-slate-900 dark:text-white truncate">
+                    BELIVER
+                  </div>
+                  <div className="text-xs text-slate-500 dark:text-slate-400 truncate">
+                    {preferences.targetExam || 'Strategic Ranker Studio'}
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                aria-label="Close mobile menu"
+                onClick={() => setMobileMenuOpen(false)}
+                className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2.5 pb-3">
+              <button
+                type="button"
+                onClick={() => {
+                  setMobileMenuOpen(false);
+                  setAndroidHubOpen(true);
+                }}
+                className="min-h-[48px] flex items-center gap-2.5 px-3.5 py-2.5 rounded-2xl border border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 text-xs font-bold cursor-pointer text-left"
+              >
+                <Smartphone className="w-4 h-4 shrink-0" />
+                <span>Android App</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setMobileMenuOpen(false);
+                  setThemePopoverOpen(true);
+                }}
+                className="min-h-[48px] flex items-center gap-2.5 px-3.5 py-2.5 rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/70 text-slate-800 dark:text-slate-100 text-xs font-semibold cursor-pointer text-left"
+              >
+                <Palette className="w-4 h-4 text-indigo-500 shrink-0" />
+                <span>Themes ({activeThemeMeta.name.split(' ')[0]})</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setMobileMenuOpen(false);
+                  setGeminiVaultOpen(true);
+                }}
+                className="min-h-[48px] flex items-center gap-2.5 px-3.5 py-2.5 rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/70 text-slate-800 dark:text-slate-100 text-xs font-semibold cursor-pointer text-left"
+              >
+                <KeyRound className="w-4 h-4 text-violet-500 shrink-0" />
+                <span>AI Keys (#{activeKeySlotNum})</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setMobileMenuOpen(false);
+                  setSettingsModalOpen(true);
+                }}
+                className="min-h-[48px] flex items-center gap-2.5 px-3.5 py-2.5 rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/70 text-slate-800 dark:text-slate-100 text-xs font-semibold cursor-pointer text-left"
+              >
+                <Settings className="w-4 h-4 text-slate-500 shrink-0" />
+                <span>Study Setup</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setMobileMenuOpen(false);
+                  setBackupModalOpen(true);
+                }}
+                className="min-h-[48px] flex items-center gap-2.5 px-3.5 py-2.5 rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/70 text-slate-800 dark:text-slate-100 text-xs font-semibold cursor-pointer text-left"
+              >
+                <Download className="w-4 h-4 text-cyan-500 shrink-0" />
+                <span>Backup & Restore</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setMobileMenuOpen(false);
+                  void toggleAppFullscreen();
+                }}
+                className="min-h-[48px] flex items-center gap-2.5 px-3.5 py-2.5 rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/70 text-slate-800 dark:text-slate-100 text-xs font-semibold cursor-pointer text-left"
+              >
+                {isAppFullscreen ? <Minimize className="w-4 h-4 shrink-0" /> : <Maximize className="w-4 h-4 shrink-0" />}
+                <span>{isAppFullscreen ? 'Exit Fullscreen' : 'Fullscreen'}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Native Android App & Logo Hub Modal */}
+      <AndroidAppModal
+        open={androidHubOpen}
+        onClose={() => setAndroidHubOpen(false)}
+        prefs={androidPrefs}
+        onUpdatePrefs={updateAndroidPrefs}
+        onToast={showToast}
+      />
+
+      {/* Upgraded Snapshot & Recovery Vault Dialog */}
+      <BackupVaultModal />
+
+      {/* Gemini 5-Slot API Key Vault & Model Engine */}
+      <GeminiVaultModal />
+
+      {/* Non-blocking Toast */}
+      {toast && (
+        <div
+          role="status"
+          className={`fixed bottom-16 md:bottom-5 left-1/2 -translate-x-1/2 z-[90] inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-semibold shadow-lg border no-print ${
+            toast.tone === 'error'
+              ? 'bg-rose-600 text-white border-rose-500'
+              : toast.tone === 'success'
+                ? 'bg-emerald-600 text-white border-emerald-500'
+                : 'bg-slate-900 text-white border-slate-700'
+          }`}
+        >
+          <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+          <span>{toast.text}</span>
+        </div>
+      )}
+
+      {/* Global Card Long-Press & Right-Click Canvas Launch Menu */}
+      <CardLaunchMenuHost />
+
+      {/* Offline Status Indicator */}
+      <OfflineIndicator />
+    </div>
+  );
+}

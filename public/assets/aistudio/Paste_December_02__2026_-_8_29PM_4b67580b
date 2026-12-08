@@ -1,0 +1,1118 @@
+CANVAS STUDIO 3.1 — PREMIUM FLUID MULTITASKING, EXTENDED CANVAS, TOUCH & GESTURE ENGINE, AND COMPLETE NOTES EXPERIENCE UPGRADE
+
+PRIMARY INSTRUCTION
+
+Upgrade the existing Canvas Studio project currently loaded in Google AI Studio.
+
+This is a continuation of the already-upgraded Canvas Studio 3.0 project. Build directly upon the current project and its existing architecture, functionality, components, and data.
+
+Do not start a new application. Do not revert to an older version. Do not conduct a separate audit-and-report phase. Do not spend this update producing an assessment document instead of implementing the upgrade.
+
+Understand the current implementation as necessary to integrate the new features correctly, then proceed directly with implementation.
+
+The objective is to bring Canvas Studio to the level of refinement, responsiveness, interaction quality, reliability, and product engineering expected from a leading premium technology company.
+
+Use Apple's product-engineering philosophy as a quality benchmark: intuitive interactions, exceptional touch responsiveness, predictable behavior, precise motion, accessibility, consistency, attention to detail, and seamless integration between hardware input and software behavior.
+
+This is an inspiration for quality, not an instruction to copy Apple's interfaces, gestures, visual identity, icons, or proprietary interaction designs. Create an original Canvas Studio experience.
+
+Preserve working features and existing user data. Do not remove functionality simply because it is difficult to integrate. Avoid unnecessary rewrites of functioning subsystems.
+
+Implement the complete upgrade, not just a visual prototype.
+
+---
+
+PART 1 — EXTENDED FLUID CANVAS MULTITASKING
+
+1. Build a genuine extended virtual workspace
+
+Implement the advanced extended-canvas multitasking system discussed for Canvas Studio.
+
+This must be a genuine spatial window-management system, not simply a horizontally scrollable container or a conventional split-screen layout.
+
+The workspace must have a virtual coordinate system that can extend beyond the physical screen. The visible viewport should behave like a window into a larger, intelligently managed workspace.
+
+The user should be able to keep a primary resource comfortably visible while additional resources remain positioned in supporting or off-screen regions.
+
+Implement:
+
+- A primary focus window.
+- Multiple secondary windows.
+- Off-screen supporting windows.
+- Coordinated secondary-window presentation.
+- Independent window identity and state.
+- Independent window size and position.
+- Persistent window dimensions when moving between focus and supporting positions.
+- Smooth transitions between visible and extended regions.
+- Multiple secondary resources, including three or more.
+- Dynamic focus switching.
+- Window repositioning.
+- Drag-and-drop between workspace regions.
+- Adaptive workspace boundaries.
+- An overview of the complete workspace arrangement.
+- Save and restore of workspace arrangements.
+- Restoration of the previous window layout when reopening a workspace.
+
+The user must always be able to discover and access off-screen windows. No window should become lost, inaccessible, or silently abandoned outside the visible area.
+
+2. Extended-canvas interaction
+
+Create a sophisticated system for revealing and navigating extended workspace regions.
+
+Support:
+
+- Touch-driven navigation.
+- Edge-based reveal interactions.
+- Swipe-based secondary-window presentation.
+- Window overview and navigator controls.
+- Dragging windows between visible and off-screen positions.
+- Smooth transitions when bringing a supporting window into focus.
+- Returning a window to its previous position.
+- Switching the primary window without recreating the underlying resource.
+- Navigating between multiple supporting windows.
+- A clear indication of where hidden or supporting windows are located.
+
+Do not force users to repeatedly navigate through menus to access their supporting windows.
+
+The interaction should feel spatial, natural, predictable, and effortless.
+
+3. Intelligent extended-window behavior
+
+The system must understand the relationship between the primary window and supporting windows.
+
+Examples:
+
+- A lecture video can remain the primary window while notes and a browser remain available as supporting windows.
+- A PDF can be the primary window while a calculator, notes document, and reference browser remain accessible.
+- A browser can become primary while a video or document remains available in the extended workspace.
+- A user should be able to switch between these arrangements without losing playback position, editing state, scroll position, authentication state, or other resource-specific state.
+
+Do not automatically rearrange the entire workspace whenever the user changes focus.
+
+Preserve user-created arrangements unless the user explicitly changes them or requests an adaptive layout.
+
+---
+
+PART 2 — ADVANCED CANVAS WINDOW MANAGEMENT
+
+4. Unified window-management architecture
+
+Integrate the following into one coordinated system:
+
+1. Focus Stage.
+2. Fluid Split.
+3. Extended Virtual Canvas.
+4. Supporting Workspace.
+5. Floating Windows.
+6. Docking and Snapping.
+7. Spatial Workspace.
+8. Window Navigator.
+
+These must not become separate, competing workspace systems.
+
+A resource should retain its identity and internal state regardless of whether it is displayed as:
+
+- A primary window.
+- A split pane.
+- A supporting window.
+- An extended-canvas window.
+- A floating window.
+- A spatial workspace item.
+
+Changing presentation must not unnecessarily destroy and recreate the underlying resource.
+
+5. Advanced adaptive split-screen engine
+
+Upgrade the split-screen system to support flexible and asymmetric arrangements.
+
+Requirements:
+
+- Full adaptive split ratios.
+- Unequal pane sizes.
+- Horizontal and vertical splits.
+- Nested split arrangements.
+- Multiple visible windows.
+- Three or more windows where screen dimensions permit.
+- Dynamic split creation and removal.
+- Drag-to-resize dividers.
+- Touch-based divider resizing.
+- Smooth expansion and contraction.
+- Docking a floating window into a split arrangement.
+- Moving a split window into the extended workspace.
+- Restoring previous pane dimensions.
+- Content-aware minimum dimensions.
+- Intelligent behavior on narrow screens.
+- No arbitrary four-window limit.
+
+The system must not compress every window into an unusable size simply to display more windows.
+
+When available space becomes insufficient, intelligently move supporting resources into the extended workspace while preserving their state.
+
+Do not unexpectedly rearrange a user's layout during active interaction.
+
+6. Floating-window engine
+
+Create a professional desktop-grade floating-window system.
+
+Every floating window should support:
+
+- Dragging.
+- Resizing from all appropriate edges and corners.
+- Minimize.
+- Maximize.
+- Restore.
+- Close.
+- Dock.
+- Snap.
+- Bring to front.
+- Send to background.
+- Independent z-order.
+- Window focus management.
+- Window restoration.
+- Movement between workspace regions.
+- Adaptive minimum and maximum dimensions.
+
+Floating windows must work naturally with touch, mouse, trackpad, and keyboard.
+
+The resize handles must be comfortably usable on touchscreens without appearing visually oversized.
+
+Prevent windows from becoming permanently inaccessible beyond the workspace boundaries. Provide a recovery mechanism for any window that has moved outside the usable area.
+
+Implement sensible content-specific minimum sizes rather than using one arbitrary minimum for every resource.
+
+7. Three-dot window menu
+
+Create a consistent, context-aware three-dot menu for windows.
+
+Provide relevant actions such as:
+
+- Move to focus.
+- Move to supporting workspace.
+- Move to extended canvas.
+- Convert to floating window.
+- Split with another window.
+- Dock.
+- Resize options.
+- Minimize.
+- Maximize.
+- Restore.
+- Duplicate where supported.
+- Close.
+
+Only show actions that are valid for the selected resource and its current state.
+
+Keep the menu compact, organized, responsive, and easy to use with touch.
+
+---
+
+PART 3 — COMPLETE TOUCH RESPONSIVENESS AND GESTURE ENGINE
+
+8. Treat touch interaction as a core product subsystem
+
+Do not treat touch support as a responsive CSS adjustment or an additional layer added after desktop interactions.
+
+Build a dedicated, coordinated interaction system for Canvas Study.
+
+Every gesture must have a defined purpose, activation condition, priority, boundary, cancellation behavior, and interaction result.
+
+The entire experience must feel native-quality on phones, tablets, foldables, touch laptops, and desktop devices.
+
+Support:
+
+- Single-touch interaction.
+- Multi-touch interaction.
+- Mouse interaction.
+- Trackpad interaction.
+- Keyboard interaction.
+- Stylus input where supported.
+- Hybrid touch-and-pointer devices.
+
+Input methods must work together without producing contradictory behavior.
+
+9. Gesture system and gesture catalogue
+
+Implement a consistent gesture system covering the following categories.
+
+A. Basic gestures
+
+- Single tap.
+- Double tap.
+- Long press.
+- Press and hold.
+- Short swipe.
+- Long swipe.
+- Directional swipe.
+- Edge swipe.
+- Drag.
+- Drop.
+- Flick.
+- Tap outside to dismiss where appropriate.
+
+Each gesture must have clear activation rules and must not accidentally trigger another action.
+
+B. Canvas navigation gestures
+
+- One-finger pan where the active canvas context permits it.
+- Two-finger pan.
+- Pinch to zoom.
+- Pinch to zoom out.
+- Double-tap zoom where appropriate.
+- Momentum-based movement.
+- Controlled zoom boundaries.
+- Smooth zoom transitions.
+- Return to a useful default view.
+- Fit-to-content and fit-to-workspace actions.
+
+Zoom must use a stable focal point so the content beneath the user's fingers does not jump unexpectedly.
+
+C. Window gestures
+
+- Drag a window using its designated drag area.
+- Resize from edges and corners.
+- Swipe to reveal supporting windows.
+- Swipe to switch between appropriate workspace regions.
+- Drag a window into the extended canvas.
+- Drag a window into a split target.
+- Drag to dock.
+- Long-press a window to expose contextual actions where appropriate.
+- Gesture-based focus switching.
+- Gesture-based minimize and restore where discoverable and appropriate.
+
+D. Split-screen gestures
+
+- Drag split dividers.
+- Expand a pane.
+- Contract a pane.
+- Move a pane into another arrangement.
+- Drag a floating window into a split target.
+- Swap pane positions.
+- Restore previous split ratios.
+- Change split orientation where supported.
+
+E. Floating-window gestures
+
+- Move.
+- Resize.
+- Snap.
+- Dock.
+- Minimize.
+- Restore.
+- Bring to focus.
+- Reposition using touch.
+- Recover a partially off-screen window.
+
+F. Spatial workspace gestures
+
+- Pan around the spatial surface.
+- Zoom.
+- Select.
+- Multi-select where supported.
+- Drag resources.
+- Reposition objects.
+- Resize objects.
+- Connect or organize objects where supported.
+- Open a resource into a full workspace window.
+
+G. Notes and editing gestures
+
+- Select text.
+- Move the text cursor.
+- Select a word or paragraph.
+- Drag selected text.
+- Scroll without accidentally selecting text.
+- Use touch-friendly editing controls.
+- Reorder supported blocks.
+- Resize supported embedded objects.
+- Open contextual editing actions.
+
+Do not introduce gestures that conflict with the normal behavior of text fields, editors, video players, browsers, PDF viewers, or other embedded resources.
+
+10. Gesture boundaries and conflict-resolution engine
+
+This is one of the most important requirements.
+
+Create a centralized gesture-recognition and conflict-resolution architecture.
+
+Do not implement unrelated gesture handlers independently inside every component without coordination.
+
+Define which component owns a gesture based on the current interaction context.
+
+Examples:
+
+- When a user touches a video, the video player must receive its normal playback controls.
+- When a user scrolls inside a document, the document should scroll instead of moving the entire workspace.
+- When a user drags a window from its title or designated drag region, the window should move.
+- When a user interacts with a split divider, the divider should resize.
+- When a user pinches inside a zoomable PDF, the PDF should zoom instead of the entire workspace.
+- When a user pinches on the spatial canvas background, the spatial canvas should zoom.
+- When a user selects text, the selection must not accidentally become a window drag.
+- When a user writes with a stylus, workspace navigation must not interfere with writing.
+
+Implement explicit gesture ownership, priorities, and boundaries.
+
+Required interaction safeguards
+
+- Clearly defined gesture activation thresholds.
+- Directional intent detection.
+- Minimum movement before drag activation.
+- Velocity and distance interpretation for flicks.
+- Touch slop to prevent accidental activation.
+- Pointer capture where appropriate.
+- Correct pointer cancellation.
+- Handling of lost pointer capture.
+- Handling of window blur.
+- Handling of component unmount during interaction.
+- Cleanup of active gestures.
+- No stuck drag or resize states.
+- No duplicate gesture execution.
+- No accidental double activation.
+- No unintended browser navigation from internal gestures.
+- No unwanted text selection during window dragging.
+- No accidental workspace movement while editing content.
+- No unexpected scroll locking.
+- Correct handling of multiple simultaneous pointers.
+
+Use appropriate browser-native touch and pointer behavior. Apply "touch-action" restrictions only where needed and never disable normal scrolling or accessibility behavior across the entire application.
+
+11. Edge gesture boundaries
+
+Edge gestures must be carefully designed.
+
+The system must distinguish:
+
+- Canvas edge navigation.
+- Window reveal gestures.
+- Window dragging.
+- Browser navigation gestures.
+- Device-level system gestures.
+- Normal scrolling.
+- Split-divider interaction.
+
+Do not create an edge gesture that traps users or conflicts unnecessarily with Android, iOS, or browser navigation.
+
+Provide visible and discoverable alternatives for gestures that might be difficult to discover.
+
+Allow users to perform essential actions through buttons or menus as well as gestures.
+
+12. Gesture feedback and motion quality
+
+Every gesture must provide immediate, appropriate feedback.
+
+Examples:
+
+- A window visibly responds when selected.
+- A split divider provides clear feedback while resizing.
+- Dock targets become visible when a window approaches them.
+- A valid drop target responds before the user releases.
+- Invalid drop targets communicate that the action is unavailable.
+- Snapping uses smooth, controlled motion.
+- Focus changes are visually clear.
+- Extended windows respond naturally when revealed.
+- Pinch zoom remains stable and predictable.
+- Dragging never feels delayed or detached from the finger.
+
+Avoid excessive bounce, unnecessary animations, or decorative motion that slows interaction.
+
+Motion should feel controlled, precise, fluid, and purposeful.
+
+Respect reduced-motion preferences.
+
+---
+
+PART 4 — TOUCH-FIRST RESPONSIVE DESIGN
+
+13. Build for phones, tablets, foldables, and desktop
+
+Do not merely shrink the desktop interface for mobile.
+
+Use adaptive interaction and layout decisions based on:
+
+- Viewport size.
+- Available workspace dimensions.
+- Device orientation.
+- Pointer capabilities.
+- Touch capabilities.
+- Window count.
+- Active resource type.
+- Available content dimensions.
+
+Support:
+
+- Portrait phones.
+- Landscape phones.
+- Tablets.
+- Foldable devices.
+- Large-screen tablets.
+- Touch laptops.
+- Desktop browsers.
+
+Use safe areas and account for device cutouts, system bars, browser chrome, and changing viewport dimensions.
+
+The workspace must remain stable when:
+
+- The device rotates.
+- The browser window resizes.
+- A keyboard opens.
+- The viewport changes.
+- A foldable device changes posture.
+- A window enters or exits fullscreen.
+- A floating window is resized.
+
+Preserve workspace state during these transitions.
+
+14. Touch-target quality
+
+Ensure interactive controls have comfortable touch targets.
+
+Use approximately 44–48 CSS pixels as a baseline for primary touch targets, adapting when appropriate.
+
+- Avoid tiny resize handles.
+- Avoid tightly packed controls.
+- Keep destructive actions safely separated.
+- Provide adequate spacing between adjacent actions.
+- Keep contextual menus reachable.
+- Ensure important controls are usable without hover.
+- Make drag handles visually identifiable.
+- Prevent touch controls from obstructing important content.
+
+Do not make the interface unnecessarily oversized on desktop.
+
+15. Adaptive toolbar and controls
+
+Build context-aware controls that adapt to the current device and workspace.
+
+On smaller screens:
+
+- Avoid permanently occupying too much content space.
+- Keep essential controls accessible.
+- Use compact contextual toolbars.
+- Use reachable interaction zones.
+- Avoid menus that cover the active content unnecessarily.
+
+On larger screens:
+
+- Provide efficient desktop controls.
+- Support keyboard shortcuts.
+- Support contextual menus.
+- Allow precise pointer interaction.
+
+Keep the visual language consistent across all devices.
+
+---
+
+PART 5 — WORKSPACE NAVIGATION AND INTELLIGENCE
+
+16. Upgrade the window navigator
+
+Create a premium window navigator that gives users a clear overview of:
+
+- Current primary window.
+- Visible split windows.
+- Floating windows.
+- Supporting windows.
+- Extended-canvas windows.
+- Spatial workspace resources.
+
+Allow users to:
+
+- Switch focus.
+- Reorder windows.
+- Bring a window into view.
+- Move a window into the extended workspace.
+- Close or minimize a window.
+- Restore saved arrangements.
+
+Make the navigator useful on both small and large screens.
+
+17. Upgrade the launchpad
+
+The launchpad must behave like a real workspace window, not merely a static full-screen menu.
+
+Implement:
+
+- Open and close transitions.
+- Floating or docked presentation where appropriate.
+- Resource search.
+- Recent resources.
+- Pinned resources.
+- Resource Library integration.
+- Context-aware launching.
+- Launch into focus.
+- Launch into split.
+- Launch as floating window.
+- Launch as supporting window.
+- Launch into the extended canvas.
+
+The launchpad should understand the current workspace and offer appropriate placement options.
+
+Preserve the existing resource-opening functionality.
+
+18. Workspace snapshots
+
+Allow users to save and restore complete workspace arrangements.
+
+A snapshot should preserve, where applicable:
+
+- Open resources.
+- Window identities.
+- Window positions.
+- Window sizes.
+- Split arrangements.
+- Extended-canvas positions.
+- Floating-window state.
+- Primary focus.
+- Relevant resource state.
+- Spatial workspace arrangement.
+
+Restoration must handle resources that are no longer available gracefully.
+
+Do not corrupt or overwrite an existing snapshot unexpectedly.
+
+---
+
+PART 6 — COMPLETE NOTES SECTION MODERNIZATION
+
+19. Redesign the entire Notes experience
+
+Modernize the complete Notes section, not just its landing screen.
+
+Create a polished, premium, efficient writing and knowledge-management environment.
+
+Improve:
+
+- Notes home.
+- Note navigation.
+- Note organization.
+- Note creation.
+- Editing.
+- Search.
+- Filtering.
+- Sorting.
+- Document management.
+- Contextual actions.
+- Toolbars.
+- Editing menus.
+- Mobile editing.
+- Tablet editing.
+- Desktop editing.
+- Empty states.
+- Loading states.
+- Error states.
+
+Make the experience visually cohesive with Canvas Studio while allowing Notes to retain the controls and workspace needed for serious writing.
+
+Avoid generic card-heavy design, cluttered toolbars, excessive nested menus, and tiny touch controls.
+
+20. Improve existing Notes functionality
+
+Preserve and improve every Notes tool already present in the current project.
+
+Where supported by the existing project, refine:
+
+- Rich-text editing.
+- Formatting controls.
+- Slash commands.
+- Headings.
+- Paragraphs.
+- Lists.
+- Checklists.
+- Tables.
+- Mathematical formulas.
+- Diagrams.
+- Mermaid diagrams.
+- Inline sketching.
+- A4 document integration.
+- AI-assisted writing.
+- Find and replace.
+- Export.
+- Snapshots and history.
+- Voice-related tools.
+- Annotations.
+- Callouts.
+- Embedded content.
+- Custom document blocks.
+
+Do not remove a functioning tool simply because it is not listed here.
+
+Improve the usability, reliability, visual presentation, and touch interaction of existing tools.
+
+21. Add genuinely useful Notes capabilities
+
+Implement the following where they can be integrated reliably.
+
+A. Document outline
+
+- Generate a navigation outline from headings.
+- Navigate directly to sections.
+- Reflect heading changes.
+- Support collapsible outline sections.
+- Keep the outline synchronized with document content.
+
+B. Quick Capture Inbox
+
+Create a quick-capture destination for:
+
+- Text.
+- Links.
+- Copied material.
+- Study references.
+- Short ideas.
+- Temporary notes.
+
+Allow captured items to be organized into permanent notes later.
+
+C. Linked notes and backlinks
+
+- Link one note to another.
+- Display backlinks.
+- Navigate between linked notes.
+- Identify broken or unavailable links.
+- Provide a clear way to create a linked note.
+
+D. Templates
+
+Create reusable templates for:
+
+- Lecture notes.
+- Revision notes.
+- Study summaries.
+- Formula sheets.
+- Research notes.
+- Meeting notes.
+- Reading notes.
+- General structured notes.
+
+Allow users to create and reuse their own templates.
+
+E. Version history
+
+- Preserve meaningful note versions.
+- Display revision history.
+- Preview previous versions.
+- Restore a selected version.
+- Avoid accidental data loss.
+- Make restoration traceable.
+
+F. Block-level editing
+
+Where the editor architecture supports block-based content, provide:
+
+- Move block.
+- Duplicate block.
+- Delete block.
+- Convert block type.
+- Collapse and expand.
+- Reorder.
+- Organize.
+- Contextual formatting.
+
+Avoid introducing block complexity that makes ordinary writing difficult.
+
+G. Focus writing mode
+
+Provide a distraction-reduced writing mode with:
+
+- Minimal interface.
+- Comfortable writing width.
+- Clear typography.
+- Optional word and character counts.
+- Easy access to formatting.
+- Easy exit without losing editing state.
+
+H. Split-note view
+
+Allow two notes or two sections of a note to be viewed together where screen dimensions permit.
+
+Support touch-friendly resizing and responsive behavior.
+
+I. Improved checklists and tasks
+
+- Create checklists.
+- Reorder items.
+- Convert supported text into checklist items.
+- Track completion.
+- Preserve checklist state.
+- Make touch interaction comfortable.
+
+J. Source and citation management
+
+Where appropriate, allow users to attach source references to study notes.
+
+Make it clear which content is user-authored and which content comes from an external source.
+
+Do not fabricate citations or source information.
+
+22. Notes and Canvas integration
+
+Make Notes a natural part of the unified Canvas Studio workspace.
+
+Allow users to:
+
+- Open a note alongside a lecture.
+- Keep notes as a supporting window.
+- Bring notes into the primary focus.
+- Open multiple notes in separate windows.
+- Move notes into the extended workspace.
+- Drag supported content into notes.
+- Save selected study material into notes.
+- Connect notes to source resources.
+- Return to the original source from a note reference.
+
+Preserve note editing state when changing windows or workspace layouts.
+
+---
+
+PART 7 — BROWSER, VIDEO AND RESOURCE INTEGRATION
+
+23. Preserve and improve browser integration
+
+Preserve the existing browser subsystem and improve its integration with the upgraded workspace.
+
+Support:
+
+- Browser windows in split layouts.
+- Floating browser windows.
+- Extended-canvas browser windows.
+- Supporting browser windows.
+- Independent browser window identity.
+- Multiple browser resources where supported.
+- Session preservation.
+- Scroll-position preservation.
+- Appropriate authentication persistence.
+- Responsive browser controls.
+
+Do not claim that a normal embedded web view can open every website.
+
+Respect website security restrictions, CSP, X-Frame-Options, DRM, authentication restrictions, and browser security boundaries.
+
+Where embedding is prohibited, provide an appropriate external-browser handoff.
+
+If a true remote-browser capability is required, use a genuine configured backend and secure isolated sessions. Do not simulate a functioning remote browser with a visual placeholder or insecurely proxy arbitrary websites.
+
+Preserve private institutional content and do not transmit it to external AI services without explicit user authorization.
+
+24. Video-player integration
+
+Preserve and improve the existing video player.
+
+Support:
+
+- Stable playback during window movement.
+- Stable playback during resizing.
+- Split-screen playback.
+- Floating-window playback.
+- Extended-canvas playback.
+- Player-state preservation.
+- Playback-position preservation.
+- Audio-state preservation.
+- Fullscreen transitions.
+- Touch-friendly playback controls.
+
+Do not unnecessarily reload or recreate the player when a window changes position or presentation.
+
+Prevent workspace gestures from interfering with video seeking, volume, playback, and fullscreen controls.
+
+25. Resource Library integration
+
+Preserve Resource Library integration.
+
+Ensure resources can be opened into:
+
+- Focus Stage.
+- Split panes.
+- Floating windows.
+- Supporting workspace.
+- Extended canvas.
+- Spatial workspace where supported.
+
+Preserve resource identity, loading behavior, and relevant state.
+
+---
+
+PART 8 — PREMIUM DESIGN AND INTERACTION QUALITY
+
+26. Visual design direction
+
+Create a premium, original design system with the level of detail and consistency expected from a leading global technology product.
+
+The design should communicate:
+
+- Precision.
+- Calmness.
+- Clarity.
+- Reliability.
+- Intelligence.
+- Sophistication.
+- Responsiveness.
+
+Use:
+
+- Refined typography.
+- Consistent spacing.
+- Carefully balanced contrast.
+- Sophisticated iconography.
+- Restrained depth and shadows.
+- Subtle surface treatments.
+- Purposeful transitions.
+- Consistent corner radii.
+- Clear hierarchy.
+- Appropriate light and dark appearances.
+
+Avoid:
+
+- Excessive gradients.
+- Unnecessary glass effects.
+- Generic dashboard layouts.
+- Too many cards.
+- Excessive floating buttons.
+- Tiny icons and controls.
+- Visually noisy toolbars.
+- Unnecessary decorative animation.
+- Inconsistent component styling.
+
+The interface should feel intentionally designed rather than assembled from unrelated components.
+
+27. Interaction consistency
+
+Every action must have consistent behavior across the application.
+
+Use a unified interaction language for:
+
+- Opening.
+- Closing.
+- Selecting.
+- Moving.
+- Resizing.
+- Docking.
+- Snapping.
+- Focusing.
+- Switching.
+- Expanding.
+- Minimizing.
+- Restoring.
+- Dragging.
+- Dropping.
+- Navigating.
+
+Provide appropriate feedback for success, failure, unavailable actions, loading, and completion.
+
+Do not make the user guess whether an interaction succeeded.
+
+---
+
+PART 9 — PERFORMANCE AND RELIABILITY ENGINEERING
+
+28. Performance requirements
+
+The advanced workspace must remain responsive when multiple resources are open.
+
+Implement appropriate performance techniques:
+
+- Efficient state architecture.
+- Isolated window state.
+- Avoid unnecessary global rerenders.
+- Avoid unnecessary resource remounting.
+- Use animation-frame scheduling for high-frequency geometry updates where appropriate.
+- Separate transient interaction geometry from persisted layout state.
+- Debounce non-critical persistence.
+- Clean up event listeners.
+- Clean up pointer and gesture state.
+- Avoid memory leaks.
+- Use appropriate resource lifecycle management.
+- Avoid unnecessary background work.
+- Avoid repeated expensive layout calculations.
+- Avoid unnecessary rendering of off-screen content.
+
+Use virtualization or resource suspension only where safe.
+
+Never silently destroy the state of a resource merely to improve performance.
+
+29. Interaction reliability
+
+The following must be handled correctly:
+
+- Rapid repeated taps.
+- Fast window movement.
+- Interrupted dragging.
+- Interrupted resizing.
+- Touch cancellation.
+- Pointer cancellation.
+- Browser window focus loss.
+- Device rotation during interaction.
+- Viewport resizing during interaction.
+- Opening and closing multiple windows quickly.
+- Switching focus during video playback.
+- Editing notes while other windows move.
+- Opening and closing the launchpad.
+- Moving windows between workspace regions.
+
+No stuck controls, frozen windows, phantom gestures, unexpected window jumps, or lost interactions.
+
+30. Data integrity and recovery
+
+Preserve all existing user data.
+
+Implement safe persistence and migration where necessary.
+
+Protect:
+
+- Notes.
+- Documents.
+- Resource references.
+- Workspace snapshots.
+- Window arrangements.
+- User preferences.
+- Existing saved state.
+
+Do not overwrite valid user data with defaults.
+
+Handle invalid or incomplete saved layouts gracefully.
+
+Provide safe recovery behavior if a saved workspace arrangement cannot be restored.
+
+---
+
+PART 10 — TESTING AND ACCEPTANCE REQUIREMENTS
+
+31. Test the complete interaction system
+
+Do not consider the upgrade complete merely because the application compiles or the interface looks correct.
+
+Test the actual interactions.
+
+Extended canvas
+
+- Primary and supporting windows.
+- Three or more secondary resources.
+- Off-screen window discovery.
+- Revealing supporting windows.
+- Switching focus.
+- Preserving window dimensions.
+- Moving windows between regions.
+- Saving and restoring arrangements.
+
+Split and floating windows
+
+- Horizontal and vertical splits.
+- Unequal ratios.
+- Nested arrangements.
+- Divider dragging.
+- Touch resizing.
+- Floating-window movement.
+- Edge and corner resizing.
+- Docking.
+- Snapping.
+- Minimize and restore.
+- Window recovery.
+
+Gesture engine
+
+- Tap.
+- Double tap.
+- Long press.
+- Swipe.
+- Edge swipe.
+- Drag.
+- Drop.
+- Pinch.
+- Pan.
+- Flick.
+- Multi-touch.
+- Text selection.
+- Scroll.
+- Video controls.
+- PDF zoom.
+- Window movement.
+- Split resizing.
+
+Verify gesture ownership and conflict resolution in each relevant context.
+
+Device testing
+
+Test responsive behavior across:
+
+- Small mobile viewport.
+- Large mobile viewport.
+- Tablet.
+- Foldable-like narrow and wide viewport configurations.
+- Desktop.
+- Touch-enabled desktop.
+
+Test portrait and landscape orientations.
+
+Notes testing
+
+- Create.
+- Edit.
+- Save.
+- Search.
+- Organize.
+- Link.
+- Export.
+- Restore previous version.
+- Use templates.
+- Use checklists.
+- Use split-note view.
+- Open notes inside Canvas.
+- Preserve edits during window transitions.
+
+Existing features
+
+Retest the existing browser, video player, Resource Library, launchpad, spatial workspace, and other currently working application features affected by these changes.
+
+Fix defects introduced by the upgrade.
+
+Do not claim that a test passed unless it was actually executed.
+
+---
+
+PART 11 — IMPLEMENTATION PRIORITIES
+
+Implement the work in this order while maintaining a coherent integrated architecture:
+
+1. Unified interaction and gesture architecture.
+2. Extended virtual canvas and multi-secondary-window system.
+3. Window identity, state preservation, and window management.
+4. Adaptive split-screen engine.
+5. Floating-window, docking, and snapping engine.
+6. Touch responsiveness and gesture-boundary refinement.
+7. Window navigator and launchpad improvements.
+8. Responsive layout and premium interaction design.
+9. Complete Notes section modernization.
+10. Notes and Canvas integration.
+11. Browser, video, and Resource Library integration improvements.
+12. Performance optimization, persistence, recovery, and testing.
+
+Do not stop after completing only the first few items. Complete the full scope.
+
+---
+
+FINAL PRODUCT STANDARD
+
+The final result must feel like a major product release, not a collection of small feature additions.
+
+Canvas Studio should become a sophisticated, fluid, touch-first and desktop-capable learning workspace with:
+
+- Genuine extended virtual canvas multitasking.
+- Multiple independent secondary windows.
+- Smooth primary and supporting window transitions.
+- Adaptive asymmetric split-screen layouts.
+- Professional floating-window management.
+- Precise touch and gesture recognition.
+- Clearly defined gesture boundaries.
+- Consistent interaction across all input methods.
+- Premium Notes and writing experience.
+- Seamless integration of notes, browser, video, documents, and resources.
+- Reliable state preservation.
+- Excellent performance.
+- Consistent visual and interaction quality.
+
+The most important principle: every interaction must feel intentional, immediate, predictable, and effortless.
+
+Do not implement gestures merely because they are technically possible. Each gesture must solve a real interaction problem, work reliably, and never interfere with another control or content surface.
+
+Do not sacrifice usability for the number of windows, visual effects, or feature count.
+
+Preserve the simplicity of the user's immediate task while making advanced capabilities available naturally when needed.
+
+Implement the complete upgrade directly in the existing project. Deliver a working, integrated, production-minded Canvas Studio experience—not a mockup, demonstration, or disconnected collection of components.
