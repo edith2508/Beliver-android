@@ -18,6 +18,7 @@ interface BeliverNativePluginInterface {
     lang?: string;
   }): Promise<{ utteranceId: string }>;
   stopSpeaking(): Promise<void>;
+  setSystemBarsTheme(options: { backgroundColor: string; isDarkTheme: boolean }): Promise<void>;
   addListener(
     eventName: 'ttsState',
     listenerFunc: (event: { state: 'start' | 'done' | 'error'; utteranceId?: string }) => void
@@ -127,6 +128,14 @@ export function isNativeAndroid(): boolean {
 export async function syncAndroidStatusBar(themeId: ThemeCatalogId): Promise<void> {
   if (!isNativeAndroid()) return;
   const cfg = resolveAndroidStatusBarConfig(themeId);
+  try {
+    await BeliverNative.setSystemBarsTheme({
+      backgroundColor: cfg.backgroundColor,
+      isDarkTheme: cfg.isDarkTheme,
+    });
+  } catch {
+    // Ignore if native plugin is unavailable
+  }
   try {
     await StatusBar.setOverlaysWebView({ overlay: false });
     await StatusBar.setBackgroundColor({ color: cfg.backgroundColor });

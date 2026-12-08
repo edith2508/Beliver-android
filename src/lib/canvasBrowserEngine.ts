@@ -394,3 +394,349 @@ export function writePreferredSearchEngine(engineId: BrowserSearchEngineId): voi
     // ignore
   }
 }
+
+// ============================================================================
+// Multi-Tab Inner Browser State & History (Isolated Per Canvas Browser Pane)
+// ============================================================================
+
+export interface InnerBrowserTab {
+  id: string;
+  title: string;
+  url: string;
+  historyEntries: string[];
+  historyIndex: number;
+  desktopMode: boolean;
+  zoom: number;
+  createdAt: number;
+}
+
+export interface InnerBrowserPaneState {
+  tabs: InnerBrowserTab[];
+  activeTabId: string;
+}
+
+export interface BrowserHistoryEntry {
+  id: string;
+  title: string;
+  url: string;
+  visitedAt: number;
+}
+
+const HISTORY_STORAGE_KEY = 'beliver_canvas_browser_history_v1';
+const PANE_TABS_STORAGE_PREFIX = 'beliver_canvas_browser_tabs_v1_';
+const MAX_INNER_TABS = 12;
+const MAX_HISTORY_ENTRIES = 120;
+
+export function makeNativeBrowserTabPrefix(canvasTabId: string): string {
+  return `${canvasTabId}::`;
+}
+
+export function makeNativeBrowserTabKey(canvasTabId: string, innerTabId: string): string {
+  return `${canvasTabId}::${innerTabId}`;
+}
+
+export function createInnerBrowserTab(
+  initialUrl?: string | null,
+  initialTitle?: string | null
+): InnerBrowserTab {
+  const safeInitial =
+    initialUrl && !isBrowserHomeUrl(initialUrl) && isSafeHttpUrl(initialUrl)
+      ? sanitizeExternalUrl(initialUrl) || BROWSER_HOME_SENTINEL
+      : BROWSER_HOME_SENTINEL;
+  const id = `btab-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+  return {
+    id,
+    title:
+      safeInitial === BROWSER_HOME_SENTINEL
+        ? 'New Tab'
+        : formatBrowserTabTitle(initialTitle, safeInitial),
+    url: safeInitial,
+    historyEntries: [safeInitial],
+    historyIndex: 0,
+    desktopMode: false,
+    zoom: 1,
+    createdAt: Date.now(),
+  };
+}
+
+export function initInnerBrowserPaneState(
+  initialUrl?: string | null,
+  initialTitle?: string | null
+): InnerBrowserPaneState {
+  const firstTab = createInnerBrowserTab(initialUrl, initialTitle);
+  return {
+    tabs: [firstTab],
+    activeTabId: firstTab.id,
+  };
+}
+
+export function addInnerBrowserTab(
+  state: InnerBrowserPaneState,
+  initialUrl?: string | null,
+  initialTitle?: string | null
+): InnerBrowserPaneState {
+  const newTab = createInnerBrowserTab(initialUrl, initialTitle);
+  const trimmedTabs =
+    state.tabs.length >= MAX_INNER_TABS ? state.tabs.slice(-(MAX_INNER_TABS - 1)) : state.tabs;
+  return {
+    tabs: [...trimmedTabs, newTab],
+    activeTabId: newTab.id,
+  };
+}
+
+export function selectInnerBrowserTab(
+  state: InnerBrowserPaneState,
+  innerTabId: string
+): InnerBrowserPaneState {
+  if (!state.tabs.some((t) => t.id === innerTabId)) return state;
+  return {
+    ...state,
+    activeTabId: innerTabId,
+  };
+}
+
+export function closeInnerBrowserTab(
+  state: InnerBrowserPaneState,
+  innerTabId: string
+): { nextState: InnerBrowserPaneState; closedTabId: string | null } {
+  const idx = state.tabs.findIndex((t) => t.id === innerTabId);
+  if (idx < 0) {
+    return { nextState: state, closedTabId: null };
+  }
+  if (state.tabs.length === 1) {
+    const fresh = createInnerBrowserTab(BROWSER_HOME_SENTINEL, 'New Tab');
+    return {
+      nextState: {
+        tabs: [fresh],
+        activeTabId: fresh.id,
+      },
+      closedTabId: innerTabId,
+    };
+  }
+  const remaining = state.tabs.filter((t) => t.id !== innerTabId);
+  const nextActiveId =
+    state.activeTabId === innerTabId
+      ? remaining[Math.min(idx, remaining.length - 1)].id
+      : state.activeTabId;
+  return {
+    nextState: {
+      tabs: remaining,
+      activeTabId: nextActiveId,
+    },
+    closedTabId: innerTabId,
+  };
+}
+
+export function navigateInnerBrowserTab(
+  state: InnerBrowserPaneState,
+  innerTabId: string,
+  targetUrl: string,
+  title?: string | null
+): InnerBrowserPaneState {
+  const normalizedTarget = isBrowserHomeUrl(targetUrl)
+    ? BROWSER_HOME_SENTINEL
+    : sanitizeExternalUrl(targetUrl);
+  if (!normalizedTarget) return state;
+
+  return {
+    ...state,
+    tabs: state.tabs.map((tab) => {
+      if (tab.id !== innerTabId) return tab;
+      const sliced = tab.historyEntries.slice(0, tab.historyIndex + 1);
+      const current = sliced[sliced.length - 1];
+      const nextEntries =
+        current === normalizedTarget ? sliced : [...sliced, normalizedTarget].slice(-50);
+      return {
+        ...tab,
+        url: normalizedTarget,
+        title:
+          normalizedTarget === BROWSER_HOME_SENTINEL
+            ? 'New Tab'
+            : formatBrowserTabTitle(title, normalizedTarget),
+        historyEntries: nextEntries,
+        historyIndex: nextEntries.length - 1,
+      };
+    }),
+  };
+}
+
+export function stepInnerBrowserTabHistory(
+  state: InnerBrowserPaneState,
+  innerTabId: string,
+  direction: 'back' | 'forward'
+): InnerBrowserPaneState {
+  return {
+    ...state,
+    tabs: state.tabs.map((tab) => {
+      if (tab.id !== innerTabId) return tab;
+      const nextIndex =
+        direction === 'back'
+          ? Math.max(0, tab.historyIndex - 1)
+          : Math.min(tab.historyEntries.length - 1, tab.historyIndex + 1);
+      if (nextIndex === tab.historyIndex) return tab;
+      const nextUrl = tab.historyEntries[nextIndex] || BROWSER_HOME_SENTINEL;
+      return {
+        ...tab,
+        historyIndex: nextIndex,
+        url: nextUrl,
+        title: nextUrl === BROWSER_HOME_SENTINEL ? 'New Tab' : formatBrowserTabTitle('', nextUrl),
+      };
+    }),
+  };
+}
+
+export function updateInnerBrowserTabMeta(
+  state: InnerBrowserPaneState,
+  innerTabId: string,
+  patch: Partial<Pick<InnerBrowserTab, 'title' | 'url' | 'desktopMode' | 'zoom'>>
+): InnerBrowserPaneState {
+  return {
+    ...state,
+    tabs: state.tabs.map((tab) => {
+      if (tab.id !== innerTabId) return tab;
+      const nextUrl =
+        patch.url !== undefined
+          ? isBrowserHomeUrl(patch.url)
+            ? BROWSER_HOME_SENTINEL
+            : sanitizeExternalUrl(patch.url) || tab.url
+          : tab.url;
+      const nextZoom =
+        patch.zoom !== undefined ? Math.max(0.5, Math.min(2.2, patch.zoom)) : tab.zoom;
+      const nextTitle =
+        patch.title !== undefined
+          ? nextUrl === BROWSER_HOME_SENTINEL
+            ? 'New Tab'
+            : formatBrowserTabTitle(patch.title, nextUrl)
+          : tab.title;
+      return {
+        ...tab,
+        url: nextUrl,
+        title: nextTitle,
+        desktopMode: patch.desktopMode !== undefined ? patch.desktopMode : tab.desktopMode,
+        zoom: nextZoom,
+      };
+    }),
+  };
+}
+
+export function recordBrowserHistoryList(
+  existing: BrowserHistoryEntry[],
+  candidate: { url: string; title?: string }
+): BrowserHistoryEntry[] {
+  if (isBrowserHomeUrl(candidate.url)) return existing;
+  const safe = sanitizeExternalUrl(candidate.url);
+  if (!safe) return existing;
+  const cleanTitle = formatBrowserTabTitle(candidate.title, safe);
+  const now = Date.now();
+  const normalizedTarget = safe.replace(/\/+$/, '');
+  // Remove older duplicate of same URL so the latest visit rises to the top cleanly
+  const deduped = existing.filter((item) => item.url.replace(/\/+$/, '') !== normalizedTarget);
+  const nextEntry: BrowserHistoryEntry = {
+    id: `bh-${now}-${Math.random().toString(36).slice(2, 6)}`,
+    title: cleanTitle,
+    url: safe,
+    visitedAt: now,
+  };
+  return [nextEntry, ...deduped].slice(0, MAX_HISTORY_ENTRIES);
+}
+
+export function readBrowserHistory(): BrowserHistoryEntry[] {
+  try {
+    const raw = window.localStorage.getItem(HISTORY_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (item): item is BrowserHistoryEntry =>
+        Boolean(item) &&
+        typeof item.id === 'string' &&
+        typeof item.url === 'string' &&
+        isSafeHttpUrl(item.url)
+    );
+  } catch {
+    return [];
+  }
+}
+
+export function writeBrowserHistory(entries: BrowserHistoryEntry[]): void {
+  try {
+    window.localStorage.setItem(
+      HISTORY_STORAGE_KEY,
+      JSON.stringify(entries.slice(0, MAX_HISTORY_ENTRIES))
+    );
+  } catch {
+    // ignore quota errors
+  }
+}
+
+export function readBrowserPaneTabs(
+  canvasTabId: string,
+  fallbackUrl?: string | null,
+  fallbackTitle?: string | null
+): InnerBrowserPaneState {
+  try {
+    const raw = window.localStorage.getItem(`${PANE_TABS_STORAGE_PREFIX}${canvasTabId}`);
+    if (raw) {
+      const parsed = JSON.parse(raw) as InnerBrowserPaneState;
+      if (parsed && Array.isArray(parsed.tabs) && parsed.tabs.length > 0) {
+        const sanitizedTabs: InnerBrowserTab[] = parsed.tabs
+          .filter((t) => Boolean(t) && typeof t.id === 'string')
+          .map((t) => {
+            const safeUrl = isBrowserHomeUrl(t.url)
+              ? BROWSER_HOME_SENTINEL
+              : sanitizeExternalUrl(t.url) || BROWSER_HOME_SENTINEL;
+            const entries =
+              Array.isArray(t.historyEntries) && t.historyEntries.length > 0
+                ? t.historyEntries.filter((u) => isBrowserHomeUrl(u) || isSafeHttpUrl(u))
+                : [safeUrl];
+            const safeEntries = entries.length > 0 ? entries : [safeUrl];
+            const idx =
+              typeof t.historyIndex === 'number'
+                ? Math.max(0, Math.min(safeEntries.length - 1, t.historyIndex))
+                : safeEntries.length - 1;
+            return {
+              id: t.id,
+              title:
+                safeUrl === BROWSER_HOME_SENTINEL
+                  ? 'New Tab'
+                  : formatBrowserTabTitle(t.title, safeUrl),
+              url: safeUrl,
+              historyEntries: safeEntries,
+              historyIndex: idx,
+              desktopMode: Boolean(t.desktopMode),
+              zoom: typeof t.zoom === 'number' ? Math.max(0.5, Math.min(2.2, t.zoom)) : 1,
+              createdAt: typeof t.createdAt === 'number' ? t.createdAt : Date.now(),
+            };
+          });
+        if (sanitizedTabs.length > 0) {
+          const activeId = sanitizedTabs.some((t) => t.id === parsed.activeTabId)
+            ? parsed.activeTabId
+            : sanitizedTabs[0].id;
+          return {
+            tabs: sanitizedTabs,
+            activeTabId: activeId,
+          };
+        }
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return initInnerBrowserPaneState(fallbackUrl, fallbackTitle);
+}
+
+export function writeBrowserPaneTabs(canvasTabId: string, state: InnerBrowserPaneState): void {
+  try {
+    window.localStorage.setItem(`${PANE_TABS_STORAGE_PREFIX}${canvasTabId}`, JSON.stringify(state));
+  } catch {
+    // ignore quota errors
+  }
+}
+
+export function clearBrowserPaneTabs(canvasTabId: string): void {
+  try {
+    window.localStorage.removeItem(`${PANE_TABS_STORAGE_PREFIX}${canvasTabId}`);
+  } catch {
+    // ignore
+  }
+}

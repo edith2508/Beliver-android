@@ -56,30 +56,12 @@ import { CardLaunchMenuHost } from '../common/useCardCanvasLaunch';
 
 function BeliverLogoMark({ className = 'w-8 h-8' }: { className?: string }) {
   return (
-    <svg
-      viewBox="0 0 40 40"
-      fill="none"
-      xmlns="http://www.w3.org/2000/svg"
-      className={className}
-      aria-hidden="true"
-    >
-      <defs>
-        <linearGradient id="beliverLogoGrad" x1="2" y1="2" x2="38" y2="38" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#4F46E5" />
-          <stop offset="52%" stopColor="#7C3AED" />
-          <stop offset="100%" stopColor="#06B6D4" />
-        </linearGradient>
-      </defs>
-      <rect x="2" y="2" width="36" height="36" rx="11" fill="url(#beliverLogoGrad)" />
-      <path
-        d="M12.5 11.5H21.2C24.4 11.5 26.5 13.3 26.5 16C26.5 17.8 25.4 19.2 23.8 19.8C25.9 20.4 27.3 22 27.3 24.2C27.3 27.1 25 29 21.6 29H12.5V11.5Z"
-        stroke="white"
-        strokeWidth="2.4"
-        strokeLinejoin="round"
-      />
-      <path d="M12.5 20.1H22.2" stroke="white" strokeWidth="2.2" strokeLinecap="round" />
-      <path d="M29.2 9.5L30.4 12.2L33.1 13.4L30.4 14.6L29.2 17.3L28 14.6L25.3 13.4L28 12.2L29.2 9.5Z" fill="#FDE68A" />
-    </svg>
+    <img
+      src="/beliver-logo.png"
+      alt="BELIVER"
+      referrerPolicy="no-referrer"
+      className={`${className} object-cover select-none shadow-xs`}
+    />
   );
 }
 
@@ -743,6 +725,15 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     void syncAndroidStatusBar(preferences.themeId);
   }, [preferences.themeId]);
 
+  // Hide native Android browser overlays cleanly whenever AppShell popovers/drawers are open
+  useEffect(() => {
+    window.dispatchEvent(
+      new CustomEvent<boolean>('canvas:overlay-change', {
+        detail: Boolean(themePopoverOpen || tabletRailExpanded),
+      })
+    );
+  }, [themePopoverOpen, tabletRailExpanded]);
+
   // Deterministic Android hardware Back button handling
   const backStateRef = useRef({
     geminiVaultOpen,
@@ -1238,10 +1229,11 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               compactWorkSurface ? 'h-11' : 'h-12'
             } px-2.5 sm:px-4 md:px-5 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 glass-header flex items-center justify-between gap-2 sm:gap-3 shrink-0 no-print`}
           >
-            {/* Zone 1: Active Section + Quick Switch */}
+            {/* Zone 1: Active Section + Mobile Brand Mark */}
             <div className="flex items-center gap-2 min-w-0">
+              <BeliverLogoMark className="w-7 h-7 rounded-lg md:hidden shrink-0" />
               <div
-                className={`w-7 h-7 rounded-lg bg-gradient-to-br ${activeNav.badgeBg} text-white flex items-center justify-center shrink-0`}
+                className={`hidden md:flex w-7 h-7 rounded-lg bg-gradient-to-br ${activeNav.badgeBg} text-white items-center justify-center shrink-0`}
               >
                 <activeNav.Icon className="w-3.5 h-3.5" />
               </div>

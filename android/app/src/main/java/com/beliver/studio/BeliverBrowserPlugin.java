@@ -6,11 +6,13 @@ import android.content.Context;
 import android.content.Intent;
 import android.graphics.Bitmap;
 import android.graphics.Color;
+import android.graphics.Rect;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Environment;
 import android.os.Message;
 import android.util.DisplayMetrics;
+import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.webkit.CookieManager;
@@ -29,13 +31,15 @@ import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
 
+import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
 @CapacitorPlugin(name = "BeliverBrowser")
 public class BeliverBrowserPlugin extends Plugin {
-    private static final int MAX_LIVE_WEBVIEWS = 4;
+    private static final int MAX_LIVE_WEBVIEWS = 6;
     private static final String DESKTOP_USER_AGENT =
             "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
@@ -82,6 +86,8 @@ public class BeliverBrowserPlugin extends Plugin {
         container.setBackgroundColor(Color.TRANSPARENT);
         container.setClickable(false);
         container.setFocusable(false);
+        container.setClipChildren(true);
+        container.setClipToPadding(true);
         FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
@@ -277,9 +283,20 @@ public class BeliverBrowserPlugin extends Plugin {
             }
         });
 
-        container.addView(webView, new FrameLayout.LayoutParams(1, 1));
+        FrameLayout.LayoutParams initLp = new FrameLayout.LayoutParams(1, 1);
+        initLp.gravity = Gravity.TOP | Gravity.START;
+        container.addView(webView, initLp);
         sessions.put(tabId, session);
         return session;
+    }
+
+    private void hideSessionView(BrowserSession session) {
+        if (session == null) return;
+        session.visible = false;
+        if (session.webView.getVisibility() != View.GONE) {
+            session.webView.setVisibility(View.GONE);
+            session.webView.onPause();
+        }
     }
 
     private void evictOldestHiddenIfNeeded() {
@@ -329,43 +346,90 @@ public class BeliverBrowserPlugin extends Plugin {
         notifyListeners("browserState", data);
     }
 
-    private void applyBounds(BrowserSession session, double xCss, double yCss, double wCss, double hCss, boolean visible, int zIndex) {
+    private void applyBounds(
+            BrowserSession session,
+            double xCss,
+            double yCss,
+            double wCss,
+            double hCss,
+            double viewportWidthCss,
+            double viewportHeightCss,
+            boolean visible,
+            int zIndex
+    ) {
         Activity activity = getActivity();
         FrameLayout container = ensureOverlayContainer();
         if (activity == null || container == null) return;
 
-        session.visible = visible;
         session.zIndex = zIndex;
         session.lastTouchedAt = System.currentTimeMillis();
 
         if (!visible || wCss < 24 || hCss < 24) {
-            session.webView.setVisibility(View.GONE);
+            hideSessionView(session);
             return;
         }
 
         DisplayMetrics metrics = activity.getResources().getDisplayMetrics();
-        float density = metrics != null ? metrics.density : 1f;
+        float fallbackDensity = metrics != null ? metrics.density : 1f;
 
         int offsetX = 0;
         int offsetY = 0;
-        if (this.bridge != null && this.bridge.getWebView() != null) {
+        int capWidthPx = container.getWidth();
+        int capHeightPx = container.getHeight();
+        float scaleX = fallbackDensity;
+        float scaleY = fallbackDensity;
+
+        WebView capWebView = this.bridge != null ? this.bridge.getWebView() : null;
+        if (capWebView != null) {
             int[] capLoc = new int[2];
             int[] rootLoc = new int[2];
-            this.bridge.getWebView().getLocationInWindow(capLoc);
+            capWebView.getLocationInWindow(capLoc);
             container.getLocationInWindow(rootLoc);
             offsetX = capLoc[0] - rootLoc[0];
             offsetY = capLoc[1] - rootLoc[1];
+            if (capWebView.getWidth() > 0 && capWebView.getHeight() > 0) {
+                capWidthPx = capWebView.getWidth();
+                capHeightPx = capWebView.getHeight();
+                if (viewportWidthCss > 32 && viewportHeightCss > 32) {
+                    scaleX = (float) (capWidthPx / viewportWidthCss);
+                    scaleY = (float) (capHeightPx / viewportHeightCss);
+                }
+            }
         }
 
-        int leftPx = Math.max(0, offsetX + Math.round((float) (xCss * density)));
-        int topPx = Math.max(0, offsetY + Math.round((float) (yCss * density)));
-        int widthPx = Math.max(1, Math.round((float) (wCss * density)));
-        int heightPx = Math.max(1, Math.round((float) (hCss * density)));
+        if (capWidthPx <= 0 || capHeightPx <= 0) {
+            hideSessionView(session);
+            return;
+        }
+
+        int minLeft = Math.max(0, offsetX);
+        int minTop = Math.max(0, offsetY);
+        int maxRight = offsetX + capWidthPx;
+        int maxBottom = offsetY + capHeightPx;
+
+        int rawLeft = offsetX + Math.round((float) (xCss * scaleX));
+        int rawTop = offsetY + Math.round((float) (yCss * scaleY));
+        int rawRight = offsetX + Math.round((float) ((xCss + wCss) * scaleX));
+        int rawBottom = offsetY + Math.round((float) ((yCss + hCss) * scaleY));
+
+        int leftPx = Math.max(minLeft, Math.min(maxRight, rawLeft));
+        int topPx = Math.max(minTop, Math.min(maxBottom, rawTop));
+        int rightPx = Math.max(leftPx, Math.min(maxRight, rawRight));
+        int bottomPx = Math.max(topPx, Math.min(maxBottom, rawBottom));
+
+        int widthPx = rightPx - leftPx;
+        int heightPx = bottomPx - topPx;
+
+        if (widthPx < 24 || heightPx < 24) {
+            hideSessionView(session);
+            return;
+        }
 
         FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) session.webView.getLayoutParams();
         if (lp == null) {
             lp = new FrameLayout.LayoutParams(widthPx, heightPx);
         }
+        lp.gravity = Gravity.TOP | Gravity.START;
         if (lp.width != widthPx || lp.height != heightPx || lp.leftMargin != leftPx || lp.topMargin != topPx) {
             lp.width = widthPx;
             lp.height = heightPx;
@@ -373,10 +437,13 @@ public class BeliverBrowserPlugin extends Plugin {
             lp.topMargin = topPx;
             session.webView.setLayoutParams(lp);
         }
+        session.webView.setClipBounds(new Rect(0, 0, widthPx, heightPx));
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
             session.webView.setElevation(Math.max(1f, Math.min(100f, zIndex)));
         }
+        session.visible = true;
         if (session.webView.getVisibility() != View.VISIBLE) {
+            session.webView.onResume();
             session.webView.setVisibility(View.VISIBLE);
         }
     }
@@ -389,6 +456,8 @@ public class BeliverBrowserPlugin extends Plugin {
         final double y = call.getDouble("y", 0.0);
         final double width = call.getDouble("width", 0.0);
         final double height = call.getDouble("height", 0.0);
+        final double viewportWidth = call.getDouble("viewportWidth", 0.0);
+        final double viewportHeight = call.getDouble("viewportHeight", 0.0);
         final boolean visible = call.getBoolean("visible", false);
         final int zIndex = call.getInt("zIndex", 10);
         final int textZoom = call.getInt("textZoom", 100);
@@ -400,7 +469,11 @@ public class BeliverBrowserPlugin extends Plugin {
         }
 
         getActivity().runOnUiThread(() -> {
-            if (!visible && !sessions.containsKey(tabId)) {
+            if (!visible) {
+                BrowserSession existing = sessions.get(tabId);
+                if (existing != null) {
+                    hideSessionView(existing);
+                }
                 call.resolve();
                 return;
             }
@@ -422,7 +495,7 @@ public class BeliverBrowserPlugin extends Plugin {
                 );
             }
 
-            applyBounds(session, x, y, width, height, visible, zIndex);
+            applyBounds(session, x, y, width, height, viewportWidth, viewportHeight, true, zIndex);
 
             if (isSafeHttpUrl(url) && session.currentUrl.isEmpty()) {
                 session.currentUrl = url.trim();
@@ -560,6 +633,35 @@ public class BeliverBrowserPlugin extends Plugin {
     }
 
     @PluginMethod
+    public void hideTab(PluginCall call) {
+        final String tabId = call.getString("tabId", "");
+        getActivity().runOnUiThread(() -> {
+            BrowserSession session = sessions.get(tabId);
+            if (session != null) {
+                hideSessionView(session);
+            }
+            call.resolve();
+        });
+    }
+
+    @PluginMethod
+    public void hideByPrefix(PluginCall call) {
+        final String prefix = call.getString("prefix", "");
+        if (prefix == null || prefix.trim().isEmpty()) {
+            call.resolve();
+            return;
+        }
+        getActivity().runOnUiThread(() -> {
+            for (BrowserSession session : sessions.values()) {
+                if (session.tabId.equals(prefix) || session.tabId.startsWith(prefix)) {
+                    hideSessionView(session);
+                }
+            }
+            call.resolve();
+        });
+    }
+
+    @PluginMethod
     public void closeTab(PluginCall call) {
         final String tabId = call.getString("tabId", "");
         getActivity().runOnUiThread(() -> {
@@ -569,11 +671,31 @@ public class BeliverBrowserPlugin extends Plugin {
     }
 
     @PluginMethod
+    public void closeByPrefix(PluginCall call) {
+        final String prefix = call.getString("prefix", "");
+        if (prefix == null || prefix.trim().isEmpty()) {
+            call.resolve();
+            return;
+        }
+        getActivity().runOnUiThread(() -> {
+            List<String> keysToDestroy = new ArrayList<>();
+            for (String key : sessions.keySet()) {
+                if (key.equals(prefix) || key.startsWith(prefix)) {
+                    keysToDestroy.add(key);
+                }
+            }
+            for (String key : keysToDestroy) {
+                destroySession(key);
+            }
+            call.resolve();
+        });
+    }
+
+    @PluginMethod
     public void hideAll(PluginCall call) {
         getActivity().runOnUiThread(() -> {
             for (BrowserSession session : sessions.values()) {
-                session.visible = false;
-                session.webView.setVisibility(View.GONE);
+                hideSessionView(session);
             }
             call.resolve();
         });
@@ -584,7 +706,7 @@ public class BeliverBrowserPlugin extends Plugin {
         getActivity().runOnUiThread(() -> {
             BrowserSession active = null;
             for (BrowserSession session : sessions.values()) {
-                if (session.visible && session.webView.canGoBack()) {
+                if (session.visible && session.webView.getVisibility() == View.VISIBLE && session.webView.canGoBack()) {
                     if (active == null || session.zIndex >= active.zIndex) {
                         active = session;
                     }
@@ -640,7 +762,9 @@ public class BeliverBrowserPlugin extends Plugin {
         if (activity != null) {
             activity.runOnUiThread(() -> {
                 for (BrowserSession session : sessions.values()) {
-                    session.webView.onResume();
+                    if (session.visible && session.webView.getVisibility() == View.VISIBLE) {
+                        session.webView.onResume();
+                    }
                 }
             });
         }

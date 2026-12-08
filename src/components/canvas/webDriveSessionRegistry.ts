@@ -9,6 +9,7 @@ export interface WebDriveSlotRegistration {
   showFallback: boolean;
   interactive: boolean;
   useNativeWebView?: boolean;
+  nativeTabKey?: string;
   desktopMode?: boolean;
   onLoad?: () => void;
   onError?: () => void;

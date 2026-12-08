@@ -171,6 +171,16 @@ public class BeliverNativePlugin extends Plugin {
         call.resolve();
     }
 
+    @PluginMethod
+    public void setSystemBarsTheme(PluginCall call) {
+        final String backgroundColor = call.getString("backgroundColor", "#0B1120");
+        final boolean isDarkTheme = call.getBoolean("isDarkTheme", true);
+        if (getActivity() instanceof MainActivity) {
+            ((MainActivity) getActivity()).applySystemBarTheme(backgroundColor, isDarkTheme);
+        }
+        call.resolve();
+    }
+
     @Override
     protected void handleOnDestroy() {
         if (textToSpeech != null) {

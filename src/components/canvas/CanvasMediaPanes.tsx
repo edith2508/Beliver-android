@@ -104,6 +104,7 @@ import {
 import type { CanvasTab, PdfHighlightAnnotation, StudyResource } from '../../types/study';
 import { NoteTtsControlBar } from '../notes/NoteTtsControlBar';
 import { CanvasBrowserHome } from './CanvasBrowserHome';
+import { CanvasDedicatedBrowserPane } from './CanvasDedicatedBrowserPane';
 import { CanvasDocPane } from './CanvasDocPane';
 import {
   getWebDriveController,
@@ -3425,5 +3426,9 @@ export function CanvasWebPane({
   slotZIndex?: number;
   slotOpacity?: number;
 }) {
-  return <CanvasWebBrowserPane tab={tab} slotZIndex={slotZIndex} slotOpacity={slotOpacity} />;
+  const isDriveUrl = Boolean(tab.url && classifyDriveUrl(tab.url).isDrive);
+  if (isDriveUrl) {
+    return <CanvasWebBrowserPane tab={tab} slotZIndex={slotZIndex} slotOpacity={slotOpacity} />;
+  }
+  return <CanvasDedicatedBrowserPane tab={tab} slotZIndex={slotZIndex} slotOpacity={slotOpacity} />;
 }

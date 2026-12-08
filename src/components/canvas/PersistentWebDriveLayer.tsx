@@ -5,11 +5,15 @@ import { sanitizeExternalUrl, parseStudyUrl } from '../../lib/urlHelpers';
 import {
   computeNativeWebViewRect,
   isBrowserHomeUrl,
+  makeNativeBrowserTabPrefix,
 } from '../../lib/canvasBrowserEngine';
 import {
   isNativeBrowserAvailable,
+  nativeBrowserCloseByPrefix,
   nativeBrowserCloseTab,
   nativeBrowserHideAll,
+  nativeBrowserHideByPrefix,
+  nativeBrowserHideTab,
   syncNativeBrowserSlot,
 } from '../../lib/canvasBrowserBridge';
 import {
@@ -50,6 +54,7 @@ function SinglePersistentWebDriveHost({
   const scrollWrapRef = useRef<HTMLDivElement | null>(null);
   const restoredForKeyRef = useRef<string>('');
   const wasVisibleRef = useRef<boolean>(false);
+  const activeNativeKeyRef = useRef<string | null>(null);
   const savedView = canvasWorkspace.tabViewStates?.[tab.id];
 
   const fallbackEmbedSrc = useMemo(() => {
@@ -59,13 +64,15 @@ function SinglePersistentWebDriveHost({
     return parseStudyUrl(safe)?.embedUrl || safe;
   }, [tab.url]);
 
-  const effectiveEmbedSrc = slotReg?.embedSrc || fallbackEmbedSrc;
+  // Note: use nullish coalescing so an explicit empty embedSrc (e.g. Browser Home tab) hides cleanly
+  const effectiveEmbedSrc = slotReg ? slotReg.embedSrc : fallbackEmbedSrc;
   const effectiveTitle = slotReg?.title || tab.title || 'Web Browser';
   const effectiveZoom = Math.max(0.4, Math.min(3.5, slotReg?.zoom ?? savedView?.docZoom ?? 1));
   const reloadNonce = slotReg?.reloadNonce ?? 0;
   const showFallback = Boolean(slotReg?.showFallback) || !effectiveEmbedSrc;
   const interactive = slotReg?.interactive ?? true;
   const useNativeWebView = Boolean(slotReg?.useNativeWebView) && isNativeBrowserAvailable();
+  const effectiveNativeKey = slotReg?.nativeTabKey || tab.id;
 
   // Register scroll controller for external page-step / pan restore commands
   useEffect(() => {
@@ -143,7 +150,7 @@ function SinglePersistentWebDriveHost({
       }
       const reg = getRegisteredWebDriveSlot(tab.id);
       setSlotReg(reg);
-      if (!reg || reg.showFallback || !reg.el.isConnected) {
+      if (!reg || reg.showFallback || !reg.embedSrc || !reg.el.isConnected) {
         setSlotRect(null);
         return;
       }
@@ -224,6 +231,9 @@ function SinglePersistentWebDriveHost({
       if (reg?.el && typeof ResizeObserver !== 'undefined') {
         resizeObs = new ResizeObserver(measure);
         resizeObs.observe(reg.el);
+        const stageEl = reg.el.closest('[data-canvas-stage]');
+        if (stageEl) resizeObs.observe(stageEl);
+        if (document.body) resizeObs.observe(document.body);
       }
       measure();
     };
@@ -239,42 +249,55 @@ function SinglePersistentWebDriveHost({
       });
     };
     window.addEventListener('resize', onScrollOrResize);
+    window.addEventListener('orientationchange', onScrollOrResize);
     window.addEventListener('scroll', onScrollOrResize, { capture: true, passive: true });
 
+    // Fast 180ms layout sync while native Android browser is active so sidebar/header collapse or split swaps never lag
+    const tickMs = isNativeBrowserAvailable() ? 180 : 1200;
     const tickGeom = window.setInterval(() => {
       if (document.visibilityState === 'hidden') return;
-      if (!getRegisteredWebDriveSlot(tab.id)) return;
+      if (!getRegisteredWebDriveSlot(tab.id)) {
+        setSlotRect(null);
+        return;
+      }
       measure();
-    }, 1500);
+    }, tickMs);
 
     return () => {
       unsubSlots();
       resizeObs?.disconnect();
       if (rafId !== null) cancelAnimationFrame(rafId);
       window.removeEventListener('resize', onScrollOrResize);
+      window.removeEventListener('orientationchange', onScrollOrResize);
       window.removeEventListener('scroll', onScrollOrResize, true);
       window.clearInterval(tickGeom);
     };
   }, [tab.id, occludedByModal]);
 
-  const isVisible = Boolean(slotRect) && !showFallback;
+  const isVisible = Boolean(slotRect) && !showFallback && Boolean(effectiveEmbedSrc);
 
-  // Synchronize native Android Chromium WebView bounds whenever running in Android APK
+  // Zero-leak synchronization of native Android Chromium WebView bounds (handles tab switches, split switches, inner tabs & modals)
   useEffect(() => {
-    if (!useNativeWebView) return;
-    if (!isVisible || !slotRect || occludedByModal || dividerDragActive || !interactive) {
-      syncNativeBrowserSlot({
-        tabId: tab.id,
-        url: effectiveEmbedSrc,
-        x: 0,
-        y: 0,
-        width: 0,
-        height: 0,
-        visible: false,
-        zIndex: slotRect?.zIndex ?? 14,
-        textZoom: Math.round(effectiveZoom * 100),
-        desktopMode: Boolean(slotReg?.desktopMode),
-      });
+    if (!isNativeBrowserAvailable()) return;
+
+    const shouldShowNative =
+      useNativeWebView &&
+      isVisible &&
+      Boolean(slotRect) &&
+      !occludedByModal &&
+      !dividerDragActive &&
+      interactive &&
+      Boolean(effectiveEmbedSrc);
+
+    const prefix = makeNativeBrowserTabPrefix(tab.id);
+
+    if (!shouldShowNative || !slotRect) {
+      if (activeNativeKeyRef.current) {
+        nativeBrowserHideTab(activeNativeKeyRef.current);
+        activeNativeKeyRef.current = null;
+      }
+      nativeBrowserHideByPrefix(prefix);
+      nativeBrowserHideTab(tab.id);
       return;
     }
 
@@ -291,14 +314,29 @@ function SinglePersistentWebDriveHost({
       viewportHeight: window.innerHeight,
     });
 
+    // If switching between inner tabs in the same browser pane, immediately hide the previous inner tab's native WebView
+    if (activeNativeKeyRef.current && activeNativeKeyRef.current !== effectiveNativeKey) {
+      nativeBrowserHideTab(activeNativeKeyRef.current);
+    }
+
+    if (!clipped.visible) {
+      nativeBrowserHideTab(effectiveNativeKey);
+      activeNativeKeyRef.current = null;
+      return;
+    }
+
+    activeNativeKeyRef.current = effectiveNativeKey;
+
     syncNativeBrowserSlot({
-      tabId: tab.id,
+      tabId: effectiveNativeKey,
       url: effectiveEmbedSrc,
       x: clipped.x,
       y: clipped.y,
       width: clipped.width,
       height: clipped.height,
-      visible: clipped.visible,
+      viewportWidth: window.innerWidth,
+      viewportHeight: window.innerHeight,
+      visible: true,
       zIndex: slotRect.zIndex,
       textZoom: Math.round(effectiveZoom * 100),
       desktopMode: Boolean(slotReg?.desktopMode),
@@ -306,6 +344,7 @@ function SinglePersistentWebDriveHost({
   }, [
     useNativeWebView,
     tab.id,
+    effectiveNativeKey,
     effectiveEmbedSrc,
     isVisible,
     slotRect,
@@ -316,10 +355,11 @@ function SinglePersistentWebDriveHost({
     slotReg?.desktopMode,
   ]);
 
-  // Ensure native Android WebView is destroyed when this Canvas tab unmounts/closes
+  // Ensure ALL native Android WebViews for this Canvas tab (including all inner tabs) are destroyed on unmount/close
   useEffect(() => {
     return () => {
       if (isNativeBrowserAvailable()) {
+        nativeBrowserCloseByPrefix(makeNativeBrowserTabPrefix(tab.id));
         nativeBrowserCloseTab(tab.id);
       }
     };
@@ -331,7 +371,7 @@ function SinglePersistentWebDriveHost({
       wasVisibleRef.current = false;
       return;
     }
-    const key = `${tab.id}:${effectiveEmbedSrc}`;
+    const key = `${tab.id}:${effectiveNativeKey}:${effectiveEmbedSrc}`;
     const justBecameVisible = !wasVisibleRef.current;
     wasVisibleRef.current = true;
     if (restoredForKeyRef.current === key && !justBecameVisible) return;
@@ -350,6 +390,7 @@ function SinglePersistentWebDriveHost({
     useNativeWebView,
     isVisible,
     tab.id,
+    effectiveNativeKey,
     effectiveEmbedSrc,
     slotReg?.initialScrollLeft,
     slotReg?.initialScrollTop,
@@ -411,7 +452,7 @@ function SinglePersistentWebDriveHost({
           className="relative"
         >
           <iframe
-            key={`${tab.id}-${reloadNonce}-${effectiveEmbedSrc}`}
+            key={`${effectiveNativeKey}-${reloadNonce}-${effectiveEmbedSrc}`}
             src={effectiveEmbedSrc}
             title={effectiveTitle}
             allow="autoplay; fullscreen"
@@ -447,6 +488,9 @@ export function PersistentWebDriveLayer() {
     canvasOverlayOpen,
   } = useStudy();
 
+  const [dividerDragActive, setDividerDragActive] = useState(false);
+  const [externalOverlayOpen, setExternalOverlayOpen] = useState(false);
+
   const occluded =
     activeSection !== 'canvas' ||
     aiDrawerOpen ||
@@ -456,17 +500,24 @@ export function PersistentWebDriveLayer() {
     pomodoroOverlayOpen ||
     windowNavigatorOpen ||
     canvasOverlayOpen ||
+    externalOverlayOpen ||
     launchpadMode !== 'closed';
-
-  const [dividerDragActive, setDividerDragActive] = useState(false);
 
   useEffect(() => {
     const onDragState = (ev: Event) => {
       const ce = ev as CustomEvent<boolean>;
       setDividerDragActive(Boolean(ce.detail));
     };
+    const onOverlayChange = (ev: Event) => {
+      const ce = ev as CustomEvent<boolean>;
+      setExternalOverlayOpen(Boolean(ce.detail));
+    };
     window.addEventListener('canvas:divider-drag', onDragState);
-    return () => window.removeEventListener('canvas:divider-drag', onDragState);
+    window.addEventListener('canvas:overlay-change', onOverlayChange);
+    return () => {
+      window.removeEventListener('canvas:divider-drag', onDragState);
+      window.removeEventListener('canvas:overlay-change', onOverlayChange);
+    };
   }, []);
 
   // Immediately hide all native Android WebViews whenever any BELIVER overlay/modal/drawer opens or section switches
@@ -477,9 +528,16 @@ export function PersistentWebDriveLayer() {
   }, [occluded, dividerDragActive]);
 
   const webTabs = useMemo(
-    () => canvasWorkspace.tabs.filter((t) => t.kind === 'web' && Boolean(t.url) && !isBrowserHomeUrl(t.url)),
+    () => canvasWorkspace.tabs.filter((t) => t.kind === 'web'),
     [canvasWorkspace.tabs]
   );
+
+  // If all web tabs are closed, guarantee zero lingering native WebViews
+  useEffect(() => {
+    if (webTabs.length === 0 && isNativeBrowserAvailable()) {
+      nativeBrowserHideAll();
+    }
+  }, [webTabs.length]);
 
   if (webTabs.length === 0) return null;
 

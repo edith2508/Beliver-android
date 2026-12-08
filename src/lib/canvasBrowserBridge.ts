@@ -30,6 +30,8 @@ interface BeliverBrowserPluginInterface {
     y: number;
     width: number;
     height: number;
+    viewportWidth?: number;
+    viewportHeight?: number;
     visible: boolean;
     zIndex?: number;
     textZoom?: number;
@@ -43,7 +45,10 @@ interface BeliverBrowserPluginInterface {
   setDesktopMode(options: { tabId: string; enabled: boolean }): Promise<void>;
   findInPage(options: { tabId: string; query: string }): Promise<void>;
   findNext(options: { tabId: string; forward: boolean }): Promise<void>;
+  hideTab(options: { tabId: string }): Promise<void>;
+  hideByPrefix(options: { prefix: string }): Promise<void>;
   closeTab(options: { tabId: string }): Promise<void>;
+  closeByPrefix(options: { prefix: string }): Promise<void>;
   hideAll(): Promise<void>;
   handleHardwareBack(): Promise<{ handled: boolean }>;
   openExternalBrowser(options: { url: string }): Promise<void>;
@@ -70,6 +75,8 @@ export function syncNativeBrowserSlot(options: {
   y: number;
   width: number;
   height: number;
+  viewportWidth?: number;
+  viewportHeight?: number;
   visible: boolean;
   zIndex?: number;
   textZoom?: number;
@@ -140,9 +147,24 @@ export function nativeBrowserFindNext(tabId: string, forward: boolean): void {
   void BeliverBrowser.findNext({ tabId, forward }).catch(() => {});
 }
 
+export function nativeBrowserHideTab(tabId: string): void {
+  if (!isNativeBrowserAvailable()) return;
+  void BeliverBrowser.hideTab({ tabId }).catch(() => {});
+}
+
+export function nativeBrowserHideByPrefix(prefix: string): void {
+  if (!isNativeBrowserAvailable() || !prefix) return;
+  void BeliverBrowser.hideByPrefix({ prefix }).catch(() => {});
+}
+
 export function nativeBrowserCloseTab(tabId: string): void {
   if (!isNativeBrowserAvailable()) return;
   void BeliverBrowser.closeTab({ tabId }).catch(() => {});
+}
+
+export function nativeBrowserCloseByPrefix(prefix: string): void {
+  if (!isNativeBrowserAvailable() || !prefix) return;
+  void BeliverBrowser.closeByPrefix({ prefix }).catch(() => {});
 }
 
 export function nativeBrowserHideAll(): void {

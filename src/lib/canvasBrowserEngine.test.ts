@@ -139,3 +139,73 @@ test('browser home sentinel works cleanly with web history back and forward', as
   const steppedForward = stepWebHistoryForward(steppedBack);
   assert.equal(steppedForward.currentUrl, BROWSER_HOME_SENTINEL);
 });
+
+test('multi-tab inner browser maintains strict per-tab isolation on navigate, switch, and close', async () => {
+  const {
+    initInnerBrowserPaneState,
+    addInnerBrowserTab,
+    selectInnerBrowserTab,
+    closeInnerBrowserTab,
+    navigateInnerBrowserTab,
+    stepInnerBrowserTabHistory,
+    makeNativeBrowserTabKey,
+  } = await import('./canvasBrowserEngine');
+
+  let state = initInnerBrowserPaneState(BROWSER_HOME_SENTINEL);
+  assert.equal(state.tabs.length, 1);
+  const tabA = state.tabs[0].id;
+
+  // Navigate Tab A to Wikipedia
+  state = navigateInnerBrowserTab(state, tabA, 'https://en.wikipedia.org/wiki/Cell', 'Cell - Wikipedia');
+  assert.equal(state.tabs[0].url, 'https://en.wikipedia.org/wiki/Cell');
+
+  // Open Tab B (starts on Home) without disturbing Tab A
+  state = addInnerBrowserTab(state);
+  assert.equal(state.tabs.length, 2);
+  const tabB = state.activeTabId;
+  assert.notEqual(tabA, tabB);
+  assert.equal(state.tabs.find((t) => t.id === tabA)?.url, 'https://en.wikipedia.org/wiki/Cell');
+  assert.equal(state.tabs.find((t) => t.id === tabB)?.url, BROWSER_HOME_SENTINEL);
+
+  // Navigate Tab B to arXiv and verify native keys are distinct
+  state = navigateInnerBrowserTab(state, tabB, 'https://arxiv.org/', 'arXiv');
+  assert.notEqual(makeNativeBrowserTabKey('pane-1', tabA), makeNativeBrowserTabKey('pane-1', tabB));
+  assert.equal(state.tabs.find((t) => t.id === tabA)?.url, 'https://en.wikipedia.org/wiki/Cell');
+  assert.equal(state.tabs.find((t) => t.id === tabB)?.url, 'https://arxiv.org/');
+
+  // Step Tab B back to Home — Tab A stays untouched on Wikipedia
+  state = stepInnerBrowserTabHistory(state, tabB, 'back');
+  assert.equal(state.tabs.find((t) => t.id === tabB)?.url, BROWSER_HOME_SENTINEL);
+  assert.equal(state.tabs.find((t) => t.id === tabA)?.url, 'https://en.wikipedia.org/wiki/Cell');
+
+  // Switch back to Tab A, close Tab B, then close Tab A (last tab resets cleanly to fresh New Tab)
+  state = selectInnerBrowserTab(state, tabA);
+  assert.equal(state.activeTabId, tabA);
+  const closedB = closeInnerBrowserTab(state, tabB);
+  assert.equal(closedB.closedTabId, tabB);
+  assert.equal(closedB.nextState.tabs.length, 1);
+  assert.equal(closedB.nextState.activeTabId, tabA);
+
+  const closedLast = closeInnerBrowserTab(closedB.nextState, tabA);
+  assert.equal(closedLast.closedTabId, tabA);
+  assert.equal(closedLast.nextState.tabs.length, 1);
+  assert.equal(closedLast.nextState.tabs[0].url, BROWSER_HOME_SENTINEL);
+  assert.notEqual(closedLast.nextState.tabs[0].id, tabA);
+});
+
+test('recordBrowserHistoryList deduplicates recent URLs and ignores Home/unsafe schemes', async () => {
+  const { recordBrowserHistoryList } = await import('./canvasBrowserEngine');
+
+  let list = recordBrowserHistoryList([], { url: BROWSER_HOME_SENTINEL, title: 'Home' });
+  assert.equal(list.length, 0);
+
+  list = recordBrowserHistoryList(list, { url: 'javascript:alert(1)', title: 'Bad' });
+  assert.equal(list.length, 0);
+
+  list = recordBrowserHistoryList(list, { url: 'https://arxiv.org/', title: 'arXiv' });
+  list = recordBrowserHistoryList(list, { url: 'https://en.wikipedia.org', title: 'Wikipedia' });
+  list = recordBrowserHistoryList(list, { url: 'https://arxiv.org', title: 'arXiv Updated' });
+  assert.equal(list.length, 2);
+  assert.equal(list[0].title, 'arXiv Updated');
+  assert.equal(list[1].title, 'Wikipedia');
+});
