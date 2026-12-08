@@ -17,6 +17,7 @@ import {
   X,
 } from 'lucide-react';
 import { useStudy } from '../../context/StudyContext';
+import { saveOrShareFileNative } from '../../lib/androidBridge';
 import {
   computeCountsFromState,
   DEFAULT_MODULE_SELECTION,
@@ -25,7 +26,6 @@ import {
   type BackupModuleSelection,
   type BackupRestoreMode,
 } from '../../lib/backupEngine';
-import { shareOrDownloadFileNative } from '../../lib/androidBridge';
 
 const MODULE_META: Array<{ key: BackupModuleKey; label: string }> = [
   { key: 'syllabus', label: 'Syllabus & Schedule' },
@@ -117,18 +117,25 @@ export function BackupVaultModal() {
       const filename = encryptEnabled
         ? `beliver-encrypted-vault-${dateTag}.json`
         : `beliver-archive-v2-${dateTag}.json`;
-      const outcome = await shareOrDownloadFileNative({
+      const handledNatively = await saveOrShareFileNative({
         filename,
         content: json,
         mimeType: 'application/json',
-        title: encryptEnabled ? 'BELIVER Encrypted Vault Backup' : 'BELIVER Study Archive Backup',
+        dialogTitle: encryptEnabled ? 'Save Encrypted BELIVER Vault' : 'Save BELIVER Backup Archive',
       });
+      if (!handledNatively) {
+        const blob = new Blob([json], { type: 'application/json' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = filename;
+        a.click();
+        URL.revokeObjectURL(url);
+      }
       showToast(
-        outcome === 'shared'
-          ? 'Backup archive ready to share on Android'
-          : encryptEnabled
-            ? 'AES-256 encrypted vault archive exported'
-            : 'Checksummed BELIVER v2 archive exported',
+        encryptEnabled
+          ? 'AES-256 encrypted vault archive exported'
+          : 'Checksummed BELIVER v2 archive exported',
         'success'
       );
       setExportPassphrase('');

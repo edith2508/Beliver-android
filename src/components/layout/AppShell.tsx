@@ -22,7 +22,6 @@ import {
   Settings,
   Shuffle,
   SlidersHorizontal,
-  Smartphone,
   Sparkles,
   X,
   Youtube,
@@ -32,15 +31,15 @@ import {
   exitAndroidApp,
   fireNativeStudyNotification,
   hideNativeSplashScreen,
-  loadAndroidPrefs,
+  isNativeAndroid,
   resolveBackButtonAction,
-  saveAndroidPrefs,
+  subscribeAndroidAppLifecycle,
   subscribeAndroidHardwareBack,
   syncAndroidStatusBar,
   triggerNativeHaptic,
-  type AndroidDevicePreferences,
 } from '../../lib/androidBridge';
 import { resolveVideoProgressKey } from '../../lib/canvasHelpers';
+import { flushPendingDbWrites } from '../../lib/db';
 import { clampGeminiKeyIndex, normalizeGeminiKeys } from '../../lib/geminiEngine';
 import { THEME_CATALOG } from '../../lib/themeCatalog';
 import type { WorkspaceSection } from '../../types/study';
@@ -48,13 +47,40 @@ import { ContextualAiDrawer } from '../ai/ContextualAiDrawer';
 import { PersistentYouTubeLayer } from '../canvas/PersistentYouTubeLayer';
 import { PersistentWebDriveLayer } from '../canvas/PersistentWebDriveLayer';
 import { getVideoCommandController, registerVideoSlot } from '../canvas/youtubeSessionRegistry';
-import { AndroidAppModal } from './AndroidAppModal';
 import { BackupVaultModal } from './BackupVaultModal';
 import { GeminiVaultModal } from './GeminiVaultModal';
-import { BeliverBrandLogo } from '../common/BeliverBrandLogo';
 import { OfflineIndicator } from '../common/OfflineIndicator';
 import { PWAInstallButton } from '../common/PWAInstallButton';
 import { CardLaunchMenuHost } from '../common/useCardCanvasLaunch';
+
+function BeliverLogoMark({ className = 'w-8 h-8' }: { className?: string }) {
+  return (
+    <svg
+      viewBox="0 0 40 40"
+      fill="none"
+      xmlns="http://www.w3.org/2000/svg"
+      className={className}
+      aria-hidden="true"
+    >
+      <defs>
+        <linearGradient id="beliverLogoGrad" x1="2" y1="2" x2="38" y2="38" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stopColor="#4F46E5" />
+          <stop offset="52%" stopColor="#7C3AED" />
+          <stop offset="100%" stopColor="#06B6D4" />
+        </linearGradient>
+      </defs>
+      <rect x="2" y="2" width="36" height="36" rx="11" fill="url(#beliverLogoGrad)" />
+      <path
+        d="M12.5 11.5H21.2C24.4 11.5 26.5 13.3 26.5 16C26.5 17.8 25.4 19.2 23.8 19.8C25.9 20.4 27.3 22 27.3 24.2C27.3 27.1 25 29 21.6 29H12.5V11.5Z"
+        stroke="white"
+        strokeWidth="2.4"
+        strokeLinejoin="round"
+      />
+      <path d="M12.5 20.1H22.2" stroke="white" strokeWidth="2.2" strokeLinecap="round" />
+      <path d="M29.2 9.5L30.4 12.2L33.1 13.4L30.4 14.6L29.2 17.3L28 14.6L25.3 13.4L28 12.2L29.2 9.5Z" fill="#FDE68A" />
+    </svg>
+  );
+}
 
 const NAV_ITEMS: Array<{
   id: WorkspaceSection;
@@ -677,112 +703,114 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const [themePopoverOpen, setThemePopoverOpen] = useState(false);
   const [confirmResetProgress, setConfirmResetProgress] = useState(false);
   const [tabletRailExpanded, setTabletRailExpanded] = useState(false);
-  const [androidHubOpen, setAndroidHubOpen] = useState(false);
-  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
-  const [androidPrefs, setAndroidPrefs] = useState<AndroidDevicePreferences>(() => loadAndroidPrefs());
   const sectionHistoryRef = useRef<WorkspaceSection[]>([]);
-  const lastRootBackPressRef = useRef<number>(0);
+  const prevSectionRef = useRef<WorkspaceSection>(activeSection);
+  const lastBackPressAtRef = useRef(0);
 
-  const updateAndroidPrefs = (patch: Partial<AndroidDevicePreferences>) => {
-    setAndroidPrefs((prev) => {
-      const next = { ...prev, ...patch };
-      saveAndroidPrefs(next);
-      return next;
-    });
-  };
-
-  const navigateToSection = (nextSection: WorkspaceSection) => {
-    if (nextSection !== activeSection) {
-      sectionHistoryRef.current = [...sectionHistoryRef.current.slice(-11), activeSection];
-      void triggerNativeHaptic('selection', androidPrefs.hapticsEnabled);
-      setActiveSection(nextSection);
+  // Track section navigation history for native Android hardware Back button
+  useEffect(() => {
+    const prev = prevSectionRef.current;
+    if (prev !== activeSection) {
+      sectionHistoryRef.current = [...sectionHistoryRef.current.filter((s) => s !== prev), prev].slice(-8);
+      prevSectionRef.current = activeSection;
     }
-  };
+  }, [activeSection]);
 
-  // Hide native Android splash screen once shell mounts
+  // Native Android boot setup: mark html class, hide splash, flush IndexedDB on pause, handle beliver:// deep links
   useEffect(() => {
+    if (!isNativeAndroid()) return;
+    document.documentElement.classList.add('android-native');
     void hideNativeSplashScreen();
-  }, []);
+    const unsubLifecycle = subscribeAndroidAppLifecycle({
+      onPause: () => {
+        void flushPendingDbWrites();
+      },
+      onResume: () => {
+        void syncAndroidStatusBar(preferences.themeId);
+      },
+      onDeepLink: (section) => {
+        setActiveSection(section);
+      },
+    });
+    return () => {
+      unsubLifecycle();
+    };
+  }, [preferences.themeId, setActiveSection]);
 
-  // Sync Android system StatusBar & browser theme-color with active BELIVER theme
+  // Keep Android system status bar matched to BELIVER's 8-theme catalog
   useEffect(() => {
-    void syncAndroidStatusBar(preferences.themeId, androidPrefs.statusBarSyncEnabled);
-  }, [preferences.themeId, androidPrefs.statusBarSyncEnabled]);
+    void syncAndroidStatusBar(preferences.themeId);
+  }, [preferences.themeId]);
 
-  // Native Android hardware Back button & beliver:// deep-link listener
+  // Deterministic Android hardware Back button handling
   const backStateRef = useRef({
-    androidHubOpen,
-    mobileMenuOpen,
-    settingsModalOpen,
-    backupModalOpen,
     geminiVaultOpen,
-    themePopoverOpen,
+    backupModalOpen,
+    settingsModalOpen,
     pomodoroOverlayOpen,
+    themePopoverOpen,
     aiDrawerOpen,
     sectionFocusMode,
     activeSection,
-    doubleBackToExit: androidPrefs.doubleBackToExit,
   });
   backStateRef.current = {
-    androidHubOpen,
-    mobileMenuOpen,
-    settingsModalOpen,
-    backupModalOpen,
     geminiVaultOpen,
-    themePopoverOpen,
+    backupModalOpen,
+    settingsModalOpen,
     pomodoroOverlayOpen,
+    themePopoverOpen,
     aiDrawerOpen,
     sectionFocusMode,
     activeSection,
-    doubleBackToExit: androidPrefs.doubleBackToExit,
   };
 
   useEffect(() => {
-    return subscribeAndroidHardwareBack(
-      () => {
-        const snap = backStateRef.current;
-        const decision = resolveBackButtonAction({
-          ...snap,
-          sectionHistory: sectionHistoryRef.current,
-          lastRootBackPressMs: lastRootBackPressRef.current,
-          nowMs: Date.now(),
-        });
-
-        if (decision.action === 'close-overlay') {
-          if (decision.target === 'androidHub') setAndroidHubOpen(false);
-          else if (decision.target === 'mobileMenu') setMobileMenuOpen(false);
-          else if (decision.target === 'settings') setSettingsModalOpen(false);
-          else if (decision.target === 'backup') setBackupModalOpen(false);
-          else if (decision.target === 'geminiVault') setGeminiVaultOpen(false);
-          else if (decision.target === 'themePopover') setThemePopoverOpen(false);
-          else if (decision.target === 'pomodoroOverlay') setPomodoroOverlayOpen(false);
-          else if (decision.target === 'aiDrawer') setAiDrawerOpen(false);
-          return;
-        }
-        if (decision.action === 'exit-focus') {
+    return subscribeAndroidHardwareBack(() => {
+      const s = backStateRef.current;
+      const action = resolveBackButtonAction({
+        ...s,
+        sectionHistory: sectionHistoryRef.current,
+        lastBackPressAt: lastBackPressAtRef.current,
+        now: Date.now(),
+      });
+      switch (action.type) {
+        case 'close-gemini-vault':
+          setGeminiVaultOpen(false);
+          break;
+        case 'close-backup-modal':
+          setBackupModalOpen(false);
+          break;
+        case 'close-settings-modal':
+          setSettingsModalOpen(false);
+          break;
+        case 'close-pomodoro-overlay':
+          setPomodoroOverlayOpen(false);
+          break;
+        case 'close-theme-popover':
+          setThemePopoverOpen(false);
+          break;
+        case 'close-ai-drawer':
+          setAiDrawerOpen(false);
+          break;
+        case 'exit-focus-mode':
           setSectionFocusMode(false);
-          return;
-        }
-        if (decision.action === 'navigate-back') {
-          sectionHistoryRef.current = decision.remainingHistory;
-          setActiveSection(decision.nextSection);
-          return;
-        }
-        if (decision.action === 'navigate-home') {
-          setActiveSection(decision.nextSection);
-          return;
-        }
-        if (decision.action === 'prompt-exit-confirm') {
-          lastRootBackPressRef.current = Date.now();
+          break;
+        case 'navigate-section':
+          if (action.popHistory) {
+            sectionHistoryRef.current = sectionHistoryRef.current.slice(0, -1);
+          }
+          prevSectionRef.current = action.section;
+          setActiveSection(action.section);
+          break;
+        case 'prompt-exit':
+          lastBackPressAtRef.current = Date.now();
           showToast('Press back again to exit BELIVER', 'info');
-          return;
-        }
-        void exitAndroidApp();
-      },
-      (deepSection) => {
-        setActiveSection(deepSection);
+          break;
+        case 'exit-app':
+          void flushPendingDbWrites().finally(() => exitAndroidApp());
+          break;
       }
-    );
+    });
   }, [
     setActiveSection,
     setAiDrawerOpen,
@@ -811,16 +839,15 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     return () => document.removeEventListener('fullscreenchange', onFsChange);
   }, []);
 
-  // Gentle synthesized WebAudio chime + native Android notification when Pomodoro finishes
+  // Gentle synthesized WebAudio chime + native Android notification & haptic when Pomodoro sprint/break finishes
   useEffect(() => {
     if (!alarmActive) return;
-    void triggerNativeHaptic('success', androidPrefs.hapticsEnabled);
+    void triggerNativeHaptic('medium');
     void fireNativeStudyNotification(
-      pomodoroMode === 'work' ? 'BELIVER Sprint Complete' : 'BELIVER Break Complete',
+      pomodoroMode === 'work' ? 'BELIVER Study Sprint Complete' : 'BELIVER Break Complete',
       pomodoroMode === 'work'
         ? 'Great focus session! Take a quick break or start your next sprint.'
-        : 'Break finished — ready to return to deep study.',
-      androidPrefs.studyNotificationsEnabled
+        : 'Break finished — ready to jump back into deep focus.'
     );
     try {
       const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
@@ -847,7 +874,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     } catch {
       // Headless or blocked audio context — fallback banner remains visible
     }
-  }, [alarmActive, androidPrefs.hapticsEnabled, androidPrefs.studyNotificationsEnabled, pomodoroMode]);
+  }, [alarmActive, pomodoroMode]);
 
   const toggleAppFullscreen = async () => {
     try {
@@ -969,12 +996,8 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           </button>
 
           {/* Brand Row */}
-          <button
-            type="button"
-            onClick={() => setAndroidHubOpen(true)}
-            aria-label="Open BELIVER Android App Hub"
-            title="BELIVER Brand Logo & Native Android App Hub"
-            className={`h-14 flex items-center border-b border-slate-200 dark:border-slate-800 shrink-0 hover:bg-slate-50 dark:hover:bg-slate-800/60 transition-colors cursor-pointer text-left w-full ${
+          <div
+            className={`h-12 flex items-center border-b border-slate-200 dark:border-slate-800 shrink-0 ${
               preferences.sidebarCollapsed
                 ? 'justify-center px-2'
                 : tabletRailExpanded
@@ -982,7 +1005,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                   : 'justify-center px-2 lg:justify-start lg:px-3.5 lg:gap-2.5'
             }`}
           >
-            <BeliverBrandLogo className="w-9 h-9" />
+            <BeliverLogoMark className="w-8 h-8 shrink-0 rounded-xl" />
             <div
               className={`min-w-0 ${
                 preferences.sidebarCollapsed
@@ -995,11 +1018,11 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               <div className="font-display font-extrabold text-sm tracking-tight text-slate-900 dark:text-white truncate">
                 BELIVER
               </div>
-              <div className="text-[10px] font-semibold text-[var(--theme-text-muted)] truncate">
-                {preferences.targetExam || 'Android Studio'}
+              <div className="text-[10px] font-semibold uppercase tracking-wider text-[var(--theme-text-muted)] truncate">
+                {preferences.targetExam || 'Studio 4.0'}
               </div>
             </div>
-          </button>
+          </div>
 
           {/* Primary Nav Links */}
           <nav className="flex-1 p-2 space-y-1 overflow-y-auto">
@@ -1011,7 +1034,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 <button
                   key={id}
                   type="button"
-                  onClick={() => navigateToSection(id)}
+                  onClick={() => setActiveSection(id)}
                   title={label}
                   className={`relative w-full min-h-[42px] flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-[13px] font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer studio-focus ${
                     active
@@ -1170,22 +1193,6 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
             <button
               type="button"
-              data-testid="sidebar-android-hub-btn"
-              aria-label="Open Native Android App Hub"
-              onClick={() => setAndroidHubOpen(true)}
-              title="Native Android App, Logo & APK Build"
-              className="w-full min-h-[36px] flex items-center justify-center gap-2 rounded-xl border border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 hover:border-emerald-500 cursor-pointer transition-colors whitespace-nowrap py-1.5 px-2 text-xs font-semibold"
-            >
-              <Smartphone className="w-3.5 h-3.5 shrink-0" />
-              {!preferences.sidebarCollapsed && (
-                <span className={tabletRailExpanded ? 'inline' : 'hidden lg:inline'}>
-                  Android App
-                </span>
-              )}
-            </button>
-
-            <button
-              type="button"
               data-testid="sidebar-fullscreen-btn"
               aria-label={isAppFullscreen ? 'Exit app fullscreen' : 'Enter app fullscreen'}
               onClick={toggleAppFullscreen}
@@ -1216,22 +1223,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               compactWorkSurface ? 'h-11' : 'h-12'
             } px-2.5 sm:px-4 md:px-5 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 glass-header flex items-center justify-between gap-2 sm:gap-3 shrink-0 no-print`}
           >
-            {/* Zone 1: Mobile Brand Trigger + Active Section */}
+            {/* Zone 1: Active Section + Quick Switch */}
             <div className="flex items-center gap-2 min-w-0">
-              <button
-                type="button"
-                data-testid="mobile-brand-menu-btn"
-                aria-label="Open BELIVER mobile menu"
-                onClick={() => {
-                  void triggerNativeHaptic('light', androidPrefs.hapticsEnabled);
-                  setMobileMenuOpen(true);
-                }}
-                className="md:hidden min-h-[40px] min-w-[40px] -ml-1 flex items-center justify-center rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer shrink-0"
-              >
-                <BeliverBrandLogo className="w-8 h-8" roundedClassName="rounded-lg" />
-              </button>
               <div
-                className={`hidden md:flex w-7 h-7 rounded-lg bg-gradient-to-br ${activeNav.badgeBg} text-white items-center justify-center shrink-0`}
+                className={`w-7 h-7 rounded-lg bg-gradient-to-br ${activeNav.badgeBg} text-white flex items-center justify-center shrink-0`}
               >
                 <activeNav.Icon className="w-3.5 h-3.5" />
               </div>
@@ -1379,7 +1374,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 <button
                   key={id}
                   type="button"
-                  onClick={() => navigateToSection(id)}
+                  onClick={() => setActiveSection(id)}
                   className={`relative min-h-[44px] flex flex-col items-center justify-center gap-0.5 px-1 py-1 rounded-xl text-[10px] font-semibold cursor-pointer ${
                     active ? 'text-[var(--theme-accent)]' : 'text-slate-500 dark:text-slate-400'
                   }`}
@@ -1671,124 +1666,6 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           </div>
         </>
       )}
-
-      {/* Mobile Native Android Bottom Sheet Menu (< 768px) */}
-      {mobileMenuOpen && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label="BELIVER App Menu"
-          data-testid="mobile-android-sheet"
-          className="fixed inset-0 z-[82] md:hidden bg-slate-950/65 flex items-end justify-center no-print"
-          onClick={() => setMobileMenuOpen(false)}
-        >
-          <div
-            onClick={(e) => e.stopPropagation()}
-            className="w-full rounded-t-3xl bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 px-4 pt-3 pb-safe shadow-2xl space-y-4"
-          >
-            <div className="w-10 h-1.5 rounded-full bg-slate-300 dark:bg-slate-700 mx-auto" aria-hidden="true" />
-            <div className="flex items-center justify-between gap-3">
-              <div className="flex items-center gap-3 min-w-0">
-                <BeliverBrandLogo className="w-11 h-11" />
-                <div className="min-w-0">
-                  <div className="font-display font-extrabold text-base text-slate-900 dark:text-white truncate">
-                    BELIVER
-                  </div>
-                  <div className="text-xs text-slate-500 dark:text-slate-400 truncate">
-                    {preferences.targetExam || 'Strategic Ranker Studio'}
-                  </div>
-                </div>
-              </div>
-              <button
-                type="button"
-                aria-label="Close mobile menu"
-                onClick={() => setMobileMenuOpen(false)}
-                className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-
-            <div className="grid grid-cols-2 gap-2.5 pb-3">
-              <button
-                type="button"
-                onClick={() => {
-                  setMobileMenuOpen(false);
-                  setAndroidHubOpen(true);
-                }}
-                className="min-h-[48px] flex items-center gap-2.5 px-3.5 py-2.5 rounded-2xl border border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 text-xs font-bold cursor-pointer text-left"
-              >
-                <Smartphone className="w-4 h-4 shrink-0" />
-                <span>Android App</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setMobileMenuOpen(false);
-                  setThemePopoverOpen(true);
-                }}
-                className="min-h-[48px] flex items-center gap-2.5 px-3.5 py-2.5 rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/70 text-slate-800 dark:text-slate-100 text-xs font-semibold cursor-pointer text-left"
-              >
-                <Palette className="w-4 h-4 text-indigo-500 shrink-0" />
-                <span>Themes ({activeThemeMeta.name.split(' ')[0]})</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setMobileMenuOpen(false);
-                  setGeminiVaultOpen(true);
-                }}
-                className="min-h-[48px] flex items-center gap-2.5 px-3.5 py-2.5 rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/70 text-slate-800 dark:text-slate-100 text-xs font-semibold cursor-pointer text-left"
-              >
-                <KeyRound className="w-4 h-4 text-violet-500 shrink-0" />
-                <span>AI Keys (#{activeKeySlotNum})</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setMobileMenuOpen(false);
-                  setSettingsModalOpen(true);
-                }}
-                className="min-h-[48px] flex items-center gap-2.5 px-3.5 py-2.5 rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/70 text-slate-800 dark:text-slate-100 text-xs font-semibold cursor-pointer text-left"
-              >
-                <Settings className="w-4 h-4 text-slate-500 shrink-0" />
-                <span>Study Setup</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setMobileMenuOpen(false);
-                  setBackupModalOpen(true);
-                }}
-                className="min-h-[48px] flex items-center gap-2.5 px-3.5 py-2.5 rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/70 text-slate-800 dark:text-slate-100 text-xs font-semibold cursor-pointer text-left"
-              >
-                <Download className="w-4 h-4 text-cyan-500 shrink-0" />
-                <span>Backup & Restore</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setMobileMenuOpen(false);
-                  void toggleAppFullscreen();
-                }}
-                className="min-h-[48px] flex items-center gap-2.5 px-3.5 py-2.5 rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/70 text-slate-800 dark:text-slate-100 text-xs font-semibold cursor-pointer text-left"
-              >
-                {isAppFullscreen ? <Minimize className="w-4 h-4 shrink-0" /> : <Maximize className="w-4 h-4 shrink-0" />}
-                <span>{isAppFullscreen ? 'Exit Fullscreen' : 'Fullscreen'}</span>
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Native Android App & Logo Hub Modal */}
-      <AndroidAppModal
-        open={androidHubOpen}
-        onClose={() => setAndroidHubOpen(false)}
-        prefs={androidPrefs}
-        onUpdatePrefs={updateAndroidPrefs}
-        onToast={showToast}
-      />
 
       {/* Upgraded Snapshot & Recovery Vault Dialog */}
       <BackupVaultModal />

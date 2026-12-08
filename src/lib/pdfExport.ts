@@ -8,6 +8,7 @@ import type {
   Subject,
   SyllabusTopic,
 } from '../types/study';
+import { printHtmlNativeIfAvailable } from './androidBridge';
 import { sanitizeNoteHtml } from './renderRichText';
 
 function escapeHtml(text: string): string {
@@ -40,18 +41,12 @@ function printHtmlDocument({
   extraStyles?: string;
 }): boolean {
   try {
-    const frame = getOrCreatePrintFrame();
-    const win = frame.contentWindow;
-    const doc = win?.document || frame.contentDocument;
-    if (!doc || !win) return false;
-
     const katexStyles = Array.from(document.querySelectorAll('link[rel="stylesheet"], style'))
       .filter((el) => el.textContent?.includes('katex') || (el as HTMLLinkElement).href?.includes('katex'))
       .map((el) => el.outerHTML)
       .join('\n');
 
-    doc.open();
-    doc.write(`<!DOCTYPE html>
+    const fullHtml = `<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
@@ -112,7 +107,19 @@ function printHtmlDocument({
 <body>
   ${bodyHtml}
 </body>
-</html>`);
+</html>`;
+
+    if (printHtmlNativeIfAvailable({ html: fullHtml, jobName: title || 'BELIVER Document' })) {
+      return true;
+    }
+
+    const frame = getOrCreatePrintFrame();
+    const win = frame.contentWindow;
+    const doc = win?.document || frame.contentDocument;
+    if (!doc || !win) return false;
+
+    doc.open();
+    doc.write(fullHtml);
     doc.close();
 
     const triggerPrint = () => {

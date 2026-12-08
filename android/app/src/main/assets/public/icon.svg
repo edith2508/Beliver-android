@@ -1,0 +1,21 @@
+<svg viewBox="0 0 512 512" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="beliverAppGrad" x1="24" y1="24" x2="488" y2="488" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#4F46E5" />
+      <stop offset="52%" stop-color="#7C3AED" />
+      <stop offset="100%" stop-color="#06B6D4" />
+    </linearGradient>
+  </defs>
+  <rect x="24" y="24" width="464" height="464" rx="120" fill="url(#beliverAppGrad)" />
+  <path
+    d="M164 148H274C316 148 344 172 344 206C344 230 328 248 308 256C336 264 354 284 354 312C354 350 324 374 280 374H164V148Z"
+    stroke="#FFFFFF"
+    stroke-width="30"
+    stroke-linejoin="round"
+  />
+  <path d="M164 260H290" stroke="#FFFFFF" stroke-width="28" stroke-linecap="round" />
+  <path
+    d="M376 122L391 156L425 171L391 186L376 220L361 186L327 171L361 156L376 122Z"
+    fill="#FDE68A"
+  />
+</svg>

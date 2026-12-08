@@ -1,5 +1,7 @@
-<?xml version="1.0" encoding="utf-8"?>
+<?xml version='1.0' encoding='utf-8'?>
 <resources>
     <string name="app_name">BELIVER</string>
-    <string name="app_tagline">Strategic Ranker Studio</string>
+    <string name="title_activity_main">BELIVER</string>
+    <string name="package_name">com.beliver.studio</string>
+    <string name="custom_url_scheme">com.beliver.studio</string>
 </resources>

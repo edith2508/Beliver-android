@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { resolveApiUrl } from '../../lib/apiConfig';
 import {
   AlertTriangle,
   ArrowRightToLine,
@@ -550,20 +551,26 @@ export function CanvasYoutubePane({
         }
 
         if (!dataUrl) {
-          const res = await fetch(
+          const ytFrameUrl = resolveApiUrl(
             `/api/yt/frame?id=${encodeURIComponent(parsed.youtubeVideoId)}&t=${secs}`
           );
-          const json = (await res.json()) as {
-            ok?: boolean;
-            dataUrl?: string;
-            frameSource?: 'stream' | 'storyboard' | 'thumbnail';
-            error?: string;
-          };
-          if (!res.ok || !json.ok || !json.dataUrl) {
-            throw new Error(json.error || 'Could not capture video frame');
+          if (ytFrameUrl) {
+            const res = await fetch(ytFrameUrl);
+            const json = (await res.json()) as {
+              ok?: boolean;
+              dataUrl?: string;
+              frameSource?: 'stream' | 'storyboard' | 'thumbnail';
+              error?: string;
+            };
+            if (!res.ok || !json.ok || !json.dataUrl) {
+              throw new Error(json.error || 'Could not capture video frame');
+            }
+            dataUrl = await normalizeFrameToJpegDataUrl(json.dataUrl);
+            captureSource = json.frameSource || 'thumbnail';
+          } else {
+            dataUrl = `https://i.ytimg.com/vi/${encodeURIComponent(parsed.youtubeVideoId)}/hqdefault.jpg`;
+            captureSource = 'thumbnail';
           }
-          dataUrl = await normalizeFrameToJpegDataUrl(json.dataUrl);
-          captureSource = json.frameSource || 'thumbnail';
         }
       }
 
@@ -1233,10 +1240,17 @@ export function CanvasWebBrowserPane({
       setProxyState(cached);
       return;
     }
+    const driveProxyUrl = resolveApiUrl(`/api/drive/proxy?url=${encodeURIComponent(safeUrl)}`);
+    if (!driveProxyUrl) {
+      const fb: CachedDriveProxy = { status: 'fallback', reason: 'standalone_webview' };
+      driveProxyCache.set(safeUrl, fb);
+      setProxyState(fb);
+      return;
+    }
     let cancelled = false;
     setProxyState({ status: 'loading' });
     driveProxyCache.set(safeUrl, { status: 'loading' });
-    fetch(`/api/drive/proxy?url=${encodeURIComponent(safeUrl)}`)
+    fetch(driveProxyUrl)
       .then(async (r) => {
         const data = (await r.json()) as {
           ok?: boolean;

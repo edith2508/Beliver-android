@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import {
   getCurrentAndroidRuntimeMode,
+  isAndroidPreviewFrame,
   triggerNativeHaptic,
   type AndroidDevicePreferences,
 } from '../../lib/androidBridge';
@@ -35,14 +36,14 @@ const SHAPE_STYLES: Record<AdaptiveShape, { label: string; borderRadius: string 
 
 const BUILD_COMMANDS = [
   {
-    id: 'apk',
-    label: 'Build native Kotlin Debug APK',
-    cmd: 'npm run android:apk',
+    id: 'sync',
+    label: 'Build & sync full BELIVER app into Android assets',
+    cmd: 'npm run build && npm run android:sync',
   },
   {
-    id: 'test',
-    label: 'Run Kotlin JUnit 4 engine tests',
-    cmd: 'npm run android:test',
+    id: 'apk',
+    label: 'Build full BELIVER Android Debug APK',
+    cmd: 'npm run android:apk',
   },
   {
     id: 'bundle',
@@ -70,14 +71,17 @@ export function AndroidAppModal({
 
   if (!open) return null;
 
+  const inAndroidPreview = isAndroidPreviewFrame();
   const runtimeLabel =
     runtimeMode === 'native-android'
       ? 'Native Kotlin Android App'
-      : runtimeMode === 'android-pwa'
-        ? 'Installed Android App'
-        : runtimeMode === 'android-browser'
-          ? 'Android Browser'
-          : 'Web Preview · Kotlin App in android/';
+      : inAndroidPreview
+        ? 'Android Device Preview · Kotlin APK Ready'
+        : runtimeMode === 'android-pwa'
+          ? 'Installed Android App'
+          : runtimeMode === 'android-browser'
+            ? 'Android Browser'
+            : 'Kotlin Android App in android/';
 
   const copyCommand = async (id: string, cmd: string) => {
     try {
@@ -346,10 +350,10 @@ export function AndroidAppModal({
           <section className="space-y-2.5 pt-4 border-t border-slate-200 dark:border-slate-800">
             <div>
               <h3 className="font-display font-bold text-sm text-slate-900 dark:text-white">
-                Pure Kotlin + Jetpack Compose Project
+                Full BELIVER Studio in Native Kotlin Android Body
               </h3>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                Native Android Kotlin source (Jetpack Compose, Material 3, Room SQLite, OkHttp Gemini Client, Android Keystore, native Canvas A4 Studio & TTS) is ready in <code className="font-mono text-[11px] text-indigo-600 dark:text-indigo-400">android/</code>, with automatic GitHub Actions APK builds configured in <code className="font-mono text-[11px] text-indigo-600 dark:text-indigo-400">.github/workflows/android-apk.yml</code>.
+                Every single workspace, Canvas Fluid Stage, Rich Note Editor, A4 Studio, Exam Studio Pro, and standalone on-device Gemini AI runs identically inside the native Kotlin Android shell in <code className="font-mono text-[11px] text-indigo-600 dark:text-indigo-400">android/</code>, with automatic GitHub Actions APK builds in <code className="font-mono text-[11px] text-indigo-600 dark:text-indigo-400">.github/workflows/android-apk.yml</code>.
               </p>
             </div>
 
@@ -395,7 +399,7 @@ export function AndroidAppModal({
         <div className="px-5 py-3 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3 shrink-0 bg-slate-50/70 dark:bg-slate-900/70">
           <div className="flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400">
             <Sparkles className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
-            <span>Kotlin + Jetpack Compose · Room SQLite · AES-256 Vault · beliver://</span>
+            <span>100% Identical UI · Native Kotlin Bridge · On-Device Gemini AI · Auto APK</span>
           </div>
           <button
             type="button"

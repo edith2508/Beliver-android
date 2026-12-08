@@ -8,6 +8,8 @@ import { CanvasStudyView } from './components/canvas/CanvasStudyView';
 import { NotesView } from './components/notes/NotesView';
 import { StudyStudioView } from './components/practice/StudyStudioView';
 import { ErrorBoundary } from './components/common/ErrorBoundary';
+import { AndroidPreviewStage } from './components/android/AndroidPreviewStage';
+import { isNativeAndroid, shouldShowAndroidPreviewStage } from './lib/androidBridge';
 import { CANVAS_IDLE_HIBERNATE_MS, computeCanvasRetentionDecision } from './lib/sectionMemory';
 
 function WorkspaceRouter() {
@@ -109,6 +111,40 @@ function WorkspaceRouter() {
 }
 
 export default function App() {
+  const [showDeviceStage, setShowDeviceStage] = useState(() => {
+    if (typeof window === 'undefined') return false;
+    return shouldShowAndroidPreviewStage({
+      isNativeAndroidApp: isNativeAndroid(),
+      search: window.location.search,
+      windowName: window.name,
+      viewportWidth: window.innerWidth,
+    });
+  });
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onResize = () => {
+      setShowDeviceStage(
+        shouldShowAndroidPreviewStage({
+          isNativeAndroidApp: isNativeAndroid(),
+          search: window.location.search,
+          windowName: window.name,
+          viewportWidth: window.innerWidth,
+        })
+      );
+    };
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+
+  if (showDeviceStage) {
+    return (
+      <ErrorBoundary fallbackTitle="BELIVER Android Preview">
+        <AndroidPreviewStage />
+      </ErrorBoundary>
+    );
+  }
+
   return (
     <ErrorBoundary fallbackTitle="BELIVER Workspace">
       <StudyProvider>

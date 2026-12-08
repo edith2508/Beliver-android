@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { blobToBase64, isNativeAndroid, saveOrShareFileNative } from '../../lib/androidBridge';
 import {
   ArrowDown,
   ArrowLeftRight,
@@ -2547,13 +2548,33 @@ export function A4DraftingStudio({
     const ctx = off.getContext('2d');
     if (!ctx) return;
     drawCanvasScene(ctx, currentPage, w, h, null, null, null, null);
+    const filename = `BELIVER-A4-Page-${safeIdx + 1}.png`;
+    if (isNativeAndroid()) {
+      if (typeof off.toBlob === 'function') {
+        off.toBlob((blob) => {
+          if (!blob) return;
+          void blobToBase64(blob)
+            .then((b64) =>
+              saveOrShareFileNative({
+                filename,
+                content: b64,
+                mimeType: 'image/png',
+                isBase64: true,
+                dialogTitle: 'Save A4 Drafting Page (PNG)',
+              })
+            )
+            .then(() => showToast('Exported A4 page as PNG', 'success'));
+        }, 'image/png');
+        return;
+      }
+    }
     if (typeof off.toBlob === 'function') {
       off.toBlob((blob) => {
         if (!blob) return;
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
         a.href = url;
-        a.download = `BELIVER-A4-Page-${safeIdx + 1}.png`;
+        a.download = filename;
         a.click();
         window.setTimeout(() => URL.revokeObjectURL(url), 1200);
         showToast('Downloaded A4 page as PNG', 'success');
@@ -2562,7 +2583,7 @@ export function A4DraftingStudio({
       const dataUrl = off.toDataURL('image/png');
       const a = document.createElement('a');
       a.href = dataUrl;
-      a.download = `BELIVER-A4-Page-${safeIdx + 1}.png`;
+      a.download = filename;
       a.click();
       showToast('Downloaded A4 page as PNG', 'success');
     }

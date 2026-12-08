@@ -5,7 +5,21 @@ import type {
   NotesGenType,
   PlannerPlanResult,
 } from '../types/study';
+import { resolveApiUrl } from './apiConfig';
 import type { GeminiClientRuntimeConfig } from './geminiEngine';
+import {
+  assistNoteTextStandalone,
+  evaluateExamCopyStandalone,
+  generateFlashcardsStandalone,
+  generateMcqsStandalone,
+  generateStudyToolStandalone,
+  getStandaloneAiStatus,
+  runAiPlannerStandalone,
+  streamChatStandalone,
+  streamMasterNotesStandalone,
+  synthesizeExamPaperStandalone,
+  testGeminiKeyStandalone,
+} from './standaloneAiEngine';
 
 export type AiThinkingMode = 'fast' | 'auto' | 'deep';
 
@@ -84,8 +98,12 @@ export async function fetchAiServerStatus(): Promise<{
   activeSlot?: number | null;
   populatedUserSlots?: number;
 }> {
+  const url = resolveApiUrl('/api/gemini/status');
+  if (!url) {
+    return getStandaloneAiStatus(runtimeGeminiConfig);
+  }
   try {
-    const res = await fetch('/api/gemini/status', {
+    const res = await fetch(url, {
       headers: {
         'x-gemini-config': JSON.stringify(runtimeGeminiConfig),
       },
@@ -98,7 +116,7 @@ export async function fetchAiServerStatus(): Promise<{
       populatedUserSlots?: number;
     };
   } catch {
-    return { configured: false, model: 'gemini-4-hydrogen' };
+    return getStandaloneAiStatus(runtimeGeminiConfig);
   }
 }
 
@@ -106,7 +124,11 @@ export async function testGeminiKeyViaApi(params: {
   apiKey: string;
   model: string;
 }): Promise<{ ok: boolean; model?: string; error?: string; category?: string }> {
-  const res = await fetch('/api/gemini/test-key', {
+  const url = resolveApiUrl('/api/gemini/test-key');
+  if (!url) {
+    return testGeminiKeyStandalone(params);
+  }
+  const res = await fetch(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(params),
@@ -160,7 +182,11 @@ export async function streamContextualAiChat(params: {
   onChunk: (delta: string) => void;
   signal?: AbortSignal;
 }): Promise<void> {
-  const res = await fetch('/api/gemini/chat-stream', {
+  const url = resolveApiUrl('/api/gemini/chat-stream');
+  if (!url) {
+    return streamChatStandalone(runtimeGeminiConfig, params, notifyFallbackIfNeeded);
+  }
+  const res = await fetch(url, {
     method: 'POST',
     headers: buildAiHeaders(),
     signal: params.signal,
@@ -188,7 +214,11 @@ export async function generateMasterNotesStreamViaApi(params: {
   onChunk: (delta: string) => void;
   signal?: AbortSignal;
 }): Promise<void> {
-  const res = await fetch('/api/gemini/notes-stream', {
+  const url = resolveApiUrl('/api/gemini/notes-stream');
+  if (!url) {
+    return streamMasterNotesStandalone(runtimeGeminiConfig, params, notifyFallbackIfNeeded);
+  }
+  const res = await fetch(url, {
     method: 'POST',
     headers: buildAiHeaders(),
     signal: params.signal,
@@ -221,7 +251,11 @@ export async function generateFlashcardsViaApi(params: {
   targetExam: string;
   thinkingMode: AiThinkingMode;
 }): Promise<Array<{ question: string; answer: string }>> {
-  const res = await fetchWithTransientRetry('/api/gemini/flashcards', {
+  const url = resolveApiUrl('/api/gemini/flashcards');
+  if (!url) {
+    return generateFlashcardsStandalone(runtimeGeminiConfig, params, notifyFallbackIfNeeded);
+  }
+  const res = await fetchWithTransientRetry(url, {
     method: 'POST',
     headers: buildAiHeaders(),
     body: JSON.stringify(params),
@@ -255,7 +289,11 @@ export async function generateMcqsViaApi(params: {
     explanation: string;
   }>
 > {
-  const res = await fetchWithTransientRetry('/api/gemini/mcqs', {
+  const url = resolveApiUrl('/api/gemini/mcqs');
+  if (!url) {
+    return generateMcqsStandalone(runtimeGeminiConfig, params, notifyFallbackIfNeeded);
+  }
+  const res = await fetchWithTransientRetry(url, {
     method: 'POST',
     headers: buildAiHeaders(),
     body: JSON.stringify(params),
@@ -288,7 +326,11 @@ export async function generateStudyToolViaApi(params: {
   targetExam: string;
   thinkingMode: AiThinkingMode;
 }): Promise<Record<string, unknown>> {
-  const res = await fetchWithTransientRetry('/api/gemini/study-tool', {
+  const url = resolveApiUrl('/api/gemini/study-tool');
+  if (!url) {
+    return generateStudyToolStandalone(runtimeGeminiConfig, params, notifyFallbackIfNeeded);
+  }
+  const res = await fetchWithTransientRetry(url, {
     method: 'POST',
     headers: buildAiHeaders(),
     body: JSON.stringify(params),
@@ -312,7 +354,11 @@ export async function assistNoteTextViaApi(params: {
   personaInstruction?: string;
   thinkingMode: AiThinkingMode;
 }): Promise<string> {
-  const res = await fetchWithTransientRetry('/api/gemini/notes-assist', {
+  const url = resolveApiUrl('/api/gemini/notes-assist');
+  if (!url) {
+    return assistNoteTextStandalone(runtimeGeminiConfig, params, notifyFallbackIfNeeded);
+  }
+  const res = await fetchWithTransientRetry(url, {
     method: 'POST',
     headers: buildAiHeaders(),
     body: JSON.stringify(params),
@@ -343,7 +389,11 @@ export async function runAiPlannerViaApi(params: {
   subjects: Array<{ id: string; code: string; name: string }>;
   thinkingMode: AiThinkingMode;
 }): Promise<PlannerPlanResult> {
-  const res = await fetchWithTransientRetry('/api/gemini/planner', {
+  const url = resolveApiUrl('/api/gemini/planner');
+  if (!url) {
+    return runAiPlannerStandalone(runtimeGeminiConfig, params, notifyFallbackIfNeeded);
+  }
+  const res = await fetchWithTransientRetry(url, {
     method: 'POST',
     headers: buildAiHeaders(),
     body: JSON.stringify(params),
@@ -371,7 +421,11 @@ export async function synthesizeExamPaperViaApi(params: {
   sources?: StudioSourcePayload[];
   thinkingMode: AiThinkingMode;
 }): Promise<ExamPaperSpec> {
-  const res = await fetchWithTransientRetry('/api/gemini/exam-synthesize', {
+  const url = resolveApiUrl('/api/gemini/exam-synthesize');
+  if (!url) {
+    return synthesizeExamPaperStandalone(runtimeGeminiConfig, params, notifyFallbackIfNeeded);
+  }
+  const res = await fetchWithTransientRetry(url, {
     method: 'POST',
     headers: buildAiHeaders(),
     body: JSON.stringify(params),
@@ -397,7 +451,11 @@ export async function evaluateExamCopyViaApi(params: {
   pyqContext?: string;
   thinkingMode: AiThinkingMode;
 }): Promise<ExamEvaluationResult> {
-  const res = await fetchWithTransientRetry('/api/gemini/exam-evaluate', {
+  const url = resolveApiUrl('/api/gemini/exam-evaluate');
+  if (!url) {
+    return evaluateExamCopyStandalone(runtimeGeminiConfig, params, notifyFallbackIfNeeded);
+  }
+  const res = await fetchWithTransientRetry(url, {
     method: 'POST',
     headers: buildAiHeaders(),
     body: JSON.stringify(params),
@@ -409,6 +467,10 @@ export async function evaluateExamCopyViaApi(params: {
   notifyFallbackIfNeeded(data.meta);
   return {
     overallFeedback: data.overallFeedback || '',
-    evaluations: Array.isArray(data.evaluations) ? data.evaluations : [],
+    evaluations: Array.isArray(execResultOrEmpty(data.evaluations)) ? data.evaluations! : [],
   };
+}
+
+function execResultOrEmpty<T>(val: T[] | undefined): T[] {
+  return Array.isArray(val) ? val : [];
 }

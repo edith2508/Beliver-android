@@ -1,17 +1,10 @@
-# Keep kotlinx.serialization serializers & BELIVER domain models
--keepattributes *Annotation*, InnerClasses
--dontnote kotlinx.serialization.AnnotationsKt
--keepclassmembers class kotlinx.serialization.json.** {
-    *** Companion;
+# Keep BELIVER native classes and Capacitor bridge plugins intact under R8 minification
+-keep class com.beliver.studio.** { *; }
+-keep @com.getcapacitor.annotation.CapacitorPlugin class * { *; }
+-keepclassmembers class * {
+    @com.getcapacitor.PluginMethod <methods>;
 }
--keepclasseswithmembers class kotlinx.serialization.json.** {
-    kotlinx.serialization.KSerializer serializer(...);
+-keepclassmembers class * {
+    @android.webkit.JavascriptInterface <methods>;
 }
--keep,includedescriptorclasses class com.beliver.studio.model.**$$serializer { *; }
--keepclassmembers class com.beliver.studio.model.** {
-    *** Companion;
-}
--keepclasseswithmembers class com.beliver.studio.model.** {
-    kotlinx.serialization.KSerializer serializer(...);
-}
--keep class com.beliver.studio.data.** { *; }
+-dontwarn com.getcapacitor.**

@@ -36,6 +36,12 @@ import {
   type TtsScope,
   type TtsVoiceProfileId,
 } from '../../lib/notesTtsEngine';
+import {
+  isNativeAndroid,
+  speakNativeTts,
+  stopNativeTts,
+  subscribeNativeTtsState,
+} from '../../lib/androidBridge';
 import { computeClampedPopoverPosition, type ClampedPopoverPosition } from '../../lib/richTextTools';
 
 export interface NoteTtsControlBarProps {
@@ -366,8 +372,27 @@ export function NoteTtsControlBar({
     ]
   );
 
+  const nativeTtsDoneCbRef = useRef<(() => void) | null>(null);
+  const nativeTtsUtteranceIdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    return subscribeNativeTtsState((ev) => {
+      if (
+        (ev.state === 'done' || ev.state === 'error') &&
+        (!ev.utteranceId || !nativeTtsUtteranceIdRef.current || ev.utteranceId === nativeTtsUtteranceIdRef.current)
+      ) {
+        const cb = nativeTtsDoneCbRef.current;
+        nativeTtsDoneCbRef.current = null;
+        nativeTtsUtteranceIdRef.current = null;
+        cb?.();
+      }
+    });
+  }, []);
+
   const stopSpeechEngine = useCallback(() => {
     playSessionRef.current += 1;
+    nativeTtsDoneCbRef.current = null;
+    nativeTtsUtteranceIdRef.current = null;
     if (fallbackTimerRef.current !== null) {
       window.clearTimeout(fallbackTimerRef.current);
       fallbackTimerRef.current = null;
@@ -375,6 +400,9 @@ export function NoteTtsControlBar({
     if (speakLaunchTimerRef.current !== null) {
       window.clearTimeout(speakLaunchTimerRef.current);
       speakLaunchTimerRef.current = null;
+    }
+    if (isNativeAndroid()) {
+      stopNativeTts();
     }
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
       try {
@@ -392,6 +420,59 @@ export function NoteTtsControlBar({
       session: number,
       onDoneAll: () => void
     ) => {
+      const { voice, langTag } = pickBestOsVoiceForProfile(voices, voiceProfileId, rawText);
+      const effectiveRate = Math.max(0.5, Math.min(2.4, rate * activeProfile.defaultRateMul));
+      const effectivePitch = Math.max(0.65, Math.min(1.45, pitch * activeProfile.defaultPitch));
+
+      if (isNativeAndroid() && chunks.length > 0) {
+        let chunkIdx = 0;
+        const speakNextNativeChunk = () => {
+          if (playSessionRef.current !== session) return;
+          if (chunkIdx >= chunks.length) {
+            onDoneAll();
+            return;
+          }
+          const phrase = chunks[chunkIdx];
+          chunkIdx += 1;
+          let settled = false;
+          const finishChunk = () => {
+            if (settled || playSessionRef.current !== session) return;
+            settled = true;
+            if (fallbackTimerRef.current !== null) {
+              window.clearTimeout(fallbackTimerRef.current);
+              fallbackTimerRef.current = null;
+            }
+            const interChunkPause = pauseStyle === 'relaxed' ? 110 : pauseStyle === 'balanced' ? 45 : 10;
+            fallbackTimerRef.current = window.setTimeout(speakNextNativeChunk, interChunkPause);
+          };
+          nativeTtsDoneCbRef.current = finishChunk;
+          void speakNativeTts({
+            text: phrase,
+            rate: effectiveRate,
+            pitch: effectivePitch,
+            lang: langTag,
+          }).then((res) => {
+            if (playSessionRef.current !== session) return;
+            if (!res) {
+              finishChunk();
+              return;
+            }
+            nativeTtsUtteranceIdRef.current = res.utteranceId;
+            const chunkWords = Math.max(1, phrase.split(/\s+/).length);
+            const maxWatchMs = Math.max(
+              3500,
+              Math.round(((chunkWords / 130) * 1000) / Math.max(0.5, effectiveRate)) + 2500
+            );
+            fallbackTimerRef.current = window.setTimeout(finishChunk, maxWatchMs);
+          });
+        };
+        speakLaunchTimerRef.current = window.setTimeout(() => {
+          speakLaunchTimerRef.current = null;
+          if (playSessionRef.current === session) speakNextNativeChunk();
+        }, 25);
+        return;
+      }
+
       const hasSpeechApi =
         typeof window !== 'undefined' &&
         'speechSynthesis' in window &&
@@ -405,10 +486,6 @@ export function NoteTtsControlBar({
         }, simMs);
         return;
       }
-
-      const { voice, langTag } = pickBestOsVoiceForProfile(voices, voiceProfileId, rawText);
-      const effectiveRate = Math.max(0.5, Math.min(2.4, rate * activeProfile.defaultRateMul));
-      const effectivePitch = Math.max(0.65, Math.min(1.45, pitch * activeProfile.defaultPitch));
 
       let chunkIdx = 0;
       const speakNextChunk = () => {

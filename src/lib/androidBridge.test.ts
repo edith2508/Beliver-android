@@ -1,162 +1,109 @@
-import test from 'node:test';
 import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
 import {
-  detectAndroidRuntimeMode,
   parseDeepLinkSection,
   resolveAndroidStatusBarConfig,
   resolveBackButtonAction,
-  type BackButtonStateSnapshot,
+  type BackButtonContext,
 } from './androidBridge';
 import { THEME_CATALOG } from './themeCatalog';
 
-function makeBaseBackState(overrides: Partial<BackButtonStateSnapshot> = {}): BackButtonStateSnapshot {
+function makeBackCtx(overrides: Partial<BackButtonContext> = {}): BackButtonContext {
   return {
-    androidHubOpen: false,
-    mobileMenuOpen: false,
-    settingsModalOpen: false,
-    backupModalOpen: false,
     geminiVaultOpen: false,
-    themePopoverOpen: false,
+    backupModalOpen: false,
+    settingsModalOpen: false,
     pomodoroOverlayOpen: false,
+    themePopoverOpen: false,
     aiDrawerOpen: false,
     sectionFocusMode: false,
     activeSection: 'brief',
     sectionHistory: [],
-    doubleBackToExit: true,
-    lastRootBackPressMs: 0,
-    nowMs: 10000,
+    lastBackPressAt: 0,
+    now: 10_000,
     ...overrides,
   };
 }
 
-test('resolveBackButtonAction closes topmost modal before changing routes', () => {
-  assert.deepEqual(
-    resolveBackButtonAction(makeBaseBackState({ androidHubOpen: true, settingsModalOpen: true })),
-    { action: 'close-overlay', target: 'androidHub' }
-  );
-  assert.deepEqual(
-    resolveBackButtonAction(makeBaseBackState({ mobileMenuOpen: true, aiDrawerOpen: true })),
-    { action: 'close-overlay', target: 'mobileMenu' }
-  );
-  assert.deepEqual(
-    resolveBackButtonAction(makeBaseBackState({ aiDrawerOpen: true, sectionFocusMode: true })),
-    { action: 'close-overlay', target: 'aiDrawer' }
-  );
-});
+describe('androidBridge pure helpers', () => {
+  it('maps all 8 BELIVER themes to matching Android status bar colors and polarity', () => {
+    for (const theme of THEME_CATALOG) {
+      const cfg = resolveAndroidStatusBarConfig(theme.id);
+      assert.equal(cfg.backgroundColor, theme.surfaceHex);
+      assert.equal(cfg.isDarkTheme, theme.polarity === 'dark');
+    }
+  });
 
-test('resolveBackButtonAction exits focus mode before popping section history', () => {
-  assert.deepEqual(
-    resolveBackButtonAction(
-      makeBaseBackState({
-        sectionFocusMode: true,
-        activeSection: 'canvas',
-        sectionHistory: ['brief', 'syllabus'],
-      })
-    ),
-    { action: 'exit-focus' }
-  );
-});
+  it('closes top-most modals and drawers before navigating sections on hardware Back', () => {
+    assert.deepEqual(
+      resolveBackButtonAction(makeBackCtx({ geminiVaultOpen: true, backupModalOpen: true })),
+      { type: 'close-gemini-vault' }
+    );
+    assert.deepEqual(
+      resolveBackButtonAction(makeBackCtx({ backupModalOpen: true, aiDrawerOpen: true })),
+      { type: 'close-backup-modal' }
+    );
+    assert.deepEqual(
+      resolveBackButtonAction(makeBackCtx({ settingsModalOpen: true })),
+      { type: 'close-settings-modal' }
+    );
+    assert.deepEqual(
+      resolveBackButtonAction(makeBackCtx({ pomodoroOverlayOpen: true })),
+      { type: 'close-pomodoro-overlay' }
+    );
+    assert.deepEqual(
+      resolveBackButtonAction(makeBackCtx({ themePopoverOpen: true })),
+      { type: 'close-theme-popover' }
+    );
+    assert.deepEqual(
+      resolveBackButtonAction(makeBackCtx({ aiDrawerOpen: true, sectionFocusMode: true })),
+      { type: 'close-ai-drawer' }
+    );
+    assert.deepEqual(
+      resolveBackButtonAction(makeBackCtx({ sectionFocusMode: true, activeSection: 'notes' })),
+      { type: 'exit-focus-mode' }
+    );
+  });
 
-test('resolveBackButtonAction pops navigation history and returns home before exiting', () => {
-  assert.deepEqual(
-    resolveBackButtonAction(
-      makeBaseBackState({
-        activeSection: 'notes',
-        sectionHistory: ['brief', 'syllabus'],
-      })
-    ),
-    { action: 'navigate-back', nextSection: 'syllabus', remainingHistory: ['brief'] }
-  );
+  it('pops workspace history, returns to Brief, and confirms double-back exit', () => {
+    assert.deepEqual(
+      resolveBackButtonAction(
+        makeBackCtx({ activeSection: 'notes', sectionHistory: ['brief', 'canvas'] })
+      ),
+      { type: 'navigate-section', section: 'canvas', popHistory: true }
+    );
 
-  assert.deepEqual(
-    resolveBackButtonAction(
-      makeBaseBackState({
-        activeSection: 'canvas',
-        sectionHistory: [],
-      })
-    ),
-    { action: 'navigate-home', nextSection: 'brief' }
-  );
-});
+    assert.deepEqual(
+      resolveBackButtonAction(makeBackCtx({ activeSection: 'practice', sectionHistory: [] })),
+      { type: 'navigate-section', section: 'brief', popHistory: false }
+    );
 
-test('resolveBackButtonAction enforces double-back confirmation window on root view', () => {
-  assert.deepEqual(
-    resolveBackButtonAction(
-      makeBaseBackState({
-        activeSection: 'brief',
-        doubleBackToExit: true,
-        lastRootBackPressMs: 5000,
-        nowMs: 8000,
-      })
-    ),
-    { action: 'prompt-exit-confirm' }
-  );
+    assert.deepEqual(
+      resolveBackButtonAction(makeBackCtx({ activeSection: 'brief', lastBackPressAt: 0, now: 5000 })),
+      { type: 'prompt-exit' }
+    );
 
-  assert.deepEqual(
-    resolveBackButtonAction(
-      makeBaseBackState({
-        activeSection: 'brief',
-        doubleBackToExit: true,
-        lastRootBackPressMs: 7000,
-        nowMs: 8200,
-      })
-    ),
-    { action: 'exit-app' }
-  );
-});
+    assert.deepEqual(
+      resolveBackButtonAction(
+        makeBackCtx({ activeSection: 'brief', lastBackPressAt: 4200, now: 5800 })
+      ),
+      { type: 'exit-app' }
+    );
 
-test('resolveAndroidStatusBarConfig maps all 8 themes accurately', () => {
-  for (const theme of THEME_CATALOG) {
-    const cfg = resolveAndroidStatusBarConfig(theme.id);
-    assert.equal(cfg.backgroundColor, theme.surfaceHex);
-    assert.equal(cfg.themeColorMeta, theme.appHex);
-    assert.equal(cfg.style, theme.polarity === 'dark' ? 'DARK' : 'LIGHT');
-  }
-});
+    assert.deepEqual(
+      resolveBackButtonAction(
+        makeBackCtx({ activeSection: 'brief', lastBackPressAt: 1000, now: 5000 })
+      ),
+      { type: 'prompt-exit' }
+    );
+  });
 
-test('detectAndroidRuntimeMode classifies native Android, Android PWA, Android browser, and desktop web', () => {
-  assert.equal(
-    detectAndroidRuntimeMode({
-      isCapacitorNative: true,
-      platform: 'android',
-      userAgent: 'Mozilla/5.0 (Linux; Android 15)',
-      isStandalone: false,
-    }),
-    'native-android'
-  );
-  assert.equal(
-    detectAndroidRuntimeMode({
-      isCapacitorNative: false,
-      platform: 'web',
-      userAgent: 'Mozilla/5.0 (Linux; Android 15) Chrome/130',
-      isStandalone: true,
-    }),
-    'android-pwa'
-  );
-  assert.equal(
-    detectAndroidRuntimeMode({
-      isCapacitorNative: false,
-      platform: 'web',
-      userAgent: 'Mozilla/5.0 (Linux; Android 15) Chrome/130',
-      isStandalone: false,
-    }),
-    'android-browser'
-  );
-  assert.equal(
-    detectAndroidRuntimeMode({
-      isCapacitorNative: false,
-      platform: 'web',
-      userAgent: 'Mozilla/5.0 (X11; Linux x86_64)',
-      isStandalone: false,
-    }),
-    'desktop-web'
-  );
-});
-
-test('parseDeepLinkSection supports custom beliver:// scheme and query params', () => {
-  assert.equal(parseDeepLinkSection('beliver://canvas'), 'canvas');
-  assert.equal(parseDeepLinkSection('beliver://notes/123'), 'notes');
-  assert.equal(parseDeepLinkSection('beliver://studio'), 'practice');
-  assert.equal(parseDeepLinkSection('https://beliver.app/?section=syllabus'), 'syllabus');
-  assert.equal(parseDeepLinkSection('beliver://unknown-route'), null);
+  it('parses beliver:// deep links into valid workspace sections only', () => {
+    assert.equal(parseDeepLinkSection('beliver://notes'), 'notes');
+    assert.equal(parseDeepLinkSection('beliver://canvas'), 'canvas');
+    assert.equal(parseDeepLinkSection('beliver://practice'), 'practice');
+    assert.equal(parseDeepLinkSection('beliver://unknown-route'), null);
+    assert.equal(parseDeepLinkSection('https://example.com/notes'), null);
+    assert.equal(parseDeepLinkSection('not-a-url'), null);
+  });
 });

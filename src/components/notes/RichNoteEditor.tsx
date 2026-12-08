@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { isNativeAndroid, saveOrShareFileNative } from '../../lib/androidBridge';
 import {
   AlignCenter,
   AlignJustify,
@@ -2196,9 +2197,24 @@ export const RichNoteEditor = React.memo(function RichNoteEditorInner({
   const handleDownloadActiveImage = () => {
     const imgEl = getActiveImageEl();
     if (!imgEl || !imgEl.src) return;
+    const filename = `${(activeMediaMeta.caption || 'note-image').replace(/[^a-z0-9-_]+/gi, '_')}.png`;
+    if (isNativeAndroid() && imgEl.src.startsWith('data:')) {
+      const commaIdx = imgEl.src.indexOf(',');
+      const b64 = commaIdx >= 0 ? imgEl.src.slice(commaIdx + 1) : '';
+      if (b64) {
+        void saveOrShareFileNative({
+          filename,
+          content: b64,
+          mimeType: 'image/png',
+          isBase64: true,
+          dialogTitle: 'Save Note Image',
+        });
+        return;
+      }
+    }
     const a = document.createElement('a');
     a.href = imgEl.src;
-    a.download = `${(activeMediaMeta.caption || 'note-image').replace(/[^a-z0-9-_]+/gi, '_')}.png`;
+    a.download = filename;
     a.click();
   };
 
@@ -2581,11 +2597,23 @@ export const RichNoteEditor = React.memo(function RichNoteEditorInner({
 
   const exportSingleNoteJson = () => {
     const payload = JSON.stringify(note);
+    const filename = `${(note.title || 'study-note').replace(/[^a-z0-9-_]+/gi, '_')}.json`;
+    if (isNativeAndroid()) {
+      void saveOrShareFileNative({
+        filename,
+        content: payload,
+        mimeType: 'application/json',
+        dialogTitle: 'Save Note Backup JSON',
+      }).then(() => {
+        showToast('Exported note JSON backup', 'success');
+      });
+      return;
+    }
     const blob = new Blob([payload], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `${(note.title || 'study-note').replace(/[^a-z0-9-_]+/gi, '_')}.json`;
+    a.download = filename;
     a.click();
     URL.revokeObjectURL(url);
     showToast('Exported note JSON backup', 'success');

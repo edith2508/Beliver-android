@@ -1,162 +1,116 @@
-import { Capacitor } from '@capacitor/core';
+import { Capacitor, registerPlugin, type PluginListenerHandle } from '@capacitor/core';
 import { App as CapApp } from '@capacitor/app';
-import { Haptics, ImpactStyle, NotificationType } from '@capacitor/haptics';
-import { StatusBar, Style } from '@capacitor/status-bar';
-import { SplashScreen } from '@capacitor/splash-screen';
-import { Share } from '@capacitor/share';
 import { Directory, Encoding, Filesystem } from '@capacitor/filesystem';
+import { Haptics, ImpactStyle } from '@capacitor/haptics';
 import { LocalNotifications } from '@capacitor/local-notifications';
+import { Share } from '@capacitor/share';
+import { SplashScreen } from '@capacitor/splash-screen';
+import { StatusBar, Style } from '@capacitor/status-bar';
 import { THEME_CATALOG } from './themeCatalog';
 import type { ThemeCatalogId, WorkspaceSection } from '../types/study';
 
-export type AndroidRuntimeMode =
-  | 'native-android'
-  | 'android-pwa'
-  | 'android-browser'
-  | 'desktop-web';
-
-export interface AndroidDevicePreferences {
-  hapticsEnabled: boolean;
-  statusBarSyncEnabled: boolean;
-  doubleBackToExit: boolean;
-  studyNotificationsEnabled: boolean;
+interface BeliverNativePluginInterface {
+  printHtml(options: { html: string; jobName: string }): Promise<{ started: boolean }>;
+  speakText(options: {
+    text: string;
+    rate?: number;
+    pitch?: number;
+    lang?: string;
+  }): Promise<{ utteranceId: string }>;
+  stopSpeaking(): Promise<void>;
+  addListener(
+    eventName: 'ttsState',
+    listenerFunc: (event: { state: 'start' | 'done' | 'error'; utteranceId?: string }) => void
+  ): Promise<PluginListenerHandle>;
 }
 
-export const ANDROID_PREFS_STORAGE_KEY = 'beliver_android_prefs_v1';
-
-export const DEFAULT_ANDROID_PREFS: AndroidDevicePreferences = {
-  hapticsEnabled: true,
-  statusBarSyncEnabled: true,
-  doubleBackToExit: true,
-  studyNotificationsEnabled: true,
-};
+const BeliverNative = registerPlugin<BeliverNativePluginInterface>('BeliverNative');
 
 export interface AndroidStatusBarConfig {
   backgroundColor: string;
-  style: 'DARK' | 'LIGHT';
-  themeColorMeta: string;
+  isDarkTheme: boolean;
 }
 
-export interface BackButtonStateSnapshot {
-  androidHubOpen: boolean;
-  mobileMenuOpen: boolean;
-  settingsModalOpen: boolean;
-  backupModalOpen: boolean;
+export interface BackButtonContext {
   geminiVaultOpen: boolean;
-  themePopoverOpen: boolean;
+  backupModalOpen: boolean;
+  settingsModalOpen: boolean;
   pomodoroOverlayOpen: boolean;
+  themePopoverOpen: boolean;
   aiDrawerOpen: boolean;
   sectionFocusMode: boolean;
   activeSection: WorkspaceSection;
   sectionHistory: WorkspaceSection[];
-  doubleBackToExit: boolean;
-  lastRootBackPressMs: number;
-  nowMs: number;
+  lastBackPressAt: number;
+  now: number;
 }
 
-export type BackButtonDecision =
-  | {
-      action: 'close-overlay';
-      target:
-        | 'androidHub'
-        | 'mobileMenu'
-        | 'settings'
-        | 'backup'
-        | 'geminiVault'
-        | 'themePopover'
-        | 'pomodoroOverlay'
-        | 'aiDrawer';
-    }
-  | { action: 'exit-focus' }
-  | { action: 'navigate-back'; nextSection: WorkspaceSection; remainingHistory: WorkspaceSection[] }
-  | { action: 'navigate-home'; nextSection: 'brief' }
-  | { action: 'prompt-exit-confirm' }
-  | { action: 'exit-app' };
+export type BackButtonAction =
+  | { type: 'close-gemini-vault' }
+  | { type: 'close-backup-modal' }
+  | { type: 'close-settings-modal' }
+  | { type: 'close-pomodoro-overlay' }
+  | { type: 'close-theme-popover' }
+  | { type: 'close-ai-drawer' }
+  | { type: 'exit-focus-mode' }
+  | { type: 'navigate-section'; section: WorkspaceSection; popHistory: boolean }
+  | { type: 'prompt-exit' }
+  | { type: 'exit-app' };
 
-const VALID_SECTIONS: WorkspaceSection[] = [
+const VALID_SECTIONS = new Set<WorkspaceSection>([
   'brief',
   'syllabus',
   'resources',
   'canvas',
   'notes',
   'practice',
-];
+]);
 
-export function resolveBackButtonAction(state: BackButtonStateSnapshot): BackButtonDecision {
-  if (state.androidHubOpen) return { action: 'close-overlay', target: 'androidHub' };
-  if (state.mobileMenuOpen) return { action: 'close-overlay', target: 'mobileMenu' };
-  if (state.settingsModalOpen) return { action: 'close-overlay', target: 'settings' };
-  if (state.backupModalOpen) return { action: 'close-overlay', target: 'backup' };
-  if (state.geminiVaultOpen) return { action: 'close-overlay', target: 'geminiVault' };
-  if (state.themePopoverOpen) return { action: 'close-overlay', target: 'themePopover' };
-  if (state.pomodoroOverlayOpen) return { action: 'close-overlay', target: 'pomodoroOverlay' };
-  if (state.aiDrawerOpen) return { action: 'close-overlay', target: 'aiDrawer' };
-  if (state.sectionFocusMode) return { action: 'exit-focus' };
-
-  if (state.sectionHistory.length > 0) {
-    const remainingHistory = state.sectionHistory.slice(0, -1);
-    const nextSection = state.sectionHistory[state.sectionHistory.length - 1];
-    return { action: 'navigate-back', nextSection, remainingHistory };
-  }
-
-  if (state.activeSection !== 'brief') {
-    return { action: 'navigate-home', nextSection: 'brief' };
-  }
-
-  if (state.doubleBackToExit && state.nowMs - state.lastRootBackPressMs > 2000) {
-    return { action: 'prompt-exit-confirm' };
-  }
-
-  return { action: 'exit-app' };
-}
-
+/** Pure mapper from BELIVER's 8-theme catalog to native Android status bar colors */
 export function resolveAndroidStatusBarConfig(themeId: ThemeCatalogId): AndroidStatusBarConfig {
-  const meta = THEME_CATALOG.find((t) => t.id === themeId) || THEME_CATALOG[1];
-  const isDark = meta.polarity === 'dark';
+  const theme = THEME_CATALOG.find((t) => t.id === themeId) || THEME_CATALOG[1];
   return {
-    backgroundColor: meta.surfaceHex,
-    style: isDark ? 'DARK' : 'LIGHT',
-    themeColorMeta: meta.appHex,
+    backgroundColor: theme.surfaceHex,
+    isDarkTheme: theme.polarity === 'dark',
   };
 }
 
-export function detectAndroidRuntimeMode(params: {
-  isCapacitorNative: boolean;
-  platform: string;
-  userAgent: string;
-  isStandalone: boolean;
-}): AndroidRuntimeMode {
-  if (params.isCapacitorNative && params.platform === 'android') {
-    return 'native-android';
+/** Pure deterministic priority chain for Android hardware back button */
+export function resolveBackButtonAction(ctx: BackButtonContext): BackButtonAction {
+  if (ctx.geminiVaultOpen) return { type: 'close-gemini-vault' };
+  if (ctx.backupModalOpen) return { type: 'close-backup-modal' };
+  if (ctx.settingsModalOpen) return { type: 'close-settings-modal' };
+  if (ctx.pomodoroOverlayOpen) return { type: 'close-pomodoro-overlay' };
+  if (ctx.themePopoverOpen) return { type: 'close-theme-popover' };
+  if (ctx.aiDrawerOpen) return { type: 'close-ai-drawer' };
+  if (ctx.sectionFocusMode) return { type: 'exit-focus-mode' };
+
+  if (ctx.sectionHistory.length > 0) {
+    const prev = ctx.sectionHistory[ctx.sectionHistory.length - 1];
+    if (prev && prev !== ctx.activeSection && VALID_SECTIONS.has(prev)) {
+      return { type: 'navigate-section', section: prev, popHistory: true };
+    }
   }
-  const isAndroidUA = /android/i.test(params.userAgent || '');
-  if (isAndroidUA && params.isStandalone) {
-    return 'android-pwa';
+
+  if (ctx.activeSection !== 'brief') {
+    return { type: 'navigate-section', section: 'brief', popHistory: false };
   }
-  if (isAndroidUA) {
-    return 'android-browser';
+
+  if (ctx.lastBackPressAt > 0 && ctx.now - ctx.lastBackPressAt <= 2000) {
+    return { type: 'exit-app' };
   }
-  return 'desktop-web';
+  return { type: 'prompt-exit' };
 }
 
+/** Pure deep-link parser for beliver://<section> intents */
 export function parseDeepLinkSection(rawUrl: string): WorkspaceSection | null {
-  if (!rawUrl || typeof rawUrl !== 'string') return null;
   try {
-    const trimmed = rawUrl.trim();
-    if (trimmed.startsWith('beliver://')) {
-      const target = trimmed.slice('beliver://'.length).split(/[/?#]/)[0].toLowerCase();
-      if (VALID_SECTIONS.includes(target as WorkspaceSection)) {
-        return target as WorkspaceSection;
-      }
-      if (target === 'studio') return 'practice';
-      if (target === 'home') return 'brief';
-    }
-    const parsed = new URL(trimmed);
-    const param = (parsed.searchParams.get('section') || '').toLowerCase();
-    if (VALID_SECTIONS.includes(param as WorkspaceSection)) {
-      return param as WorkspaceSection;
-    }
-    return null;
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'beliver:') return null;
+    const candidate = (parsed.hostname || parsed.pathname.replace(/^\/+/, '')).trim().toLowerCase();
+    return VALID_SECTIONS.has(candidate as WorkspaceSection)
+      ? (candidate as WorkspaceSection)
+      : null;
   } catch {
     return null;
   }
@@ -170,219 +124,267 @@ export function isNativeAndroid(): boolean {
   }
 }
 
-export function getCurrentAndroidRuntimeMode(): AndroidRuntimeMode {
-  const isNative = Capacitor.isNativePlatform();
-  const platform = Capacitor.getPlatform();
-  const ua = typeof navigator !== 'undefined' ? navigator.userAgent : '';
-  const isStandalone =
-    typeof window !== 'undefined' &&
-    (window.matchMedia?.('(display-mode: standalone)').matches ||
-      (window.navigator as unknown as { standalone?: boolean }).standalone === true);
-
-  return detectAndroidRuntimeMode({
-    isCapacitorNative: isNative,
-    platform,
-    userAgent: ua,
-    isStandalone,
-  });
-}
-
-export function loadAndroidPrefs(): AndroidDevicePreferences {
-  if (typeof window === 'undefined') return DEFAULT_ANDROID_PREFS;
-  try {
-    const raw = window.localStorage.getItem(ANDROID_PREFS_STORAGE_KEY);
-    if (!raw) return DEFAULT_ANDROID_PREFS;
-    const parsed = JSON.parse(raw) as Partial<AndroidDevicePreferences>;
-    return {
-      hapticsEnabled:
-        typeof parsed.hapticsEnabled === 'boolean'
-          ? parsed.hapticsEnabled
-          : DEFAULT_ANDROID_PREFS.hapticsEnabled,
-      statusBarSyncEnabled:
-        typeof parsed.statusBarSyncEnabled === 'boolean'
-          ? parsed.statusBarSyncEnabled
-          : DEFAULT_ANDROID_PREFS.statusBarSyncEnabled,
-      doubleBackToExit:
-        typeof parsed.doubleBackToExit === 'boolean'
-          ? parsed.doubleBackToExit
-          : DEFAULT_ANDROID_PREFS.doubleBackToExit,
-      studyNotificationsEnabled:
-        typeof parsed.studyNotificationsEnabled === 'boolean'
-          ? parsed.studyNotificationsEnabled
-          : DEFAULT_ANDROID_PREFS.studyNotificationsEnabled,
-    };
-  } catch {
-    return DEFAULT_ANDROID_PREFS;
-  }
-}
-
-export function saveAndroidPrefs(prefs: AndroidDevicePreferences): void {
-  if (typeof window === 'undefined') return;
-  try {
-    window.localStorage.setItem(ANDROID_PREFS_STORAGE_KEY, JSON.stringify(prefs));
-  } catch {
-    // Ignore storage quota errors
-  }
-}
-
-export async function triggerNativeHaptic(
-  kind: 'light' | 'medium' | 'selection' | 'success' | 'warning' = 'light',
-  enabled = true
-): Promise<void> {
-  if (!enabled) return;
-  try {
-    if (isNativeAndroid()) {
-      if (kind === 'selection') {
-        await Haptics.selectionChanged();
-      } else if (kind === 'success') {
-        await Haptics.notification({ type: NotificationType.Success });
-      } else if (kind === 'warning') {
-        await Haptics.notification({ type: NotificationType.Warning });
-      } else if (kind === 'medium') {
-        await Haptics.impact({ style: ImpactStyle.Medium });
-      } else {
-        await Haptics.impact({ style: ImpactStyle.Light });
-      }
-      return;
-    }
-    if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
-      const duration = kind === 'medium' || kind === 'success' ? 18 : kind === 'warning' ? 28 : 10;
-      navigator.vibrate(duration);
-    }
-  } catch {
-    // Non-fatal on unsupported browsers
-  }
-}
-
-export async function syncAndroidStatusBar(
-  themeId: ThemeCatalogId,
-  enabled = true
-): Promise<void> {
-  if (!enabled) return;
-  const cfg = resolveAndroidStatusBarConfig(themeId);
-  if (typeof document !== 'undefined') {
-    const meta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
-    if (meta) {
-      meta.setAttribute('content', cfg.themeColorMeta);
-    }
-  }
+export async function syncAndroidStatusBar(themeId: ThemeCatalogId): Promise<void> {
   if (!isNativeAndroid()) return;
+  const cfg = resolveAndroidStatusBarConfig(themeId);
   try {
     await StatusBar.setOverlaysWebView({ overlay: false });
     await StatusBar.setBackgroundColor({ color: cfg.backgroundColor });
-    await StatusBar.setStyle({
-      style: cfg.style === 'DARK' ? Style.Dark : Style.Light,
-    });
+    await StatusBar.setStyle({ style: cfg.isDarkTheme ? Style.Dark : Style.Light });
   } catch {
-    // Ignore if plugin unavailable
+    // Ignore status bar sync failures on unsupported OEM ROMs
   }
 }
 
 export async function hideNativeSplashScreen(): Promise<void> {
   if (!isNativeAndroid()) return;
   try {
-    await SplashScreen.hide({ fadeOutDuration: 260 });
+    await SplashScreen.hide({ fadeOutDuration: 220 });
   } catch {
-    // Ignore outside native shell
+    // Ignore if already hidden
   }
 }
 
-export async function fireNativeStudyNotification(
-  title: string,
-  body: string,
-  enabled = true
-): Promise<void> {
-  if (!enabled || !isNativeAndroid()) return;
+export async function triggerNativeHaptic(level: 'light' | 'medium' = 'light'): Promise<void> {
+  if (!isNativeAndroid()) return;
   try {
-    const perm = await LocalNotifications.checkPermissions();
-    if (perm.display !== 'granted') {
+    await Haptics.impact({
+      style: level === 'medium' ? ImpactStyle.Medium : ImpactStyle.Light,
+    });
+  } catch {
+    // Ignore on devices without haptics motor
+  }
+}
+
+export async function fireNativeStudyNotification(title: string, body: string): Promise<void> {
+  if (!isNativeAndroid()) return;
+  try {
+    const perms = await LocalNotifications.checkPermissions();
+    if (perms.display !== 'granted') {
       const requested = await LocalNotifications.requestPermissions();
       if (requested.display !== 'granted') return;
     }
     await LocalNotifications.schedule({
       notifications: [
         {
-          id: Math.floor(Date.now() % 100000),
+          id: Math.floor(Date.now() % 2147483647),
           title,
           body,
-          schedule: { at: new Date(Date.now() + 250) },
+          schedule: { at: new Date(Date.now() + 150) },
           smallIcon: 'ic_stat_beliver',
-          iconColor: '#10B981',
+          iconColor: '#4f46e5',
         },
       ],
     });
   } catch {
-    // Non-fatal fallback: in-app alarm banner already handles visibility
+    // Fallback in-app alarm banner & audio chime remain active
   }
 }
 
-export async function shareOrDownloadFileNative(params: {
-  filename: string;
-  content: string;
-  mimeType: string;
-  title: string;
-}): Promise<'shared' | 'downloaded'> {
-  if (isNativeAndroid()) {
-    try {
-      const written = await Filesystem.writeFile({
-        path: params.filename,
-        data: params.content,
-        directory: Directory.Cache,
-        encoding: Encoding.UTF8,
-      });
-      await Share.share({
-        title: params.title,
-        text: params.title,
-        url: written.uri,
-        dialogTitle: params.title,
-      });
-      return 'shared';
-    } catch {
-      // Fallback to browser download below
-    }
-  }
+export function subscribeAndroidHardwareBack(handler: () => void): () => void {
+  if (!isNativeAndroid()) return () => {};
+  let handle: PluginListenerHandle | null = null;
+  let disposed = false;
 
-  const blob = new Blob([params.content], { type: params.mimeType });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = params.filename;
-  a.click();
-  URL.revokeObjectURL(url);
-  return 'downloaded';
-}
-
-export function subscribeAndroidHardwareBack(
-  onBack: () => void,
-  onDeepLink?: (section: WorkspaceSection) => void
-): () => void {
-  if (!isNativeAndroid()) {
-    return () => {};
-  }
-  const handles: Array<{ remove: () => Promise<void> }> = [];
   void CapApp.addListener('backButton', () => {
-    onBack();
-  }).then((h) => handles.push(h));
-
-  if (onDeepLink) {
-    void CapApp.addListener('appUrlOpen', ({ url }) => {
-      const section = parseDeepLinkSection(url);
-      if (section) onDeepLink(section);
-    }).then((h) => handles.push(h));
-  }
+    handler();
+  }).then((listener) => {
+    if (disposed) {
+      void listener.remove();
+    } else {
+      handle = listener;
+    }
+  });
 
   return () => {
-    for (const h of handles) {
-      void h.remove().catch(() => {});
+    disposed = true;
+    if (handle) {
+      void handle.remove();
+      handle = null;
     }
   };
 }
 
-export async function exitAndroidApp(): Promise<void> {
+export function subscribeAndroidAppLifecycle(callbacks: {
+  onPause?: () => void;
+  onResume?: () => void;
+  onDeepLink?: (section: WorkspaceSection) => void;
+}): () => void {
+  if (!isNativeAndroid()) return () => {};
+  const handles: PluginListenerHandle[] = [];
+  let disposed = false;
+
+  const track = (promise: Promise<PluginListenerHandle>) => {
+    void promise.then((h) => {
+      if (disposed) {
+        void h.remove();
+      } else {
+        handles.push(h);
+      }
+    });
+  };
+
+  track(
+    CapApp.addListener('appStateChange', ({ isActive }) => {
+      if (isActive) {
+        callbacks.onResume?.();
+      } else {
+        callbacks.onPause?.();
+      }
+    })
+  );
+
+  track(
+    CapApp.addListener('pause', () => {
+      callbacks.onPause?.();
+    })
+  );
+
+  if (callbacks.onDeepLink) {
+    track(
+      CapApp.addListener('appUrlOpen', ({ url }) => {
+        const section = parseDeepLinkSection(url);
+        if (section) callbacks.onDeepLink?.(section);
+      })
+    );
+  }
+
+  return () => {
+    disposed = true;
+    for (const h of handles) {
+      void h.remove();
+    }
+    handles.length = 0;
+  };
+}
+
+export function exitAndroidApp(): void {
   if (!isNativeAndroid()) return;
   try {
-    await CapApp.exitApp();
+    void CapApp.exitApp();
   } catch {
-    // Ignore outside native shell
+    // Ignore exit failures
   }
+}
+
+function sanitizeNativeFilename(filename: string): string {
+  const cleaned = filename.replace(/[^a-zA-Z0-9._-]+/g, '_').replace(/^_+|_+$/g, '');
+  return cleaned || `beliver-export-${Date.now()}.dat`;
+}
+
+/**
+ * Exports a text or base64 binary file on Android via Capacitor Filesystem + Android Share/Save sheet.
+ * Returns `true` if handled natively on Android; returns `false` on Web so normal `<a download>` runs.
+ */
+export async function saveOrShareFileNative(params: {
+  filename: string;
+  content: string;
+  mimeType: string;
+  isBase64?: boolean;
+  dialogTitle?: string;
+}): Promise<boolean> {
+  if (!isNativeAndroid()) return false;
+  const safeName = sanitizeNativeFilename(params.filename);
+  try {
+    const written = await Filesystem.writeFile({
+      path: `exports/${safeName}`,
+      data: params.content,
+      directory: Directory.Cache,
+      encoding: params.isBase64 ? undefined : Encoding.UTF8,
+      recursive: true,
+    });
+
+    await Share.share({
+      title: safeName,
+      text: params.dialogTitle || `BELIVER export: ${safeName}`,
+      url: written.uri,
+      dialogTitle: params.dialogTitle || 'Save or Share BELIVER File',
+    });
+    return true;
+  } catch {
+    // Secondary fallback: persist directly into app Documents folder
+    try {
+      await Filesystem.writeFile({
+        path: `BELIVER/${safeName}`,
+        data: params.content,
+        directory: Directory.Documents,
+        encoding: params.isBase64 ? undefined : Encoding.UTF8,
+        recursive: true,
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+}
+
+export async function blobToBase64(blob: Blob): Promise<string> {
+  return new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onloadend = () => {
+      const result = typeof reader.result === 'string' ? reader.result : '';
+      const commaIdx = result.indexOf(',');
+      resolve(commaIdx >= 0 ? result.slice(commaIdx + 1) : result);
+    };
+    reader.onerror = () => reject(new Error('Failed to encode file for Android export'));
+    reader.readAsDataURL(blob);
+  });
+}
+
+/**
+ * Opens Android's native PrintManager (Save as PDF / Print) for HTML documents.
+ * Returns `true` when dispatched to native Android, `false` on Web.
+ */
+export function printHtmlNativeIfAvailable(params: { html: string; jobName: string }): boolean {
+  if (!isNativeAndroid()) return false;
+  void BeliverNative.printHtml({
+    html: params.html,
+    jobName: params.jobName || 'BELIVER Document',
+  }).catch(() => {
+    // Fallback handled silently
+  });
+  return true;
+}
+
+export async function speakNativeTts(options: {
+  text: string;
+  rate?: number;
+  pitch?: number;
+  lang?: string;
+}): Promise<{ utteranceId: string } | null> {
+  if (!isNativeAndroid()) return null;
+  try {
+    return await BeliverNative.speakText(options);
+  } catch {
+    return null;
+  }
+}
+
+export function stopNativeTts(): void {
+  if (!isNativeAndroid()) return;
+  void BeliverNative.stopSpeaking().catch(() => {});
+}
+
+export function subscribeNativeTtsState(
+  listener: (event: { state: 'start' | 'done' | 'error'; utteranceId?: string }) => void
+): () => void {
+  if (!isNativeAndroid()) return () => {};
+  let handle: PluginListenerHandle | null = null;
+  let disposed = false;
+
+  void BeliverNative.addListener('ttsState', listener).then((h) => {
+    if (disposed) {
+      void h.remove();
+    } else {
+      handle = h;
+    }
+  });
+
+  return () => {
+    disposed = true;
+    if (handle) {
+      void handle.remove();
+      handle = null;
+    }
+  };
 }

@@ -2,6 +2,6 @@
 <resources>
     <color name="colorPrimary">#4F46E5</color>
     <color name="colorPrimaryDark">#0B0F19</color>
-    <color name="colorAccent">#10B981</color>
-    <color name="splashBackground">#090D16</color>
+    <color name="colorAccent">#06B6D4</color>
+    <color name="splashBackground">#0B0F19</color>
 </resources>
