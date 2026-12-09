@@ -2,6 +2,7 @@ import { Capacitor, registerPlugin, type PluginListenerHandle } from '@capacitor
 import { App as CapApp } from '@capacitor/app';
 import { Directory, Encoding, Filesystem } from '@capacitor/filesystem';
 import { Haptics, ImpactStyle } from '@capacitor/haptics';
+import { Keyboard } from '@capacitor/keyboard';
 import { LocalNotifications } from '@capacitor/local-notifications';
 import { Share } from '@capacitor/share';
 import { SplashScreen } from '@capacitor/splash-screen';
@@ -173,12 +174,78 @@ export async function syncAndroidStatusBar(themeId: ThemeCatalogId): Promise<voi
     // Ignore if native plugin is unavailable
   }
   try {
-    await StatusBar.setOverlaysWebView({ overlay: false });
     await StatusBar.setBackgroundColor({ color: cfg.backgroundColor });
     await StatusBar.setStyle({ style: cfg.isDarkTheme ? Style.Dark : Style.Light });
   } catch {
     // Ignore status bar sync failures on unsupported OEM ROMs
   }
+}
+
+/**
+ * Restores Android WebView scroll & layout bounds immediately when the soft
+ * keyboard closes so bottom safe areas never stay shrunk or blank.
+ */
+export function subscribeAndroidKeyboardRestore(): () => void {
+  if (!isNativeAndroid() || typeof window === 'undefined') return () => {};
+  const handles: PluginListenerHandle[] = [];
+  let disposed = false;
+  let timerA: number | null = null;
+  let timerB: number | null = null;
+
+  const restoreViewport = () => {
+    try {
+      window.scrollTo(0, 0);
+      if (document.documentElement) document.documentElement.scrollTop = 0;
+      if (document.body) document.body.scrollTop = 0;
+      window.dispatchEvent(new Event('resize'));
+    } catch {
+      // Ignore viewport restore errors
+    }
+  };
+
+  const scheduleRestore = () => {
+    restoreViewport();
+    if (timerA !== null) window.clearTimeout(timerA);
+    if (timerB !== null) window.clearTimeout(timerB);
+    timerA = window.setTimeout(restoreViewport, 90);
+    timerB = window.setTimeout(restoreViewport, 240);
+  };
+
+  const track = (promise: Promise<PluginListenerHandle>) => {
+    void promise
+      .then((h) => {
+        if (disposed) {
+          void h.remove();
+        } else {
+          handles.push(h);
+        }
+      })
+      .catch(() => {
+        // Ignore if keyboard plugin is unavailable
+      });
+  };
+
+  track(Keyboard.addListener('keyboardWillHide', scheduleRestore));
+  track(Keyboard.addListener('keyboardDidHide', scheduleRestore));
+
+  const vv = window.visualViewport;
+  const onVvResize = () => {
+    if (!vv) return;
+    if (vv.height >= window.innerHeight - 16) {
+      restoreViewport();
+    }
+  };
+  vv?.addEventListener('resize', onVvResize);
+
+  return () => {
+    disposed = true;
+    if (timerA !== null) window.clearTimeout(timerA);
+    if (timerB !== null) window.clearTimeout(timerB);
+    vv?.removeEventListener('resize', onVvResize);
+    for (const h of handles) {
+      void h.remove();
+    }
+  };
 }
 
 export async function hideNativeSplashScreen(): Promise<void> {

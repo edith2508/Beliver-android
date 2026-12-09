@@ -39,6 +39,7 @@ import {
   scheduleDailyRevisionReminders,
   subscribeAndroidAppLifecycle,
   subscribeAndroidHardwareBack,
+  subscribeAndroidKeyboardRestore,
   subscribeAndroidSharedContent,
   subscribeAndroidShortcutDeepLink,
   syncAndroidStatusBar,
@@ -916,6 +917,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       handleShortcutDeepLinkRef.current(url);
     });
 
+    const unsubKeyboardRestore = subscribeAndroidKeyboardRestore();
     const unsubLifecycle = subscribeAndroidAppLifecycle({
       onPause: () => {
         void flushPendingDbWrites();
@@ -934,6 +936,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     return () => {
       unsubShare();
       unsubShortcut();
+      unsubKeyboardRestore();
       unsubLifecycle();
     };
   }, [preferences.themeId]);

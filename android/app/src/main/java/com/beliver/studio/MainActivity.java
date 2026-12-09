@@ -9,19 +9,24 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.view.View;
+import android.view.ViewGroup;
 import android.view.Window;
 import android.webkit.CookieManager;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 
+import androidx.annotation.NonNull;
 import androidx.core.graphics.Insets;
 import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowCompat;
+import androidx.core.view.WindowInsetsAnimationCompat;
 import androidx.core.view.WindowInsetsCompat;
 import androidx.core.view.WindowInsetsControllerCompat;
 
 import com.getcapacitor.BridgeActivity;
 import com.getcapacitor.JSObject;
+
+import java.util.List;
 
 public class MainActivity extends BridgeActivity {
     public static final int REQ_DEVICE_LOCK = 9411;
@@ -33,6 +38,86 @@ public class MainActivity extends BridgeActivity {
     private JSObject pendingSharePayload = null;
     private String pendingDeepLinkUrl = null;
     private DeviceLockCallback pendingLockCallback = null;
+    private boolean lastImeVisible = false;
+
+    private void ensureContentChildrenMatchParent(View contentRoot) {
+        if (!(contentRoot instanceof ViewGroup)) return;
+        ViewGroup group = (ViewGroup) contentRoot;
+        int count = group.getChildCount();
+        for (int i = 0; i < count; i++) {
+            View child = group.getChildAt(i);
+            if (child == null) continue;
+            ViewGroup.LayoutParams lp = child.getLayoutParams();
+            if (lp != null && (lp.height != ViewGroup.LayoutParams.MATCH_PARENT || lp.width != ViewGroup.LayoutParams.MATCH_PARENT)) {
+                lp.width = ViewGroup.LayoutParams.MATCH_PARENT;
+                lp.height = ViewGroup.LayoutParams.MATCH_PARENT;
+                child.setLayoutParams(lp);
+            }
+        }
+    }
+
+    private void notifyWebViewViewportRestored() {
+        if (this.bridge == null || this.bridge.getWebView() == null) return;
+        WebView webView = this.bridge.getWebView();
+        webView.requestLayout();
+        webView.evaluateJavascript(
+                "(function(){try{window.scrollTo(0,0);document.documentElement.scrollTop=0;document.body.scrollTop=0;window.dispatchEvent(new Event('resize'));}catch(e){}})();",
+                null
+        );
+    }
+
+    private void applySafeContentInsets(View contentRoot, WindowInsetsCompat windowInsets) {
+        if (contentRoot == null || windowInsets == null) return;
+
+        Insets systemInsets = windowInsets.getInsets(
+                WindowInsetsCompat.Type.systemBars()
+                        | WindowInsetsCompat.Type.displayCutout()
+        );
+        boolean imeVisible = windowInsets.isVisible(WindowInsetsCompat.Type.ime());
+        Insets imeInsets = windowInsets.getInsets(WindowInsetsCompat.Type.ime());
+        int bottomInset = Math.max(systemInsets.bottom, imeVisible ? imeInsets.bottom : 0);
+
+        ensureContentChildrenMatchParent(contentRoot);
+
+        boolean paddingChanged =
+                contentRoot.getPaddingLeft() != systemInsets.left
+                        || contentRoot.getPaddingTop() != systemInsets.top
+                        || contentRoot.getPaddingRight() != systemInsets.right
+                        || contentRoot.getPaddingBottom() != bottomInset;
+
+        if (paddingChanged) {
+            contentRoot.setPadding(
+                    systemInsets.left,
+                    systemInsets.top,
+                    systemInsets.right,
+                    bottomInset
+            );
+            contentRoot.requestLayout();
+        }
+
+        boolean imeJustClosed = lastImeVisible && !imeVisible;
+        lastImeVisible = imeVisible;
+
+        if (imeJustClosed) {
+            contentRoot.postDelayed(this::syncWindowInsetsNow, 80);
+            contentRoot.postDelayed(() -> {
+                syncWindowInsetsNow();
+                notifyWebViewViewportRestored();
+            }, 220);
+        }
+    }
+
+    private void syncWindowInsetsNow() {
+        View contentRoot = findViewById(android.R.id.content);
+        if (contentRoot == null) return;
+        ensureContentChildrenMatchParent(contentRoot);
+        WindowInsetsCompat rootInsets = ViewCompat.getRootWindowInsets(contentRoot);
+        if (rootInsets != null) {
+            applySafeContentInsets(contentRoot, rootInsets);
+        }
+        ViewCompat.requestApplyInsets(contentRoot);
+        contentRoot.requestLayout();
+    }
 
     @Override
     public void onCreate(Bundle savedInstanceState) {
@@ -49,19 +134,34 @@ public class MainActivity extends BridgeActivity {
         if (contentRoot != null) {
             contentRoot.setBackgroundColor(Color.parseColor("#0B1120"));
             ViewCompat.setOnApplyWindowInsetsListener(contentRoot, (view, windowInsets) -> {
-                Insets safeInsets = windowInsets.getInsets(
-                        WindowInsetsCompat.Type.systemBars()
-                                | WindowInsetsCompat.Type.displayCutout()
-                                | WindowInsetsCompat.Type.ime()
-                );
-                view.setPadding(
-                        safeInsets.left,
-                        safeInsets.top,
-                        safeInsets.right,
-                        safeInsets.bottom
-                );
+                applySafeContentInsets(view, windowInsets);
                 return WindowInsetsCompat.CONSUMED;
             });
+            ViewCompat.setWindowInsetsAnimationCallback(
+                    contentRoot,
+                    new WindowInsetsAnimationCompat.Callback(
+                            WindowInsetsAnimationCompat.Callback.DISPATCH_MODE_CONTINUE_ON_SUBTREE
+                    ) {
+                        @NonNull
+                        @Override
+                        public WindowInsetsCompat onProgress(
+                                @NonNull WindowInsetsCompat insets,
+                                @NonNull List<WindowInsetsAnimationCompat> runningAnimations
+                        ) {
+                            applySafeContentInsets(contentRoot, insets);
+                            return insets;
+                        }
+
+                        @Override
+                        public void onEnd(@NonNull WindowInsetsAnimationCompat animation) {
+                            super.onEnd(animation);
+                            syncWindowInsetsNow();
+                            if (!lastImeVisible) {
+                                notifyWebViewViewportRestored();
+                            }
+                        }
+                    }
+            );
             ViewCompat.requestApplyInsets(contentRoot);
         }
 
@@ -82,6 +182,26 @@ public class MainActivity extends BridgeActivity {
         }
 
         captureIncomingIntent(getIntent(), false);
+    }
+
+    @Override
+    public void onResume() {
+        super.onResume();
+        View contentRoot = findViewById(android.R.id.content);
+        if (contentRoot != null) {
+            contentRoot.post(this::syncWindowInsetsNow);
+        }
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus) {
+            View contentRoot = findViewById(android.R.id.content);
+            if (contentRoot != null) {
+                contentRoot.post(this::syncWindowInsetsNow);
+            }
+        }
     }
 
     @Override

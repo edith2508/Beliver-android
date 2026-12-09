@@ -43,7 +43,7 @@
     },
     "Keyboard": {
       "resize": "native",
-      "resizeOnFullScreen": true
+      "resizeOnFullScreen": false
     },
     "LocalNotifications": {
       "smallIcon": "ic_stat_beliver",
