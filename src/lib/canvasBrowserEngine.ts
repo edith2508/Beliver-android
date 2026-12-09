@@ -997,3 +997,163 @@ export function writeBrowserTabGroups(groups: BrowserTabGroup[]): void {
   }
 }
 
+// ============================================================================
+// Multi-Window Browser Continuity, Tab Transfer & Favicon Helpers
+// ============================================================================
+
+export interface BrowserWindowTargetSummary {
+  id: string;
+  title: string;
+  windowNumber: number;
+  url?: string;
+}
+
+/**
+ * Stable native Android WebView key tied directly to the inner tab ID.
+ * Because the key does not include the outer Canvas window ID, moving a tab
+ * between Browser Window A and Browser Window B transfers the LIVE WebView
+ * with zero reload, zero lost scroll position, and zero lost login/form state.
+ */
+export function getStableNativeBrowserKey(innerTabId: string): string {
+  return innerTabId;
+}
+
+export function getFaviconUrlForSite(rawUrl?: string | null): string | null {
+  if (!rawUrl || isBrowserHomeUrl(rawUrl) || !isSafeHttpUrl(rawUrl)) return null;
+  try {
+    const host = new URL(rawUrl).hostname.toLowerCase();
+    if (!host || host === 'localhost') return null;
+    return `https://www.google.com/s2/favicons?domain=${encodeURIComponent(host)}&sz=64`;
+  } catch {
+    return null;
+  }
+}
+
+export function isDedicatedBrowserCanvasTab(tab: { kind: string; entityId?: string; url?: string }): boolean {
+  if (tab.kind !== 'web') return false;
+  if (tab.entityId && tab.entityId.startsWith('browser-')) return true;
+  const raw = (tab.url || '').trim().toLowerCase();
+  if (!raw || raw === BROWSER_HOME_SENTINEL) return true;
+  // Keep dedicated Google Drive viewer tabs distinct from BELIVER Web Browser windows
+  if (raw.includes('drive.google.com/file/') || raw.includes('docs.google.com/document/') || raw.includes('docs.google.com/spreadsheets/') || raw.includes('docs.google.com/presentation/')) {
+    return false;
+  }
+  return true;
+}
+
+export function resolveOtherBrowserWindows(
+  allCanvasTabs: Array<{ id: string; kind: string; entityId?: string; title: string; url?: string }>,
+  currentCanvasTabId: string
+): BrowserWindowTargetSummary[] {
+  const browserWindows = allCanvasTabs.filter((t) => isDedicatedBrowserCanvasTab(t));
+  const out: BrowserWindowTargetSummary[] = [];
+  browserWindows.forEach((win, idx) => {
+    if (win.id === currentCanvasTabId) return;
+    out.push({
+      id: win.id,
+      title: formatBrowserTabTitle(win.title, win.url),
+      windowNumber: idx + 1,
+      url: win.url,
+    });
+  });
+  return out;
+}
+
+export function duplicateInnerBrowserTab(
+  state: InnerBrowserPaneState,
+  innerTabId: string
+): InnerBrowserPaneState {
+  const idx = state.tabs.findIndex((t) => t.id === innerTabId);
+  if (idx < 0) return state;
+  const src = state.tabs[idx];
+  const copy = createInnerBrowserTab(src.url, src.title, src.desktopMode);
+  copy.zoom = src.zoom;
+  const nextTabs = [...state.tabs];
+  nextTabs.splice(idx + 1, 0, copy);
+  const trimmed =
+    nextTabs.length > MAX_INNER_TABS ? nextTabs.slice(-MAX_INNER_TABS) : nextTabs;
+  return {
+    tabs: trimmed,
+    activeTabId: copy.id,
+  };
+}
+
+export function closeOtherInnerBrowserTabs(
+  state: InnerBrowserPaneState,
+  keepInnerTabId: string
+): { nextState: InnerBrowserPaneState; closedTabIds: string[] } {
+  const keep = state.tabs.find((t) => t.id === keepInnerTabId);
+  if (!keep) return { nextState: state, closedTabIds: [] };
+  const closedTabIds = state.tabs.filter((t) => t.id !== keepInnerTabId).map((t) => t.id);
+  return {
+    nextState: {
+      tabs: [keep],
+      activeTabId: keep.id,
+    },
+    closedTabIds,
+  };
+}
+
+export function extractInnerBrowserTab(
+  state: InnerBrowserPaneState,
+  innerTabId: string
+): {
+  movedTab: InnerBrowserTab | null;
+  nextSourceState: InnerBrowserPaneState;
+  wasLastTab: boolean;
+} {
+  const idx = state.tabs.findIndex((t) => t.id === innerTabId);
+  if (idx < 0) {
+    return { movedTab: null, nextSourceState: state, wasLastTab: false };
+  }
+  const movedTab = state.tabs[idx];
+  if (state.tabs.length === 1) {
+    const fresh = createInnerBrowserTab(BROWSER_HOME_SENTINEL, 'New Tab', true);
+    return {
+      movedTab,
+      nextSourceState: {
+        tabs: [fresh],
+        activeTabId: fresh.id,
+      },
+      wasLastTab: true,
+    };
+  }
+  const remaining = state.tabs.filter((t) => t.id !== innerTabId);
+  const nextActiveId =
+    state.activeTabId === innerTabId
+      ? remaining[Math.min(idx, remaining.length - 1)].id
+      : state.activeTabId;
+  return {
+    movedTab,
+    nextSourceState: {
+      tabs: remaining,
+      activeTabId: nextActiveId,
+    },
+    wasLastTab: false,
+  };
+}
+
+export function receiveInnerBrowserTab(
+  state: InnerBrowserPaneState,
+  incomingTab: InnerBrowserTab
+): InnerBrowserPaneState {
+  // Prevent duplicate IDs if somehow already present
+  const withoutDup = state.tabs.filter((t) => t.id !== incomingTab.id);
+  // If target window currently has only 1 blank Start Page tab, replace it cleanly
+  if (withoutDup.length === 1 && isBrowserHomeUrl(withoutDup[0].url)) {
+    return {
+      tabs: [incomingTab],
+      activeTabId: incomingTab.id,
+    };
+  }
+  const trimmed =
+    withoutDup.length >= MAX_INNER_TABS
+      ? withoutDup.slice(-(MAX_INNER_TABS - 1))
+      : withoutDup;
+  return {
+    tabs: [...trimmed, incomingTab],
+    activeTabId: incomingTab.id,
+  };
+}
+
+

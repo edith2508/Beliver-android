@@ -1107,6 +1107,31 @@ export function CanvasYoutubePane({
             <span>Bookmarks</span>
             {bookmarks.length > 0 && <span className="tabular-nums opacity-80">({bookmarks.length})</span>}
           </button>
+
+          {tab.url && sanitizeExternalUrl(tab.url) && (
+            <button
+              type="button"
+              data-testid={`yt-open-in-browser-${tab.id}`}
+              onClick={() => {
+                const targetUrl = tab.url ? sanitizeExternalUrl(tab.url) : null;
+                if (!targetUrl) return;
+                openInCanvas({
+                  kind: 'web',
+                  entityId: `browser-ext-yt-${Date.now()}`,
+                  title: tab.title || 'YouTube',
+                  url: targetUrl,
+                  subjectId: tab.subjectId,
+                  topicId: tab.topicId,
+                  targetPane: 'split',
+                });
+              }}
+              title="Open this YouTube link inside BELIVER Canvas Browser"
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] font-semibold cursor-pointer whitespace-nowrap shrink-0"
+            >
+              <ExternalLink className="w-3 h-3 shrink-0" />
+              <span>Browser</span>
+            </button>
+          )}
         </div>
       </div>
     </div>
@@ -2667,16 +2692,26 @@ export function CanvasWebBrowserPane({
           )}
 
           {safeUrl && (
-            <a
-              href={safeUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-[var(--theme-accent)] text-white text-[11px] font-semibold whitespace-nowrap shrink-0"
-              title="Open externally in full browser tab"
+            <button
+              type="button"
+              data-testid={`drive-open-in-browser-${tab.id}`}
+              onClick={() =>
+                openInCanvas({
+                  kind: 'web',
+                  entityId: `browser-ext-drive-${Date.now()}`,
+                  title: tab.title || 'Google Drive',
+                  url: safeUrl,
+                  subjectId: tab.subjectId,
+                  topicId: tab.topicId,
+                  targetPane: 'split',
+                })
+              }
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-[var(--theme-accent)] text-white text-[11px] font-semibold whitespace-nowrap shrink-0 cursor-pointer"
+              title="Open inside BELIVER Canvas Browser"
             >
               <ExternalLink className="w-3 h-3 shrink-0" />
-              <span>Open</span>
-            </a>
+              <span>Browser</span>
+            </button>
           )}
         </div>
       </div>
@@ -2982,14 +3017,23 @@ export function CanvasWebBrowserPane({
 
                 {safeUrl && (
                   <div className="flex flex-wrap items-center gap-2">
-                    <a
-                      href={safeUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[var(--theme-accent)] text-white text-xs font-bold"
+                    <button
+                      type="button"
+                      onClick={() =>
+                        openInCanvas({
+                          kind: 'web',
+                          entityId: `browser-ext-session-${Date.now()}`,
+                          title: tab.title || 'Web Page',
+                          url: safeUrl,
+                          subjectId: tab.subjectId,
+                          topicId: tab.topicId,
+                          targetPane: 'split',
+                        })
+                      }
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[var(--theme-accent)] text-white text-xs font-bold cursor-pointer"
                     >
-                      <ExternalLink className="w-3.5 h-3.5" /> Open External Session
-                    </a>
+                      <ExternalLink className="w-3.5 h-3.5" /> Open in BELIVER Browser
+                    </button>
                     {!matchedResource && (
                       <button
                         type="button"
@@ -3426,7 +3470,10 @@ export function CanvasWebPane({
   slotZIndex?: number;
   slotOpacity?: number;
 }) {
-  const isDriveUrl = Boolean(tab.url && classifyDriveUrl(tab.url).isDrive);
+  // Explicit BELIVER Browser windows (entityId starting with "browser-") ALWAYS stay in CanvasDedicatedBrowserPane,
+  // keeping Browser YouTube & Browser Drive cleanly separate from the Canvas Drive Viewer & YouTube Lecture Player.
+  const isExplicitBrowser = Boolean(tab.entityId && tab.entityId.startsWith('browser-'));
+  const isDriveUrl = !isExplicitBrowser && Boolean(tab.url && classifyDriveUrl(tab.url).isDrive);
   if (isDriveUrl) {
     return <CanvasWebBrowserPane tab={tab} slotZIndex={slotZIndex} slotOpacity={slotOpacity} />;
   }

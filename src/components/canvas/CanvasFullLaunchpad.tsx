@@ -41,7 +41,6 @@ import {
   type LaunchpadCatalogItem,
   type LaunchpadCategory,
 } from '../../lib/canvasHelpers';
-import { ensureWorkspaceBoards } from '../../lib/canvasBoardEngine';
 import { computeQuestStats, QUEST_TEMPLATES } from '../../lib/canvasQuestEngine';
 import { BUILT_IN_WORKSPACE_TEMPLATES, type WorkspaceBounds } from '../../lib/canvasWindowManager';
 import { deriveOpenCanvasStageState } from '../../lib/openCanvasEngine';
@@ -128,6 +127,9 @@ export function CanvasFullLaunchpad({
     openCustomUrlInCanvas,
     openTopicAllResourcesInCanvas,
     openSpatialDeskInCanvas,
+    deleteStudyBoard,
+    removeRecentCanvasItem,
+    clearRecentCanvasItems,
     createCustomQuest,
     generateQuestFromTopic,
     launchQuestStepInCanvas,
@@ -217,7 +219,10 @@ export function CanvasFullLaunchpad({
     [topics, subjectId]
   );
 
-  const { boards } = useMemo(() => ensureWorkspaceBoards(canvasWorkspace), [canvasWorkspace]);
+  const boards = useMemo(
+    () => (Array.isArray(canvasWorkspace.boards) ? canvasWorkspace.boards : []),
+    [canvasWorkspace.boards]
+  );
 
   const spatialCatalogItems: LaunchpadCatalogItem[] = useMemo(
     () =>
@@ -1156,27 +1161,54 @@ export function CanvasFullLaunchpad({
                 <Clock className="w-3.5 h-3.5" /> Recent:
               </span>
               {recentItems.slice(0, 6).map((r, idx) => (
-                <button
+                <div
                   key={`${r.kind}-${r.entityId}-${idx}`}
-                  type="button"
-                  onClick={() => {
-                    openInCanvas({
-                      kind: r.kind,
-                      entityId: r.entityId,
-                      title: r.title,
-                      url: r.url,
-                      subjectId: r.subjectId,
-                      topicId: r.topicId,
-                      targetPane: destination,
-                    });
-                    handleClose();
-                  }}
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-[var(--theme-border)] bg-[var(--theme-bg-elevated)] hover:border-[var(--theme-accent)] text-xs font-medium max-w-[180px] shrink-0 cursor-pointer"
+                  data-testid={`launchpad-recent-pill-${r.kind}-${r.entityId}`}
+                  className="inline-flex items-center gap-1 pl-2.5 pr-1 py-1 rounded-lg border border-[var(--theme-border)] bg-[var(--theme-bg-elevated)] hover:border-[var(--theme-accent)] text-xs font-medium max-w-[195px] shrink-0"
                 >
-                  {iconForKind(r.kind, r.url)}
-                  <span className="truncate">{r.title}</span>
-                </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      openInCanvas({
+                        kind: r.kind,
+                        entityId: r.entityId,
+                        title: r.title,
+                        url: r.url,
+                        subjectId: r.subjectId,
+                        topicId: r.topicId,
+                        targetPane: destination,
+                      });
+                      handleClose();
+                    }}
+                    className="inline-flex items-center gap-1.5 min-w-0 flex-1 text-left cursor-pointer"
+                  >
+                    {iconForKind(r.kind, r.url)}
+                    <span className="truncate">{r.title}</span>
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={`Remove ${r.title} from recent`}
+                    data-testid={`launchpad-recent-delete-${r.kind}-${r.entityId}`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      removeRecentCanvasItem(r.kind, r.entityId);
+                    }}
+                    title="Remove from Recent"
+                    className="p-0.5 rounded text-[var(--theme-text-muted)] hover:text-rose-500 hover:bg-rose-500/10 cursor-pointer shrink-0"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </div>
               ))}
+              <button
+                type="button"
+                onClick={clearRecentCanvasItems}
+                data-testid="launchpad-clear-recent-btn"
+                title="Clear all recent history"
+                className="text-[10.5px] font-medium text-[var(--theme-text-muted)] hover:text-rose-500 px-1.5 py-1 rounded-md hover:bg-rose-500/10 cursor-pointer shrink-0 whitespace-nowrap"
+              >
+                Clear
+              </button>
             </div>
           )}
 
@@ -1644,6 +1676,21 @@ export function CanvasFullLaunchpad({
                 isDocked ? 'p-2.5 grid-cols-1' : 'p-4 grid-cols-1 md:grid-cols-2'
               } grid gap-2.5 content-start`}
             >
+              {category === 'recent' && catalog.length > 0 && (
+                <div className="col-span-full flex items-center justify-between pb-1">
+                  <span className="text-[11px] font-semibold uppercase tracking-wider text-[var(--theme-text-muted)]">
+                    Recent Canvas History ({catalog.length})
+                  </span>
+                  <button
+                    type="button"
+                    onClick={clearRecentCanvasItems}
+                    data-testid="launchpad-clear-recent-category-btn"
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-rose-500/30 text-rose-500 hover:bg-rose-500/10 text-[11px] font-semibold cursor-pointer"
+                  >
+                    <Trash2 className="w-3 h-3" /> Clear All Recent
+                  </button>
+                </div>
+              )}
               {catalog.length === 0 ? (
                 <div className="col-span-full py-12 text-center text-xs text-[var(--theme-text-muted)] space-y-2">
                   <p>No matching materials. Try another category, upload a PDF, or paste any web/YouTube/Drive URL above.</p>
@@ -1654,6 +1701,8 @@ export function CanvasFullLaunchpad({
                   const isFav = favoriteIds.has(item.id);
                   const isSelected = selectedIds.includes(item.id);
                   const isPreview = previewItem?.id === item.id;
+                  const isRecentCard = item.id.startsWith('recent:');
+                  const isSpatialCard = item.tabKind === 'spatial' && !isRecentCard;
 
                   return (
                     <LaunchableCard
@@ -1694,6 +1743,37 @@ export function CanvasFullLaunchpad({
                       </button>
 
                       <div className="flex items-center gap-1 shrink-0">
+                        {isRecentCard && (
+                          <button
+                            type="button"
+                            aria-label={`Remove ${item.title} from recent history`}
+                            data-testid={`launchpad-recent-card-delete-${item.tabKind}-${item.entityId}`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              removeRecentCanvasItem(item.tabKind, item.entityId);
+                            }}
+                            className="p-1.5 rounded-lg text-[var(--theme-text-muted)] hover:text-rose-500 hover:bg-rose-500/10 cursor-pointer"
+                            title="Delete from recent history"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                        {isSpatialCard && (
+                          <button
+                            type="button"
+                            aria-label={`Delete Spatial Desk ${item.title}`}
+                            data-testid={`launchpad-delete-spatial-${item.entityId}`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              deleteStudyBoard(item.entityId);
+                              if (previewItem?.id === item.id) setPreviewItem(null);
+                            }}
+                            className="p-1.5 rounded-lg text-[var(--theme-text-muted)] hover:text-rose-500 hover:bg-rose-500/10 cursor-pointer"
+                            title="Delete Spatial Desk permanently"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
                         <button
                           type="button"
                           aria-label={isSelected ? `Deselect ${item.title}` : `Select ${item.title}`}

@@ -1,7 +1,7 @@
 import type { FullStudyState } from './db';
 import { clampGeminiKeyIndex, DEFAULT_GEMINI_MODEL_ID, normalizeGeminiKeys } from './geminiEngine';
 import { extractPlainTextFromHtml, sanitizeNoteHtml } from './renderRichText';
-import { createSeedDataset } from './seedData';
+import { createEmptyStudyState } from './seedData';
 import { formatLocalDateISO } from './scheduler';
 import { SUBJECT_COLOR_ORDER } from './subjectColors';
 import type {
@@ -356,7 +356,7 @@ export function inspectBackupPayload(
   rawJson: string,
   fallback?: FullStudyState
 ): BackupInspectionResult {
-  const base = fallback || createSeedDataset();
+  const base = fallback || createEmptyStudyState();
   let parsed: unknown;
   try {
     parsed = JSON.parse(rawJson);

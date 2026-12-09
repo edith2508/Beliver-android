@@ -578,15 +578,18 @@ export function migrateCanvasWorkspaceV2ToV3(
   ];
 
   // Ensure boards exist before creating a spatial tab if migrating from Canvas 2.0 board mode
-  const ensuredBoards = ensureWorkspaceBoards({
-    tabs,
-    paneTabIds: normalizedPanes,
-    activePaneIndex: 0,
-    layoutMode: rawLayoutMode,
-    splitRatio: raw?.splitRatio || 54,
-    boards: raw?.boards,
-    activeBoardId: raw?.activeBoardId,
-  } as CanvasWorkspaceState);
+  const hasExplicitEmptyBoards = Array.isArray(raw?.boards) && raw!.boards.length === 0;
+  const ensuredBoards = hasExplicitEmptyBoards
+    ? { boards: [] as NonNullable<CanvasWorkspaceState['boards']>, activeBoardId: '' }
+    : ensureWorkspaceBoards({
+        tabs,
+        paneTabIds: normalizedPanes,
+        activePaneIndex: 0,
+        layoutMode: rawLayoutMode,
+        splitRatio: raw?.splitRatio || 54,
+        boards: raw?.boards,
+        activeBoardId: raw?.activeBoardId,
+      } as CanvasWorkspaceState);
 
   const wasLegacyBoardMode = !raw?.canvasV3MigratedAt && raw?.viewMode === 'board';
   if (wasLegacyBoardMode) {

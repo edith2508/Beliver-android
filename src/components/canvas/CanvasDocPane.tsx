@@ -1711,16 +1711,25 @@ export function CanvasDocPane({
           )}
 
           {driveBanner?.externalUrl && (
-            <a
-              href={driveBanner.externalUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-indigo-600 text-white text-[11px] font-semibold whitespace-nowrap shrink-0"
-              title="Open Drive item externally"
+            <button
+              type="button"
+              onClick={() =>
+                openInCanvas({
+                  kind: 'web',
+                  entityId: `browser-ext-doc-${Date.now()}`,
+                  title: resource.title || 'Google Drive',
+                  url: driveBanner.externalUrl,
+                  subjectId: resource.subjectId,
+                  topicId: resource.topicId,
+                  targetPane: 'split',
+                })
+              }
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-indigo-600 text-white text-[11px] font-semibold whitespace-nowrap shrink-0 cursor-pointer"
+              title="Open Drive item in BELIVER Canvas Browser"
             >
               <ExternalLink className="w-3 h-3" />
-              <span>Open</span>
-            </a>
+              <span>Browser</span>
+            </button>
           )}
         </div>
       </div>

@@ -298,7 +298,7 @@ export function TodayBriefView() {
                 onClick={() => setSettingsModalOpen(true)}
                 className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-indigo-50 dark:bg-indigo-950/50 border border-indigo-200 dark:border-indigo-800 text-[11px] font-extrabold text-indigo-600 dark:text-indigo-300 cursor-pointer"
               >
-                <Target className="w-3 h-3" /> {preferences.targetExam || 'CA Inter'}
+                <Target className="w-3 h-3" /> {preferences.targetExam || 'Set Exam Goal'}
               </button>
               <span
                 className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-bold ${

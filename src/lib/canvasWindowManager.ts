@@ -337,6 +337,14 @@ export function normalizeCanvasWorkspace(
     layoutFuture: Array.isArray(raw?.layoutFuture) ? raw!.layoutFuture.slice(0, 20) : [],
   };
 
+  if (Array.isArray(raw?.boards) && raw!.boards.length === 0) {
+    return {
+      ...baseNormalized,
+      boards: [],
+      activeBoardId: '',
+    };
+  }
+
   const { boards, activeBoardId } = ensureWorkspaceBoards(baseNormalized);
   return {
     ...baseNormalized,

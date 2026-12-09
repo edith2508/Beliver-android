@@ -3,16 +3,18 @@ import { useStudy } from '../../context/StudyContext';
 import type { CanvasTab } from '../../types/study';
 import { sanitizeExternalUrl, parseStudyUrl } from '../../lib/urlHelpers';
 import {
+  clearBrowserPaneTabs,
   computeNativeWebViewRect,
   isBrowserHomeUrl,
   makeNativeBrowserTabPrefix,
+  readBrowserPaneTabs,
 } from '../../lib/canvasBrowserEngine';
+import { consumeInnerTabTransferredFlag } from '../../lib/canvasBrowserWindowBus';
 import {
   isNativeBrowserAvailable,
   nativeBrowserCloseByPrefix,
   nativeBrowserCloseTab,
   nativeBrowserHideAll,
-  nativeBrowserHideByPrefix,
   nativeBrowserHideTab,
   syncNativeBrowserSlot,
 } from '../../lib/canvasBrowserBridge';
@@ -289,14 +291,11 @@ function SinglePersistentWebDriveHost({
       interactive &&
       Boolean(effectiveEmbedSrc);
 
-    const prefix = makeNativeBrowserTabPrefix(tab.id);
-
     if (!shouldShowNative || !slotRect) {
       if (activeNativeKeyRef.current) {
         nativeBrowserHideTab(activeNativeKeyRef.current);
         activeNativeKeyRef.current = null;
       }
-      nativeBrowserHideByPrefix(prefix);
       nativeBrowserHideTab(tab.id);
       return;
     }
@@ -355,13 +354,24 @@ function SinglePersistentWebDriveHost({
     slotReg?.desktopMode,
   ]);
 
-  // Ensure ALL native Android WebViews for this Canvas tab (including all inner tabs) are destroyed on unmount/close
+  // Destroy native Android WebViews owned by this Canvas Browser window ONLY on explicit window close
+  // (never destroy an inner tab that was just moved live into another Browser window!)
   useEffect(() => {
     return () => {
       if (isNativeBrowserAvailable()) {
+        const persisted = readBrowserPaneTabs(tab.id);
+        for (const inner of persisted.tabs) {
+          if (!consumeInnerTabTransferredFlag(inner.id)) {
+            nativeBrowserCloseTab(inner.id);
+          }
+        }
+        if (activeNativeKeyRef.current && !consumeInnerTabTransferredFlag(activeNativeKeyRef.current)) {
+          nativeBrowserCloseTab(activeNativeKeyRef.current);
+        }
         nativeBrowserCloseByPrefix(makeNativeBrowserTabPrefix(tab.id));
         nativeBrowserCloseTab(tab.id);
       }
+      clearBrowserPaneTabs(tab.id);
     };
   }, [tab.id]);
 

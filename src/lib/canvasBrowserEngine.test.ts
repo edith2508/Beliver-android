@@ -281,3 +281,96 @@ test('offline web articles, downloads vault, and saved browser tab groups operat
   assert.equal(groups.length, 0);
 });
 
+test('multi-window browser tab transfer handles 0, 1, and 2+ open windows cleanly with stable tab IDs', async () => {
+  const {
+    BROWSER_HOME_SENTINEL: HOME,
+    initInnerBrowserPaneState,
+    addInnerBrowserTab,
+    duplicateInnerBrowserTab,
+    closeOtherInnerBrowserTabs,
+    extractInnerBrowserTab,
+    receiveInnerBrowserTab,
+    resolveOtherBrowserWindows,
+    getFaviconUrlForSite,
+    getStableNativeBrowserKey,
+  } = await import('./canvasBrowserEngine');
+
+  // Case 0: Only 1 browser window open -> 0 other targets
+  const onlyOne = [{ id: 'win-1', kind: 'web', title: 'Wikipedia', url: 'https://en.wikipedia.org' }];
+  assert.equal(resolveOtherBrowserWindows(onlyOne, 'win-1').length, 0);
+
+  // Case 1: 2 browser windows open + 1 Drive doc + 1 Note -> exactly 1 other browser target
+  const twoWindows = [
+    { id: 'win-1', kind: 'web', title: 'Wikipedia', url: 'https://en.wikipedia.org' },
+    { id: 'drive-1', kind: 'web', title: 'Lecture.pdf', url: 'https://drive.google.com/file/d/abc/view' },
+    { id: 'note-1', kind: 'note', title: 'My Note' },
+    { id: 'win-2', kind: 'web', title: 'Google Scholar', url: 'https://scholar.google.com' },
+  ];
+  const targetsForWin1 = resolveOtherBrowserWindows(twoWindows, 'win-1');
+  assert.equal(targetsForWin1.length, 1);
+  assert.equal(targetsForWin1[0].id, 'win-2');
+  assert.equal(targetsForWin1[0].windowNumber, 2);
+
+  // Case 2: 3 browser windows open -> 2 other browser targets with stable window numbers
+  const threeWindows = [
+    ...twoWindows,
+    { id: 'win-3', kind: 'web', title: 'arXiv', url: 'https://arxiv.org' },
+  ];
+  const targetsForWin2 = resolveOtherBrowserWindows(threeWindows, 'win-2');
+  assert.equal(targetsForWin2.length, 2);
+  assert.deepEqual(
+    targetsForWin2.map((t) => [t.id, t.windowNumber]),
+    [
+      ['win-1', 1],
+      ['win-3', 3],
+    ]
+  );
+
+  // Extract tab from multi-tab source and move into blank target -> preserves exact innerTab.id (zero reload!)
+  let src = initInnerBrowserPaneState('https://en.wikipedia.org/wiki/Mitosis', 'Mitosis');
+  src = addInnerBrowserTab(src, 'https://arxiv.org/abs/1706.03762', 'Attention');
+  const movingTabId = src.tabs[1].id;
+  const extracted = extractInnerBrowserTab(src, movingTabId);
+  assert.ok(extracted.movedTab);
+  assert.equal(extracted.wasLastTab, false);
+  assert.equal(extracted.movedTab.id, movingTabId);
+  assert.equal(getStableNativeBrowserKey(extracted.movedTab.id), movingTabId);
+  assert.equal(extracted.nextSourceState.tabs.length, 1);
+
+  const blankDest = initInnerBrowserPaneState(HOME, 'New Tab');
+  const receivedOnBlank = receiveInnerBrowserTab(blankDest, extracted.movedTab);
+  assert.equal(receivedOnBlank.tabs.length, 1);
+  assert.equal(receivedOnBlank.activeTabId, movingTabId);
+  assert.equal(receivedOnBlank.tabs[0].url, 'https://arxiv.org/abs/1706.03762');
+
+  // Duplicate & Close Other Tabs
+  const duplicated = duplicateInnerBrowserTab(receivedOnBlank, movingTabId);
+  assert.equal(duplicated.tabs.length, 2);
+  assert.notEqual(duplicated.tabs[0].id, duplicated.tabs[1].id);
+  const keptOnlyFirst = closeOtherInnerBrowserTabs(duplicated, movingTabId);
+  assert.equal(keptOnlyFirst.nextState.tabs.length, 1);
+  assert.equal(keptOnlyFirst.closedTabIds.length, 1);
+
+  // Favicon helper
+  assert.ok(getFaviconUrlForSite('https://en.wikipedia.org/wiki/Cell')?.includes('en.wikipedia.org'));
+  assert.equal(getFaviconUrlForSite(HOME), null);
+});
+
+test('createEmptyStudyState starts completely clean with zero demo records', async () => {
+  const { createEmptyStudyState } = await import('./seedData');
+  const fresh = createEmptyStudyState();
+  assert.equal(fresh.subjects.length, 0);
+  assert.equal(fresh.topics.length, 0);
+  assert.equal(fresh.notes.length, 0);
+  assert.equal(fresh.a4Sheets.length, 0);
+  assert.equal(fresh.resources.length, 0);
+  assert.equal(fresh.flashcards.length, 0);
+  assert.equal(fresh.mcqs.length, 0);
+  assert.equal(fresh.canvasWorkspace.tabs.length, 0);
+  assert.equal(fresh.canvasWorkspace.boards?.length, 0);
+  assert.equal(fresh.canvasWorkspace.recentlyOpened?.length, 0);
+  assert.equal(fresh.canvasWorkspace.customQuests?.length, 0);
+  assert.equal(fresh.preferences.targetExam, '');
+});
+
+

@@ -106,6 +106,7 @@ function SinglePersistentYoutubeHost({
     registerYoutubeController,
     updateVideoSession,
     saveVideoProgress,
+    openInCanvas,
   } = useStudy();
 
   const progressKey = useMemo(() => resolveVideoProgressKey(tab), [tab]);
@@ -681,14 +682,23 @@ function SinglePersistentYoutubeHost({
           <Youtube className="w-6 h-6 text-rose-500" />
           <p className="text-xs text-slate-300">Unable to load this YouTube URL inside frame.</p>
           {tab.url && (
-            <a
-              href={tab.url}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-rose-600 text-xs font-semibold"
+            <button
+              type="button"
+              onClick={() =>
+                openInCanvas({
+                  kind: 'web',
+                  entityId: `browser-ext-yt-${Date.now()}`,
+                  title: tab.title || 'YouTube',
+                  url: tab.url,
+                  subjectId: tab.subjectId,
+                  topicId: tab.topicId,
+                  targetPane: 'split',
+                })
+              }
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-rose-600 text-xs font-semibold cursor-pointer"
             >
-              <ExternalLink className="w-3 h-3" /> Open on YouTube
-            </a>
+              <ExternalLink className="w-3 h-3" /> Open in BELIVER Browser
+            </button>
           )}
         </div>
       )}

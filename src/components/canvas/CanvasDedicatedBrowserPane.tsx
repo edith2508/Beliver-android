@@ -2,34 +2,28 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowLeft,
   ArrowRight,
-  Bookmark,
+  ArrowRightLeft,
   BookOpen,
-  Check,
   ChevronDown,
   ChevronUp,
   CloudOff,
+  Columns2,
   Copy,
   Download,
   ExternalLink,
   FilePlus2,
   Globe,
-  History,
   Home,
-  Layers,
+  Link2,
   Loader2,
   Lock,
-  Monitor,
+  MoreVertical,
   Plus,
   RefreshCw,
   Search,
-  Shield,
-  ShieldOff,
-  Smartphone,
   Sparkles,
   Star,
   X,
-  ZoomIn,
-  ZoomOut,
 } from 'lucide-react';
 import { useStudy } from '../../context/StudyContext';
 import type { CanvasTab } from '../../types/study';
@@ -40,16 +34,18 @@ import { sanitizeExternalUrl } from '../../lib/urlHelpers';
 import {
   addInnerBrowserTab,
   BROWSER_HOME_SENTINEL,
-  BROWSER_SEARCH_ENGINES,
   closeInnerBrowserTab,
+  closeOtherInnerBrowserTabs,
   deleteBrowserTabGroupList,
   deleteOfflineArticleList,
+  duplicateInnerBrowserTab,
+  extractInnerBrowserTab,
   formatBrowserTabTitle,
+  getFaviconUrlForSite,
+  getStableNativeBrowserKey,
   isBrowserHomeUrl,
   isGoogleAuthUrl,
   isSafeHttpUrl,
-  makeNativeBrowserTabKey,
-  makeNativeBrowserTabPrefix,
   navigateInnerBrowserTab,
   readAdBlockEnabled,
   readBrowserBookmarks,
@@ -59,11 +55,13 @@ import {
   readBrowserTabGroups,
   readOfflineArticles,
   readPreferredSearchEngine,
+  receiveInnerBrowserTab,
   recordBrowserDownloadList,
   recordBrowserHistoryList,
   removeBrowserDownloadList,
   removeBrowserHistoryEntry,
   resolveBrowserInputToUrl,
+  resolveOtherBrowserWindows,
   restoreTabGroupToPaneState,
   saveBrowserTabGroupList,
   saveOfflineArticleList,
@@ -88,9 +86,15 @@ import {
   type OfflineWebArticle,
 } from '../../lib/canvasBrowserEngine';
 import {
+  consumeSpawnedBrowserWindowTab,
+  dispatchMoveTabToBrowserWindow,
+  queueSpawnedBrowserWindowTab,
+  subscribeBrowserWindowIncomingTabs,
+} from '../../lib/canvasBrowserWindowBus';
+import {
   isNativeBrowserAvailable,
+  nativeBrowserClearCookiesAndData,
   nativeBrowserClearHistory,
-  nativeBrowserCloseByPrefix,
   nativeBrowserCloseTab,
   nativeBrowserExtractPage,
   nativeBrowserFindInPage,
@@ -104,7 +108,9 @@ import {
   nativeBrowserSetDesktopMode,
   nativeBrowserStop,
   openInExternalAndroidBrowser,
+  subscribeNativeBrowserContextLink,
   subscribeNativeBrowserDownload,
+  subscribeNativeBrowserNewTab,
   subscribeNativeBrowserState,
   type NativeBrowserStateEvent,
 } from '../../lib/canvasBrowserBridge';
@@ -128,6 +134,35 @@ function escapeHtml(raw: string): string {
     .replace(/'/g, '&#39;');
 }
 
+function BrowserSiteFavicon({ url, isHome, loading }: { url: string; isHome: boolean; loading: boolean }) {
+  const [failed, setFailed] = useState(false);
+  const faviconUrl = useMemo(() => getFaviconUrlForSite(url), [url]);
+
+  useEffect(() => {
+    setFailed(false);
+  }, [faviconUrl]);
+
+  if (loading) {
+    return <Loader2 className="w-3 h-3 animate-spin text-[var(--theme-accent)] shrink-0" />;
+  }
+  if (isHome) {
+    return <Home className="w-3 h-3 text-[var(--theme-accent)] shrink-0" />;
+  }
+  if (faviconUrl && !failed) {
+    return (
+      <img
+        src={faviconUrl}
+        alt=""
+        width={14}
+        height={14}
+        onError={() => setFailed(true)}
+        className="w-3.5 h-3.5 rounded-xs shrink-0 object-contain"
+      />
+    );
+  }
+  return <Globe className="w-3 h-3 text-[var(--theme-text-muted)] shrink-0" />;
+}
+
 export function CanvasDedicatedBrowserPane({
   tab,
   slotZIndex = 14,
@@ -144,6 +179,7 @@ export function CanvasDedicatedBrowserPane({
     createNote,
     addResource,
     openInCanvas,
+    closeCanvasTab,
     updateCanvasTabMeta,
     setActiveSection,
     showToast,
@@ -151,9 +187,14 @@ export function CanvasDedicatedBrowserPane({
 
   const isNativeAndroidBrowser = isNativeBrowserAvailable();
 
-  const [paneState, setPaneState] = useState<InnerBrowserPaneState>(() =>
-    readBrowserPaneTabs(tab.id, tab.url, tab.title)
-  );
+  const [paneState, setPaneState] = useState<InnerBrowserPaneState>(() => {
+    const spawned = consumeSpawnedBrowserWindowTab(tab.entityId);
+    if (spawned) {
+      return { tabs: [spawned], activeTabId: spawned.id };
+    }
+    return readBrowserPaneTabs(tab.id, tab.url, tab.title);
+  });
+
   const [searchEngine, setSearchEngine] = useState<BrowserSearchEngineId>(() =>
     readPreferredSearchEngine()
   );
@@ -171,6 +212,10 @@ export function CanvasDedicatedBrowserPane({
   const [tabGroups, setTabGroups] = useState<BrowserTabGroup[]>(() => readBrowserTabGroups());
 
   const [drawerPanel, setDrawerPanel] = useState<BrowserDrawerPanel>('none');
+  const [studyMenuOpen, setStudyMenuOpen] = useState(false);
+  const [tabMenuTargetId, setTabMenuTargetId] = useState<string | null>(null);
+  const [contextLinkUrl, setContextLinkUrl] = useState<string | null>(null);
+
   const [readerLoading, setReaderLoading] = useState(false);
   const [readerArticle, setReaderArticle] = useState<ActiveReaderArticle | null>(null);
   const [readerError, setReaderError] = useState<string | null>(null);
@@ -200,6 +245,12 @@ export function CanvasDedicatedBrowserPane({
   const slotElRef = useRef<HTMLDivElement | null>(null);
   const omniInputRef = useRef<HTMLInputElement | null>(null);
   const omniFocusedRef = useRef(false);
+  const longPressTimerRef = useRef<number | null>(null);
+  const ownedTabIdsRef = useRef<Set<string>>(new Set(paneState.tabs.map((t) => t.id)));
+
+  useEffect(() => {
+    ownedTabIdsRef.current = new Set(paneState.tabs.map((t) => t.id));
+  }, [paneState.tabs]);
 
   // Sync optional Ad Blocker preference to native Android engine on mount/change
   useEffect(() => {
@@ -213,13 +264,43 @@ export function CanvasDedicatedBrowserPane({
     writeBrowserPaneTabs(tab.id, paneState);
   }, [tab.id, paneState]);
 
+  // Receive tabs moved live from other BELIVER Browser windows
+  useEffect(() => {
+    return subscribeBrowserWindowIncomingTabs(tab.id, (incomingTabs) => {
+      setDrawerPanel('none');
+      setStudyMenuOpen(false);
+      setTabMenuTargetId(null);
+      setPaneState((prev) => {
+        let next = prev;
+        for (const t of incomingTabs) {
+          next = receiveInnerBrowserTab(next, t);
+        }
+        writeBrowserPaneTabs(tab.id, next);
+        return next;
+      });
+    });
+  }, [tab.id]);
+
+  // Close menus cleanly on Escape
+  useEffect(() => {
+    if (!studyMenuOpen && !tabMenuTargetId) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setStudyMenuOpen(false);
+        setTabMenuTargetId(null);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [studyMenuOpen, tabMenuTargetId]);
+
   const activeInnerTab = useMemo(() => {
     return (
       paneState.tabs.find((t) => t.id === paneState.activeTabId) || paneState.tabs[0]
     );
   }, [paneState]);
 
-  const activeNativeKey = makeNativeBrowserTabKey(tab.id, activeInnerTab.id);
+  const activeNativeKey = getStableNativeBrowserKey(activeInnerTab.id);
   const activeNativeMeta = nativeMetaMap[activeNativeKey];
   const isHomePage = isBrowserHomeUrl(activeInnerTab.url);
   const effectiveUrl = isHomePage
@@ -251,16 +332,21 @@ export function CanvasDedicatedBrowserPane({
     }
   }, [tab.id, tab.title, tab.url, effectiveTitle, effectiveUrl, isHomePage, updateCanvasTabMeta]);
 
-  // Subscribe to native Android WebView state & download events for this pane
+  const otherBrowserWindows = useMemo(
+    () => resolveOtherBrowserWindows(canvasWorkspace.tabs, tab.id),
+    [canvasWorkspace.tabs, tab.id]
+  );
+
+  // Subscribe to native Android WebView state, download, new-tab, and long-press link events
   useEffect(() => {
     if (!isNativeAndroidBrowser) return;
-    const prefix = makeNativeBrowserTabPrefix(tab.id);
+
     const unsubState = subscribeNativeBrowserState((ev: NativeBrowserStateEvent) => {
-      if (!ev.tabId.startsWith(prefix)) return;
-      const innerTabId = ev.tabId.slice(prefix.length);
+      if (!ownedTabIdsRef.current.has(ev.tabId)) return;
+      const innerTabId = ev.tabId;
       setNativeMetaMap((prev) => ({
         ...prev,
-        [ev.tabId]: {
+        [innerTabId]: {
           url: ev.url || '',
           title: ev.title || '',
           canGoBack: Boolean(ev.canGoBack),
@@ -294,7 +380,7 @@ export function CanvasDedicatedBrowserPane({
     });
 
     const unsubDownload = subscribeNativeBrowserDownload((ev) => {
-      if (!ev.tabId.startsWith(prefix)) return;
+      if (!ownedTabIdsRef.current.has(ev.tabId)) return;
       if (ev.url && isSafeHttpUrl(ev.url)) {
         setDownloads((prev) => {
           const next = recordBrowserDownloadList(prev, {
@@ -310,11 +396,28 @@ export function CanvasDedicatedBrowserPane({
       showToast(`Saved ${ev.filename || 'file'} to Downloads Vault`, 'success');
     });
 
+    const unsubNewTab = subscribeNativeBrowserNewTab((ev) => {
+      if (!ownedTabIdsRef.current.has(ev.tabId)) return;
+      if (ev.url && isSafeHttpUrl(ev.url)) {
+        nativeBrowserHideTab(ev.tabId);
+        setPaneState((prev) => addInnerBrowserTab(prev, ev.url));
+      }
+    });
+
+    const unsubContextLink = subscribeNativeBrowserContextLink((ev) => {
+      if (!ownedTabIdsRef.current.has(ev.tabId)) return;
+      if (ev.url && isSafeHttpUrl(ev.url)) {
+        setContextLinkUrl(ev.url);
+      }
+    });
+
     return () => {
       unsubState();
       unsubDownload();
+      unsubNewTab();
+      unsubContextLink();
     };
-  }, [isNativeAndroidBrowser, tab.id, showToast]);
+  }, [isNativeAndroidBrowser, showToast]);
 
   const recordHistoryVisit = useCallback((url: string, title?: string) => {
     if (isBrowserHomeUrl(url)) return;
@@ -333,6 +436,8 @@ export function CanvasDedicatedBrowserPane({
         return;
       }
       setDrawerPanel('none');
+      setStudyMenuOpen(false);
+      setTabMenuTargetId(null);
       setIframeFailedMap((prev) => ({ ...prev, [activeInnerTab.id]: false }));
       setPaneState((prev) =>
         navigateInnerBrowserTab(prev, activeInnerTab.id, resolved.url, resolved.displayLabel)
@@ -358,6 +463,8 @@ export function CanvasDedicatedBrowserPane({
   const openUrlInNewInnerTab = useCallback(
     (rawUrl?: string, title?: string) => {
       setDrawerPanel('none');
+      setStudyMenuOpen(false);
+      setTabMenuTargetId(null);
       if (isNativeAndroidBrowser) {
         nativeBrowserHideTab(activeNativeKey);
       }
@@ -371,11 +478,19 @@ export function CanvasDedicatedBrowserPane({
 
   const handleSelectInnerTab = useCallback(
     (targetInnerId: string) => {
+      setStudyMenuOpen(false);
       if (targetInnerId === activeInnerTab.id) {
-        setDrawerPanel('none');
+        if (drawerPanel !== 'none') {
+          setDrawerPanel('none');
+          setTabMenuTargetId(null);
+        } else {
+          // Clicking the already-active tab toggles its Tab Action Menu cleanly
+          setTabMenuTargetId((prev) => (prev === targetInnerId ? null : targetInnerId));
+        }
         return;
       }
       setDrawerPanel('none');
+      setTabMenuTargetId(null);
       setFindOpen(false);
       setFindQuery('');
       if (isNativeAndroidBrowser) {
@@ -383,12 +498,13 @@ export function CanvasDedicatedBrowserPane({
       }
       setPaneState((prev) => selectInnerBrowserTab(prev, targetInnerId));
     },
-    [activeInnerTab.id, activeNativeKey, isNativeAndroidBrowser]
+    [activeInnerTab.id, activeNativeKey, drawerPanel, isNativeAndroidBrowser]
   );
 
   const handleCloseInnerTab = useCallback(
     (targetInnerId: string) => {
-      const nativeKey = makeNativeBrowserTabKey(tab.id, targetInnerId);
+      setTabMenuTargetId(null);
+      const nativeKey = getStableNativeBrowserKey(targetInnerId);
       if (isNativeAndroidBrowser) {
         nativeBrowserCloseTab(nativeKey);
       }
@@ -400,11 +516,116 @@ export function CanvasDedicatedBrowserPane({
       });
       setPaneState((prev) => closeInnerBrowserTab(prev, targetInnerId).nextState);
     },
-    [isNativeAndroidBrowser, tab.id]
+    [isNativeAndroidBrowser]
+  );
+
+  const handleDuplicateInnerTab = useCallback(
+    (targetInnerId: string) => {
+      setTabMenuTargetId(null);
+      if (isNativeAndroidBrowser) {
+        nativeBrowserHideTab(activeNativeKey);
+      }
+      setPaneState((prev) => duplicateInnerBrowserTab(prev, targetInnerId));
+    },
+    [activeNativeKey, isNativeAndroidBrowser]
+  );
+
+  const handleCloseOtherInnerTabs = useCallback(
+    (keepInnerId: string) => {
+      setTabMenuTargetId(null);
+      const result = closeOtherInnerBrowserTabs(paneState, keepInnerId);
+      if (isNativeAndroidBrowser) {
+        for (const closedId of result.closedTabIds) {
+          nativeBrowserCloseTab(getStableNativeBrowserKey(closedId));
+        }
+      }
+      setPaneState(result.nextState);
+    },
+    [isNativeAndroidBrowser, paneState]
+  );
+
+  const handleReloadInnerTab = useCallback(
+    (targetInnerId: string) => {
+      setTabMenuTargetId(null);
+      const target = paneState.tabs.find((t) => t.id === targetInnerId);
+      if (!target || isBrowserHomeUrl(target.url)) return;
+      const nativeKey = getStableNativeBrowserKey(targetInnerId);
+      if (isNativeAndroidBrowser) {
+        nativeBrowserReload(nativeKey);
+      } else {
+        setIframeFailedMap((prev) => ({ ...prev, [targetInnerId]: false }));
+        setReloadNonceMap((prev) => ({
+          ...prev,
+          [targetInnerId]: (prev[targetInnerId] || 0) + 1,
+        }));
+      }
+    },
+    [isNativeAndroidBrowser, paneState.tabs]
+  );
+
+  // Move tab to an existing open Browser Canvas Window (zero reload!)
+  const handleMoveTabToExistingWindow = useCallback(
+    (targetInnerId: string, targetCanvasTabId: string, targetLabel: string) => {
+      setTabMenuTargetId(null);
+      const { movedTab, nextSourceState, wasLastTab } = extractInnerBrowserTab(
+        paneState,
+        targetInnerId
+      );
+      if (!movedTab) return;
+      if (isNativeAndroidBrowser) {
+        nativeBrowserHideTab(getStableNativeBrowserKey(movedTab.id));
+      }
+      writeBrowserPaneTabs(tab.id, nextSourceState);
+      const targetExistingState = readBrowserPaneTabs(
+        targetCanvasTabId,
+        BROWSER_HOME_SENTINEL,
+        'New Tab'
+      );
+      writeBrowserPaneTabs(
+        targetCanvasTabId,
+        receiveInnerBrowserTab(targetExistingState, movedTab)
+      );
+      dispatchMoveTabToBrowserWindow(targetCanvasTabId, movedTab);
+      setPaneState(nextSourceState);
+      if (wasLastTab) {
+        closeCanvasTab(tab.id);
+      }
+      showToast(`Moved "${movedTab.title}" to ${targetLabel}`, 'success');
+    },
+    [closeCanvasTab, isNativeAndroidBrowser, paneState, showToast, tab.id]
+  );
+
+  // Move tab into a brand-new Split Browser Canvas Window (zero reload!)
+  const handleMoveTabToNewSplitWindow = useCallback(
+    (targetInnerId: string) => {
+      setTabMenuTargetId(null);
+      const { movedTab, nextSourceState } = extractInnerBrowserTab(paneState, targetInnerId);
+      if (!movedTab) return;
+      if (isNativeAndroidBrowser) {
+        nativeBrowserHideTab(getStableNativeBrowserKey(movedTab.id));
+      }
+      const spawnEntityId = `browser-split-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      queueSpawnedBrowserWindowTab(spawnEntityId, movedTab);
+      writeBrowserPaneTabs(tab.id, nextSourceState);
+      setPaneState(nextSourceState);
+      openInCanvas({
+        kind: 'web',
+        entityId: spawnEntityId,
+        title: formatBrowserTabTitle(movedTab.title, movedTab.url),
+        url: movedTab.url,
+        subjectId: tab.subjectId,
+        topicId: tab.topicId,
+        targetPane: 'split',
+      });
+      showToast(`Opened "${movedTab.title}" in Split Browser Window`, 'success');
+    },
+    [isNativeAndroidBrowser, openInCanvas, paneState, showToast, tab.id, tab.subjectId, tab.topicId]
   );
 
   const handleGoHome = useCallback(() => {
     setDrawerPanel('none');
+    setStudyMenuOpen(false);
+    setTabMenuTargetId(null);
     setFindOpen(false);
     setFindQuery('');
     if (isNativeAndroidBrowser) {
@@ -427,6 +648,8 @@ export function CanvasDedicatedBrowserPane({
 
   const handleGoBack = useCallback(async () => {
     setDrawerPanel('none');
+    setStudyMenuOpen(false);
+    setTabMenuTargetId(null);
     if (isNativeAndroidBrowser && !isHomePage) {
       const steppedNative = await nativeBrowserGoBack(activeNativeKey);
       if (steppedNative) return;
@@ -446,6 +669,8 @@ export function CanvasDedicatedBrowserPane({
 
   const handleGoForward = useCallback(async () => {
     setDrawerPanel('none');
+    setStudyMenuOpen(false);
+    setTabMenuTargetId(null);
     if (isNativeAndroidBrowser && !isHomePage) {
       const steppedNative = await nativeBrowserGoForward(activeNativeKey);
       if (steppedNative) return;
@@ -465,6 +690,8 @@ export function CanvasDedicatedBrowserPane({
   const handleReloadOrStop = useCallback(() => {
     if (isHomePage) return;
     setDrawerPanel('none');
+    setStudyMenuOpen(false);
+    setTabMenuTargetId(null);
     if (isNativeAndroidBrowser) {
       if (isLoading) {
         nativeBrowserStop(activeNativeKey);
@@ -575,7 +802,6 @@ export function CanvasDedicatedBrowserPane({
       }
     }
 
-    // Offline / standalone fallback summary
     return {
       title: formatBrowserTabTitle(effectiveTitle, effectiveUrl),
       url: effectiveUrl,
@@ -586,6 +812,8 @@ export function CanvasDedicatedBrowserPane({
   }, [activeNativeKey, effectiveTitle, effectiveUrl, isHomePage, isNativeAndroidBrowser]);
 
   const handleOpenReaderMode = useCallback(async () => {
+    setStudyMenuOpen(false);
+    setTabMenuTargetId(null);
     if (drawerPanel === 'reader') {
       setDrawerPanel('none');
       return;
@@ -629,6 +857,7 @@ export function CanvasDedicatedBrowserPane({
   );
 
   const handleTriggerSaveCurrentOffline = useCallback(async () => {
+    setStudyMenuOpen(false);
     if (!effectiveUrl || isHomePage) {
       showToast('Open an article webpage first to save it offline.', 'info');
       return;
@@ -640,7 +869,6 @@ export function CanvasDedicatedBrowserPane({
         handleSaveArticleOffline(article);
       }
     } catch {
-      // Fallback: save bookmark reference even if extraction blocked
       handleSaveArticleOffline({
         title: formatBrowserTabTitle(effectiveTitle, effectiveUrl),
         url: effectiveUrl,
@@ -681,10 +909,40 @@ export function CanvasDedicatedBrowserPane({
         targetPane: 'split',
       });
       setDrawerPanel('none');
+      setStudyMenuOpen(false);
       showToast(`Saved article into Smart Note "${created.title}"`, 'success');
     },
     [createNote, openInCanvas, showToast, tab.subjectId, tab.topicId]
   );
+
+  const handleQuickSavePageToNote = useCallback(async () => {
+    setStudyMenuOpen(false);
+    if (!effectiveUrl || isHomePage) {
+      showToast('Open a webpage first to save it to Notes.', 'info');
+      return;
+    }
+    try {
+      const article = await extractCurrentPageArticle();
+      if (article) {
+        handleSaveArticleToNote(article);
+        return;
+      }
+    } catch {
+      // fall through
+    }
+    handleSaveArticleToNote({
+      title: formatBrowserTabTitle(effectiveTitle, effectiveUrl),
+      url: effectiveUrl,
+      paragraphs: [`Reference study page: ${effectiveUrl}`],
+    });
+  }, [
+    effectiveTitle,
+    effectiveUrl,
+    extractCurrentPageArticle,
+    handleSaveArticleToNote,
+    isHomePage,
+    showToast,
+  ]);
 
   const handleSendArticleToStudio = useCallback(
     (article: ActiveReaderArticle) => {
@@ -716,6 +974,7 @@ export function CanvasDedicatedBrowserPane({
         pinned: false,
         tags: ['browser', 'study-studio'],
       });
+      setStudyMenuOpen(false);
       showToast(`Sent "${article.title}" to Study Studio & Resource Library`, 'success');
       setActiveSection('practice');
     },
@@ -723,6 +982,7 @@ export function CanvasDedicatedBrowserPane({
   );
 
   const handleQuickSendPageToStudio = useCallback(async () => {
+    setStudyMenuOpen(false);
     if (!effectiveUrl || isHomePage) {
       showToast('Open a webpage first to send it to Study Studio.', 'info');
       return;
@@ -734,7 +994,7 @@ export function CanvasDedicatedBrowserPane({
         return;
       }
     } catch {
-      // fall through to URL-only source
+      // fall through
     }
     handleSendArticleToStudio({
       title: formatBrowserTabTitle(effectiveTitle, effectiveUrl),
@@ -796,17 +1056,27 @@ export function CanvasDedicatedBrowserPane({
     showToast('Browsing history deleted', 'info');
   }, [isNativeAndroidBrowser, showToast]);
 
-  const handleCopyUrl = useCallback(async () => {
-    if (!effectiveUrl || isHomePage) return;
+  const handleClearCookiesAndData = useCallback(async () => {
+    if (isNativeAndroidBrowser) {
+      await nativeBrowserClearCookiesAndData();
+      showToast('Site logins, cookies & browser cache cleared', 'info');
+    } else {
+      showToast('Site cookies & logins are cleared inside the BELIVER Android app', 'info');
+    }
+  }, [isNativeAndroidBrowser, showToast]);
+
+  const handleCopyUrl = useCallback(async (overrideUrl?: string) => {
+    const urlToCopy = overrideUrl || effectiveUrl;
+    if (!urlToCopy || isBrowserHomeUrl(urlToCopy)) return;
     try {
-      await navigator.clipboard.writeText(effectiveUrl);
+      await navigator.clipboard.writeText(urlToCopy);
       setCopiedUrl(true);
       showToast('Link copied to clipboard', 'success');
       window.setTimeout(() => setCopiedUrl(false), 1600);
     } catch {
       showToast('Could not copy link on this device', 'error');
     }
-  }, [effectiveUrl, isHomePage, showToast]);
+  }, [effectiveUrl, showToast]);
 
   const handleOpenExternalUrl = useCallback(
     (url: string) => {
@@ -821,6 +1091,7 @@ export function CanvasDedicatedBrowserPane({
   );
 
   const handleClipToNote = useCallback(() => {
+    setStudyMenuOpen(false);
     if (!effectiveUrl || isHomePage) {
       showToast('Open a webpage first to clip its link to a note.', 'info');
       return;
@@ -899,19 +1170,23 @@ export function CanvasDedicatedBrowserPane({
   const handleRestoreTabGroup = useCallback(
     (group: BrowserTabGroup) => {
       if (isNativeAndroidBrowser) {
-        nativeBrowserCloseByPrefix(makeNativeBrowserTabPrefix(tab.id));
+        for (const existing of paneState.tabs) {
+          nativeBrowserCloseTab(getStableNativeBrowserKey(existing.id));
+        }
       }
       const nextState = restoreTabGroupToPaneState(group);
       setPaneState(nextState);
       setDrawerPanel('none');
       showToast(`Opened "${group.name}" (${nextState.tabs.length} tabs)`, 'success');
     },
-    [isNativeAndroidBrowser, showToast, tab.id]
+    [isNativeAndroidBrowser, paneState.tabs, showToast]
   );
 
   const handleToggleFind = useCallback(() => {
     if (isHomePage) return;
     setDrawerPanel('none');
+    setStudyMenuOpen(false);
+    setTabMenuTargetId(null);
     setFindOpen((prev) => {
       const next = !prev;
       if (!next && isNativeAndroidBrowser) {
@@ -936,10 +1211,16 @@ export function CanvasDedicatedBrowserPane({
     !isHomePage &&
     (Boolean(iframeFailedMap[activeInnerTab.id]) || isGoogleAuthUrl(effectiveUrl));
 
+  // Hide native Android WebView whenever a drawer, Study popover, or Tab Action Menu is open so overlays never hide behind WebView
   const shouldHideWebViewport =
-    drawerPanel !== 'none' || isHomePage || !effectiveUrl || iframeBlockedOnWeb;
+    drawerPanel !== 'none' ||
+    studyMenuOpen ||
+    Boolean(tabMenuTargetId) ||
+    isHomePage ||
+    !effectiveUrl ||
+    iframeBlockedOnWeb;
 
-  // Register slot with PersistentWebDriveLayer (isolated per Canvas pane + active inner tab key!)
+  // Register slot with PersistentWebDriveLayer (keyed by stable innerTab.id for zero-reload window moves!)
   useEffect(() => {
     const el = slotElRef.current;
     if (!el || shouldHideWebViewport) {
@@ -996,7 +1277,7 @@ export function CanvasDedicatedBrowserPane({
 
   useEffect(() => {
     notifyWebDriveSlotsLayoutMoved();
-  }, [findOpen, paneState.tabs.length]);
+  }, [findOpen, paneState.tabs.length, contextLinkUrl]);
 
   const isSecureUrl = !isHomePage && effectiveUrl.startsWith('https://');
   const zoomPercent = Math.round(activeInnerTab.zoom * 100);
@@ -1004,20 +1285,23 @@ export function CanvasDedicatedBrowserPane({
   const savableTabsCount = paneState.tabs.filter(
     (t) => !isBrowserHomeUrl(t.url) && isSafeHttpUrl(t.url)
   ).length;
+  const tabMenuTarget = tabMenuTargetId
+    ? paneState.tabs.find((t) => t.id === tabMenuTargetId) || null
+    : null;
 
   return (
     <div
       data-testid={`canvas-dedicated-browser-${tab.id}`}
-      className="h-full w-full flex flex-col bg-[var(--theme-bg-surface)] text-[var(--theme-text-primary)] overflow-hidden"
+      className="h-full w-full flex flex-col bg-[var(--theme-bg-surface)] text-[var(--theme-text-primary)] overflow-hidden relative"
     >
-      {/* Row 1: Browser Multi-Tab Strip (completely isolated per browser pane) */}
+      {/* Row 1: Browser Multi-Tab Strip (Favicons + Tap/Long-Press/Right-Click Action Menu) */}
       <div
         data-testid={`browser-tab-strip-${tab.id}`}
         className="flex items-center gap-1 px-2 pt-1.5 pb-1 border-b border-[var(--theme-border)] bg-[var(--theme-bg-elevated)]/85 overflow-x-auto no-scrollbar shrink-0"
       >
         {paneState.tabs.map((innerTab, idx) => {
           const isSelected = innerTab.id === activeInnerTab.id;
-          const tabKey = makeNativeBrowserTabKey(tab.id, innerTab.id);
+          const tabKey = getStableNativeBrowserKey(innerTab.id);
           const tabLoading = Boolean(nativeMetaMap[tabKey]?.loading);
           const tabIsHome = isBrowserHomeUrl(innerTab.url);
           const label = tabIsHome
@@ -1029,7 +1313,32 @@ export function CanvasDedicatedBrowserPane({
               key={innerTab.id}
               data-testid={`browser-inner-tab-${idx}`}
               data-active={isSelected ? 'true' : 'false'}
-              className={`group flex items-center gap-1.5 pl-2.5 pr-1 py-1 rounded-t-lg rounded-b-md border text-[11px] max-w-[170px] min-w-[92px] shrink-0 transition-colors ${
+              onContextMenu={(e) => {
+                e.preventDefault();
+                setStudyMenuOpen(false);
+                setTabMenuTargetId(innerTab.id);
+              }}
+              onPointerDown={(e) => {
+                if (e.pointerType !== 'touch') return;
+                if (longPressTimerRef.current) window.clearTimeout(longPressTimerRef.current);
+                longPressTimerRef.current = window.setTimeout(() => {
+                  setStudyMenuOpen(false);
+                  setTabMenuTargetId(innerTab.id);
+                }, 480);
+              }}
+              onPointerUp={() => {
+                if (longPressTimerRef.current) {
+                  window.clearTimeout(longPressTimerRef.current);
+                  longPressTimerRef.current = null;
+                }
+              }}
+              onPointerCancel={() => {
+                if (longPressTimerRef.current) {
+                  window.clearTimeout(longPressTimerRef.current);
+                  longPressTimerRef.current = null;
+                }
+              }}
+              className={`group flex items-center gap-1 pl-2 pr-1 py-1 rounded-t-lg rounded-b-md border text-[11px] max-w-[185px] min-w-[96px] shrink-0 transition-colors ${
                 isSelected
                   ? 'bg-[var(--theme-bg-surface)] border-[var(--theme-border-strong)] text-[var(--theme-text-primary)] font-semibold shadow-2xs'
                   : 'bg-transparent border-transparent text-[var(--theme-text-muted)] hover:bg-[var(--theme-bg-surface)]/55 hover:text-[var(--theme-text-primary)]'
@@ -1039,16 +1348,28 @@ export function CanvasDedicatedBrowserPane({
                 type="button"
                 onClick={() => handleSelectInnerTab(innerTab.id)}
                 className="flex-1 min-w-0 flex items-center gap-1.5 text-left cursor-pointer"
-                title={label}
+                title={isSelected ? `${label} — click for tab menu` : label}
               >
-                {tabLoading ? (
-                  <Loader2 className="w-3 h-3 animate-spin text-[var(--theme-accent)] shrink-0" />
-                ) : tabIsHome ? (
-                  <Home className="w-3 h-3 text-[var(--theme-accent)] shrink-0" />
-                ) : (
-                  <Globe className="w-3 h-3 text-[var(--theme-text-muted)] shrink-0" />
-                )}
+                <BrowserSiteFavicon url={innerTab.url} isHome={tabIsHome} loading={tabLoading} />
                 <span className="truncate">{label}</span>
+              </button>
+              <button
+                type="button"
+                aria-label={`Tab actions for ${label}`}
+                data-testid={`browser-inner-tab-menu-btn-${idx}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setStudyMenuOpen(false);
+                  setTabMenuTargetId((prev) => (prev === innerTab.id ? null : innerTab.id));
+                }}
+                title="Tab actions & Move to Window"
+                className={`p-0.5 rounded hover:bg-[var(--theme-bg-elevated)] text-[var(--theme-text-muted)] hover:text-[var(--theme-text-primary)] cursor-pointer shrink-0 ${
+                  isSelected || tabMenuTargetId === innerTab.id
+                    ? 'opacity-100'
+                    : 'opacity-0 group-hover:opacity-100'
+                }`}
+              >
+                <MoreVertical className="w-3 h-3" />
               </button>
               <button
                 type="button"
@@ -1078,12 +1399,119 @@ export function CanvasDedicatedBrowserPane({
         </button>
       </div>
 
-      {/* Row 2: Dedicated Browser Navigation, Omni-Bar & Smart Study Browser Tools */}
+      {/* Tab Press / Long-Press / Right-Click Action Menu (Reload, Duplicate, Move to Window, Close) */}
+      {tabMenuTarget && (
+        <div
+          data-testid={`browser-tab-action-menu-${tab.id}`}
+          className="px-2.5 py-2 border-b border-[var(--theme-border)] bg-[var(--theme-bg-elevated)] shadow-md z-30 shrink-0"
+        >
+          <div className="max-w-lg flex flex-col gap-1.5">
+            <div className="flex items-center justify-between gap-2 pb-1 border-b border-[var(--theme-border)]">
+              <div className="flex items-center gap-1.5 min-w-0">
+                <BrowserSiteFavicon
+                  url={tabMenuTarget.url}
+                  isHome={isBrowserHomeUrl(tabMenuTarget.url)}
+                  loading={false}
+                />
+                <span className="text-[11px] font-bold truncate">
+                  {isBrowserHomeUrl(tabMenuTarget.url) ? 'New Tab' : tabMenuTarget.title}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setTabMenuTargetId(null)}
+                aria-label="Close tab action menu"
+                className="p-0.5 rounded text-[var(--theme-text-muted)] hover:text-[var(--theme-text-primary)] cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5">
+              {!isBrowserHomeUrl(tabMenuTarget.url) && (
+                <button
+                  type="button"
+                  onClick={() => handleReloadInnerTab(tabMenuTarget.id)}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-[var(--theme-border)] bg-[var(--theme-bg-surface)] hover:border-[var(--theme-accent)] text-[11px] font-semibold cursor-pointer"
+                >
+                  <RefreshCw className="w-3 h-3" /> Reload
+                </button>
+              )}
+              <button
+                type="button"
+                data-testid={`browser-tab-duplicate-${tab.id}`}
+                onClick={() => handleDuplicateInnerTab(tabMenuTarget.id)}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-[var(--theme-border)] bg-[var(--theme-bg-surface)] hover:border-[var(--theme-accent)] text-[11px] font-semibold cursor-pointer"
+              >
+                <Copy className="w-3 h-3" /> Duplicate
+              </button>
+              {paneState.tabs.length > 1 && (
+                <button
+                  type="button"
+                  onClick={() => handleCloseOtherInnerTabs(tabMenuTarget.id)}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-[var(--theme-border)] bg-[var(--theme-bg-surface)] hover:border-rose-500/40 hover:text-rose-500 text-[11px] font-semibold cursor-pointer"
+                >
+                  Close Others
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => handleCloseInnerTab(tabMenuTarget.id)}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-rose-500/30 bg-rose-500/5 hover:bg-rose-500/15 text-rose-500 text-[11px] font-semibold cursor-pointer"
+              >
+                <X className="w-3 h-3" /> Close Tab
+              </button>
+            </div>
+
+            {/* Smart Multi-Window Move Controls (0, 1, or 2+ Other Open Browser Windows) */}
+            <div className="pt-1 border-t border-[var(--theme-border)] flex flex-wrap items-center gap-1.5">
+              <span className="text-[10px] font-bold uppercase tracking-wider text-[var(--theme-text-muted)] mr-1">
+                Move to Window:
+              </span>
+              {otherBrowserWindows.map((win) => (
+                <button
+                  key={win.id}
+                  type="button"
+                  data-testid={`browser-move-to-window-${win.id}`}
+                  onClick={() =>
+                    handleMoveTabToExistingWindow(
+                      tabMenuTarget.id,
+                      win.id,
+                      `Browser #${win.windowNumber}`
+                    )
+                  }
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[var(--theme-accent)]/12 border border-[var(--theme-accent)]/40 text-[var(--theme-accent)] hover:bg-[var(--theme-accent)] hover:text-white text-[11px] font-semibold cursor-pointer max-w-[220px]"
+                >
+                  <ArrowRightLeft className="w-3 h-3 shrink-0" />
+                  <span className="truncate">
+                    Browser #{win.windowNumber} · {win.title}
+                  </span>
+                </button>
+              ))}
+              <button
+                type="button"
+                data-testid={`browser-move-to-new-split-${tab.id}`}
+                onClick={() => handleMoveTabToNewSplitWindow(tabMenuTarget.id)}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[var(--theme-accent)] text-white hover:opacity-95 text-[11px] font-semibold cursor-pointer"
+              >
+                <Columns2 className="w-3 h-3 shrink-0" />
+                <span>
+                  {otherBrowserWindows.length === 0
+                    ? 'Move to New Split Browser Window'
+                    : 'New Split Window'}
+                </span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Row 2: Sleek Minimal Pro Browser Bar (Back/Fwd/Reload + Wide Omni-Bar + Study & Menu) */}
       <div
         data-testid={`browser-toolbar-${tab.id}`}
-        className="flex flex-wrap items-center gap-1.5 px-2 py-1.5 border-b border-[var(--theme-border)] bg-[var(--theme-bg-surface)] shrink-0"
+        className="flex items-center gap-1.5 px-2 py-1.5 border-b border-[var(--theme-border)] bg-[var(--theme-bg-surface)] shrink-0"
       >
-        {/* Navigation controls */}
+        {/* Essential Navigation Controls */}
         <div className="flex items-center gap-0.5 shrink-0">
           <button
             type="button"
@@ -1115,48 +1543,16 @@ export function CanvasDedicatedBrowserPane({
           >
             {isLoading ? <X className="w-3.5 h-3.5" /> : <RefreshCw className="w-3.5 h-3.5" />}
           </button>
-          <button
-            type="button"
-            onClick={handleGoHome}
-            title="Browser Start Page"
-            aria-label="Browser home"
-            className={`p-1.5 rounded-lg cursor-pointer ${
-              isHomePage && drawerPanel === 'none'
-                ? 'bg-[var(--theme-accent)]/15 text-[var(--theme-accent)]'
-                : 'text-[var(--theme-text-secondary)] hover:bg-[var(--theme-bg-elevated)]'
-            }`}
-          >
-            <Home className="w-3.5 h-3.5" />
-          </button>
         </div>
 
-        {/* Unified Omni-Bar */}
+        {/* Wide Unified Omni-Bar */}
         <form
           onSubmit={(e) => {
             e.preventDefault();
             navigateActiveTabToInput(omniValue);
           }}
-          className="flex-1 min-w-[120px] max-w-full flex items-center gap-1 px-2 py-1 rounded-xl border border-[var(--theme-border-strong)] bg-[var(--theme-bg-elevated)] focus-within:border-[var(--theme-accent)]"
+          className="flex-1 min-w-0 flex items-center gap-1.5 px-2.5 py-1 rounded-xl border border-[var(--theme-border-strong)] bg-[var(--theme-bg-elevated)] focus-within:border-[var(--theme-accent)] transition-colors"
         >
-          <select
-            aria-label="Search engine"
-            value={searchEngine}
-            onChange={(e) => {
-              const next = e.target.value as BrowserSearchEngineId;
-              setSearchEngine(next);
-              writePreferredSearchEngine(next);
-            }}
-            className="bg-transparent text-[10px] font-bold text-[var(--theme-accent)] focus:outline-none cursor-pointer shrink-0 pr-0.5"
-          >
-            {BROWSER_SEARCH_ENGINES.map((eng) => (
-              <option key={eng.id} value={eng.id} className="bg-slate-900 text-white">
-                {eng.shortLabel}
-              </option>
-            ))}
-          </select>
-
-          <span className="h-3.5 w-px bg-[var(--theme-border)] shrink-0" />
-
           {isSecureUrl ? (
             <Lock className="w-3 h-3 text-emerald-500 shrink-0" aria-label="HTTPS secure" />
           ) : (
@@ -1195,6 +1591,23 @@ export function CanvasDedicatedBrowserPane({
             </button>
           )}
 
+          {!isHomePage && (
+            <button
+              type="button"
+              onClick={() => void handleOpenReaderMode()}
+              data-testid={`browser-reader-btn-${tab.id}`}
+              title="Distraction-Free Reader Mode"
+              aria-label="Toggle reader mode"
+              className={`p-1 rounded-md cursor-pointer shrink-0 ${
+                drawerPanel === 'reader'
+                  ? 'bg-[var(--theme-accent)]/15 text-[var(--theme-accent)]'
+                  : 'text-[var(--theme-text-muted)] hover:text-[var(--theme-accent)]'
+              }`}
+            >
+              <BookOpen className="w-3.5 h-3.5" />
+            </button>
+          )}
+
           <button
             type="button"
             onClick={handleToggleBookmark}
@@ -1212,259 +1625,112 @@ export function CanvasDedicatedBrowserPane({
           </button>
         </form>
 
-        {/* Browser-native & Smart Study Tools */}
-        <div className="flex items-center gap-0.5 max-w-full overflow-x-auto no-scrollbar shrink-0">
-          {/* Optional Ad & Tracker Blocker */}
+        {/* Only 2 Clean Right-Side Buttons: Study Actions + Browser Menu & Settings */}
+        <div className="flex items-center gap-1 shrink-0">
           <button
             type="button"
-            onClick={handleToggleAdBlock}
-            data-testid={`browser-adblock-toggle-${tab.id}`}
-            data-enabled={adBlockEnabled ? 'true' : 'false'}
-            title={
-              adBlockEnabled
-                ? `Ad Blocker ON${blockedCount > 0 ? ` (${blockedCount} blocked)` : ''} — tap to disable`
-                : 'Ad Blocker OFF — tap to enable'
-            }
-            aria-label="Toggle optional ad blocker"
-            className={`inline-flex items-center gap-0.5 px-1.5 py-1.5 rounded-lg cursor-pointer text-[10px] font-bold ${
-              adBlockEnabled
-                ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
-                : 'text-[var(--theme-text-muted)] hover:bg-[var(--theme-bg-elevated)]'
+            onClick={() => {
+              setTabMenuTargetId(null);
+              if (drawerPanel !== 'none') setDrawerPanel('none');
+              setStudyMenuOpen((v) => !v);
+            }}
+            data-testid={`browser-study-menu-btn-${tab.id}`}
+            title="Study Tools (Reader, Save Offline, Notes, Study Studio)"
+            aria-label="Browser study tools"
+            className={`inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-[11px] font-semibold cursor-pointer transition-colors ${
+              studyMenuOpen
+                ? 'bg-[var(--theme-accent)] text-white'
+                : 'bg-[var(--theme-accent)]/10 text-[var(--theme-accent)] hover:bg-[var(--theme-accent)]/20'
             }`}
           >
-            {adBlockEnabled ? (
-              <Shield className="w-3.5 h-3.5" />
-            ) : (
-              <ShieldOff className="w-3.5 h-3.5" />
-            )}
-            {adBlockEnabled && blockedCount > 0 && (
-              <span className="font-mono leading-none">{blockedCount}</span>
-            )}
+            <Sparkles className="w-3.5 h-3.5 shrink-0" />
+            <span className="hidden sm:inline">Study</span>
           </button>
 
-          {/* Distraction-Free Reader Mode */}
           <button
             type="button"
-            onClick={() => void handleOpenReaderMode()}
-            disabled={isHomePage}
-            data-testid={`browser-reader-btn-${tab.id}`}
-            title="Reader Mode (clean text + save offline)"
-            aria-label="Toggle reader mode"
-            className={`p-1.5 rounded-lg cursor-pointer disabled:opacity-35 ${
-              drawerPanel === 'reader'
-                ? 'bg-[var(--theme-accent)]/15 text-[var(--theme-accent)]'
+            onClick={() => {
+              setStudyMenuOpen(false);
+              setTabMenuTargetId(null);
+              setDrawerPanel((prev) => (prev === 'menu' ? 'none' : 'menu'));
+            }}
+            data-testid={`browser-menu-btn-${tab.id}`}
+            title="Browser Menu & Settings"
+            aria-label="Browser menu and settings"
+            className={`p-1.5 rounded-lg cursor-pointer transition-colors relative ${
+              drawerPanel !== 'none' && drawerPanel !== 'reader'
+                ? 'bg-[var(--theme-accent)] text-white'
                 : 'text-[var(--theme-text-secondary)] hover:bg-[var(--theme-bg-elevated)]'
             }`}
           >
-            <BookOpen className="w-3.5 h-3.5" />
-          </button>
-
-          {/* Offline Web Articles Vault */}
-          <button
-            type="button"
-            onClick={() => setDrawerPanel((prev) => (prev === 'offline' ? 'none' : 'offline'))}
-            data-testid={`browser-offline-btn-${tab.id}`}
-            title={`Offline Web Articles (${offlineArticles.length})`}
-            aria-label="Offline saved articles"
-            className={`inline-flex items-center gap-0.5 px-1.5 py-1.5 rounded-lg cursor-pointer text-[10px] font-mono ${
-              drawerPanel === 'offline'
-                ? 'bg-emerald-500/15 text-emerald-500'
-                : 'text-[var(--theme-text-secondary)] hover:bg-[var(--theme-bg-elevated)]'
-            }`}
-          >
-            <CloudOff className="w-3.5 h-3.5" />
-            {offlineArticles.length > 0 && <span>{offlineArticles.length}</span>}
-          </button>
-
-          {/* Desktop / Mobile Site Mode (Desktop Default) */}
-          <button
-            type="button"
-            onClick={handleToggleDesktopMode}
-            title={
-              activeInnerTab.desktopMode
-                ? 'Desktop Site ON (default) — tap for Mobile Site'
-                : 'Mobile Site ON — tap for Desktop Site'
-            }
-            aria-label="Toggle desktop site"
-            data-testid={`browser-desktop-toggle-${tab.id}`}
-            data-desktop={activeInnerTab.desktopMode ? 'true' : 'false'}
-            className={`p-1.5 rounded-lg cursor-pointer ${
-              activeInnerTab.desktopMode
-                ? 'bg-[var(--theme-accent)]/15 text-[var(--theme-accent)]'
-                : 'text-[var(--theme-text-secondary)] hover:bg-[var(--theme-bg-elevated)]'
-            }`}
-          >
-            {activeInnerTab.desktopMode ? (
-              <Monitor className="w-3.5 h-3.5" />
-            ) : (
-              <Smartphone className="w-3.5 h-3.5" />
-            )}
-          </button>
-
-          {/* Saved Tab Groups (Reusable Study Sessions) */}
-          <button
-            type="button"
-            onClick={() =>
-              setDrawerPanel((prev) => (prev === 'tabgroups' ? 'none' : 'tabgroups'))
-            }
-            data-testid={`browser-tabgroups-btn-${tab.id}`}
-            title={`Saved Study Tab Groups (${tabGroups.length})`}
-            aria-label="Saved browser tab groups"
-            className={`inline-flex items-center gap-0.5 px-1.5 py-1.5 rounded-lg cursor-pointer text-[10px] font-mono ${
-              drawerPanel === 'tabgroups'
-                ? 'bg-violet-500/15 text-violet-500'
-                : 'text-[var(--theme-text-secondary)] hover:bg-[var(--theme-bg-elevated)]'
-            }`}
-          >
-            <Layers className="w-3.5 h-3.5" />
-            {tabGroups.length > 0 && <span>{tabGroups.length}</span>}
-          </button>
-
-          {/* Downloads Vault */}
-          <button
-            type="button"
-            onClick={() =>
-              setDrawerPanel((prev) => (prev === 'downloads' ? 'none' : 'downloads'))
-            }
-            data-testid={`browser-downloads-btn-${tab.id}`}
-            title={`Downloads Vault (${downloads.length})`}
-            aria-label="Browser downloads vault"
-            className={`inline-flex items-center gap-0.5 px-1.5 py-1.5 rounded-lg cursor-pointer text-[10px] font-mono ${
-              drawerPanel === 'downloads'
-                ? 'bg-sky-500/15 text-sky-500'
-                : 'text-[var(--theme-text-secondary)] hover:bg-[var(--theme-bg-elevated)]'
-            }`}
-          >
-            <Download className="w-3.5 h-3.5" />
-            {downloads.length > 0 && <span>{downloads.length}</span>}
-          </button>
-
-          {/* Find in Page */}
-          <button
-            type="button"
-            onClick={handleToggleFind}
-            disabled={isHomePage}
-            title="Find in page"
-            aria-label="Find in page"
-            data-testid={`browser-find-btn-${tab.id}`}
-            className={`p-1.5 rounded-lg cursor-pointer disabled:opacity-35 ${
-              findOpen
-                ? 'bg-[var(--theme-accent)]/15 text-[var(--theme-accent)]'
-                : 'text-[var(--theme-text-secondary)] hover:bg-[var(--theme-bg-elevated)]'
-            }`}
-          >
-            <Search className="w-3.5 h-3.5" />
-          </button>
-
-          {/* Compact Text Zoom Controls */}
-          <div className="hidden lg:inline-flex items-center rounded-lg border border-[var(--theme-border)] bg-[var(--theme-bg-elevated)]/70">
-            <button
-              type="button"
-              onClick={() => handleAdjustZoom(-0.1)}
-              disabled={isHomePage || activeInnerTab.zoom <= 0.6}
-              title="Zoom out"
-              aria-label="Browser zoom out"
-              className="p-1 text-[var(--theme-text-secondary)] hover:text-[var(--theme-text-primary)] disabled:opacity-35 cursor-pointer"
-            >
-              <ZoomOut className="w-3 h-3" />
-            </button>
-            <span className="text-[10px] font-mono px-1 text-[var(--theme-text-muted)]">
-              {zoomPercent}%
-            </span>
-            <button
-              type="button"
-              onClick={() => handleAdjustZoom(0.1)}
-              disabled={isHomePage || activeInnerTab.zoom >= 2.0}
-              title="Zoom in"
-              aria-label="Browser zoom in"
-              className="p-1 text-[var(--theme-text-secondary)] hover:text-[var(--theme-text-primary)] disabled:opacity-35 cursor-pointer"
-            >
-              <ZoomIn className="w-3 h-3" />
-            </button>
-          </div>
-
-          <button
-            type="button"
-            onClick={() => void handleCopyUrl()}
-            disabled={isHomePage}
-            title="Copy page link"
-            aria-label="Copy page link"
-            data-testid={`browser-copy-url-${tab.id}`}
-            className="p-1.5 rounded-lg text-[var(--theme-text-secondary)] hover:bg-[var(--theme-bg-elevated)] disabled:opacity-35 cursor-pointer"
-          >
-            {copiedUrl ? (
-              <Check className="w-3.5 h-3.5 text-emerald-500" />
-            ) : (
-              <Copy className="w-3.5 h-3.5" />
-            )}
-          </button>
-
-          <button
-            type="button"
-            onClick={() =>
-              setDrawerPanel((prev) => (prev === 'bookmarks' ? 'none' : 'bookmarks'))
-            }
-            title="Bookmarks"
-            aria-label="Browser bookmarks"
-            data-testid={`browser-bookmarks-btn-${tab.id}`}
-            className={`p-1.5 rounded-lg cursor-pointer ${
-              drawerPanel === 'bookmarks'
-                ? 'bg-[var(--theme-accent)]/15 text-[var(--theme-accent)]'
-                : 'text-[var(--theme-text-secondary)] hover:bg-[var(--theme-bg-elevated)]'
-            }`}
-          >
-            <Bookmark className="w-3.5 h-3.5" />
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setDrawerPanel((prev) => (prev === 'history' ? 'none' : 'history'))}
-            title="Browsing History (deletable)"
-            aria-label="Browsing history"
-            data-testid={`browser-history-btn-${tab.id}`}
-            className={`p-1.5 rounded-lg cursor-pointer ${
-              drawerPanel === 'history'
-                ? 'bg-[var(--theme-accent)]/15 text-[var(--theme-accent)]'
-                : 'text-[var(--theme-text-secondary)] hover:bg-[var(--theme-bg-elevated)]'
-            }`}
-          >
-            <History className="w-3.5 h-3.5" />
-          </button>
-
-          <button
-            type="button"
-            onClick={handleClipToNote}
-            disabled={isHomePage}
-            title="Save page link to Canvas Note"
-            aria-label="Clip link to note"
-            className="p-1.5 rounded-lg text-[var(--theme-text-secondary)] hover:bg-[var(--theme-bg-elevated)] disabled:opacity-35 cursor-pointer"
-          >
-            <FilePlus2 className="w-3.5 h-3.5" />
-          </button>
-
-          <button
-            type="button"
-            onClick={() => void handleQuickSendPageToStudio()}
-            disabled={isHomePage}
-            title="Send page to Study Studio (Quiz / Flashcards / Mind Map)"
-            aria-label="Send page to Study Studio"
-            className="p-1.5 rounded-lg text-indigo-500 hover:bg-indigo-500/10 disabled:opacity-35 cursor-pointer"
-          >
-            <Sparkles className="w-3.5 h-3.5" />
-          </button>
-
-          <button
-            type="button"
-            onClick={() => handleOpenExternalUrl(effectiveUrl)}
-            disabled={isHomePage}
-            title="Open in External Browser"
-            aria-label="Open in external browser"
-            className="p-1.5 rounded-lg text-[var(--theme-text-secondary)] hover:bg-[var(--theme-bg-elevated)] disabled:opacity-35 cursor-pointer"
-          >
-            <ExternalLink className="w-3.5 h-3.5" />
+            <MoreVertical className="w-4 h-4" />
           </button>
         </div>
       </div>
+
+      {/* Quick Study Actions Strip (Revealed on Study Button Tap) */}
+      {studyMenuOpen && (
+        <div
+          data-testid={`browser-study-menu-panel-${tab.id}`}
+          className="px-3 py-2 border-b border-[var(--theme-border)] bg-[var(--theme-bg-elevated)] flex flex-wrap items-center justify-between gap-2 shrink-0 z-20"
+        >
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              disabled={isHomePage}
+              onClick={() => void handleOpenReaderMode()}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-[var(--theme-border)] bg-[var(--theme-bg-surface)] hover:border-[var(--theme-accent)] disabled:opacity-40 text-xs font-semibold cursor-pointer"
+            >
+              <BookOpen className="w-3.5 h-3.5 text-[var(--theme-accent)]" />
+              Reader Mode
+            </button>
+            <button
+              type="button"
+              disabled={isHomePage}
+              onClick={() => void handleTriggerSaveCurrentOffline()}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-[var(--theme-border)] bg-[var(--theme-bg-surface)] hover:border-emerald-500 disabled:opacity-40 text-xs font-semibold cursor-pointer"
+            >
+              <CloudOff className="w-3.5 h-3.5 text-emerald-500" />
+              Save Offline
+            </button>
+            <button
+              type="button"
+              disabled={isHomePage}
+              onClick={() => void handleQuickSavePageToNote()}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-[var(--theme-border)] bg-[var(--theme-bg-surface)] hover:border-[var(--theme-accent)] disabled:opacity-40 text-xs font-semibold cursor-pointer"
+            >
+              <FilePlus2 className="w-3.5 h-3.5 text-sky-500" />
+              Save to Note
+            </button>
+            <button
+              type="button"
+              disabled={isHomePage}
+              onClick={handleClipToNote}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-[var(--theme-border)] bg-[var(--theme-bg-surface)] hover:border-[var(--theme-accent)] disabled:opacity-40 text-xs font-semibold cursor-pointer"
+            >
+              <Link2 className="w-3.5 h-3.5 text-amber-500" />
+              Clip Link
+            </button>
+            <button
+              type="button"
+              disabled={isHomePage}
+              onClick={() => void handleQuickSendPageToStudio()}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-40 text-white text-xs font-semibold cursor-pointer"
+            >
+              <Sparkles className="w-3.5 h-3.5" />
+              Send to Study Studio
+            </button>
+          </div>
+          <button
+            type="button"
+            onClick={() => setStudyMenuOpen(false)}
+            aria-label="Close study tools"
+            className="p-1 rounded-lg text-[var(--theme-text-muted)] hover:bg-[var(--theme-bg-surface)] cursor-pointer"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
 
       {/* Optional Find-in-Page Bar */}
       {findOpen && !isHomePage && (
@@ -1523,6 +1789,66 @@ export function CanvasDedicatedBrowserPane({
         </div>
       )}
 
+      {/* Long-Press Link Context Action Bar (Native Android) */}
+      {contextLinkUrl && (
+        <div
+          data-testid={`browser-context-link-bar-${tab.id}`}
+          className="px-3 py-2 border-b border-[var(--theme-border)] bg-[var(--theme-bg-elevated)] flex flex-wrap items-center justify-between gap-2 shrink-0"
+        >
+          <span className="text-[11px] font-mono text-[var(--theme-text-muted)] truncate max-w-[240px]">
+            {contextLinkUrl}
+          </span>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => {
+                const target = contextLinkUrl;
+                setContextLinkUrl(null);
+                openUrlInNewInnerTab(target);
+              }}
+              className="px-2.5 py-1 rounded-lg bg-[var(--theme-accent)] text-white text-[11px] font-semibold cursor-pointer"
+            >
+              Open in New Tab
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                const target = contextLinkUrl;
+                setContextLinkUrl(null);
+                void handleCopyUrl(target);
+              }}
+              className="px-2.5 py-1 rounded-lg border border-[var(--theme-border)] bg-[var(--theme-bg-surface)] text-[11px] font-semibold cursor-pointer"
+            >
+              Copy Link
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                const target = contextLinkUrl;
+                setContextLinkUrl(null);
+                setDownloads((prev) => {
+                  const next = recordBrowserDownloadList(prev, { url: target });
+                  writeBrowserDownloads(next);
+                  return next;
+                });
+                showToast('Pinned link to Downloads Vault', 'success');
+              }}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-[var(--theme-border)] bg-[var(--theme-bg-surface)] text-[11px] font-semibold cursor-pointer"
+            >
+              <Download className="w-3 h-3" /> Vault
+            </button>
+            <button
+              type="button"
+              onClick={() => setContextLinkUrl(null)}
+              aria-label="Dismiss link menu"
+              className="p-1 rounded text-[var(--theme-text-muted)] hover:text-[var(--theme-text-primary)] cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Subtle loading progress bar */}
       <div className="h-[2px] w-full bg-transparent overflow-hidden shrink-0">
         {isLoading && (
@@ -1533,12 +1859,35 @@ export function CanvasDedicatedBrowserPane({
         )}
       </div>
 
-      {/* Main Content Area: Smart Drawers / Reader / Speed Dial Home / Live Web Viewport */}
+      {/* Main Content Area: Browser Menu/Drawers / Reader / Speed Dial Home / Live Web Viewport */}
       {drawerPanel !== 'none' ? (
         <CanvasBrowserDrawers
           tabId={tab.id}
           drawerPanel={drawerPanel}
+          onSelectPanel={setDrawerPanel}
           onClose={() => setDrawerPanel('none')}
+          isHomePage={isHomePage}
+          effectiveUrl={effectiveUrl}
+          desktopMode={activeInnerTab.desktopMode}
+          onToggleDesktopMode={handleToggleDesktopMode}
+          adBlockEnabled={adBlockEnabled}
+          blockedCount={blockedCount}
+          onToggleAdBlock={handleToggleAdBlock}
+          zoomPercent={zoomPercent}
+          canZoomOut={activeInnerTab.zoom > 0.6}
+          canZoomIn={activeInnerTab.zoom < 2.0}
+          onAdjustZoom={handleAdjustZoom}
+          searchEngine={searchEngine}
+          onChangeSearchEngine={(eng) => {
+            setSearchEngine(eng);
+            writePreferredSearchEngine(eng);
+          }}
+          copiedUrl={copiedUrl}
+          onCopyUrl={() => void handleCopyUrl()}
+          onToggleFind={handleToggleFind}
+          onGoHome={handleGoHome}
+          onOpenExternalCurrent={() => handleOpenExternalUrl(effectiveUrl)}
+          onClearCookiesAndData={() => void handleClearCookiesAndData()}
           bookmarks={bookmarks}
           onNavigateUrl={navigateActiveTabToInput}
           onOpenNewTab={openUrlInNewInnerTab}

@@ -22,8 +22,10 @@ import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
+import android.webkit.WebStorage;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+import android.widget.Button;
 import android.widget.FrameLayout;
 
 import com.getcapacitor.JSObject;
@@ -115,6 +117,10 @@ public class BeliverBrowserPlugin extends Plugin {
     private final LinkedHashMap<String, BrowserSession> sessions = new LinkedHashMap<>();
     private FrameLayout overlayContainer;
     private volatile boolean adBlockEnabled = true;
+    private View customVideoView;
+    private WebChromeClient.CustomViewCallback customVideoCallback;
+    private FrameLayout activePopupHost;
+    private WebView activePopupWebView;
 
     private static boolean isSafeHttpUrl(String rawUrl) {
         if (rawUrl == null) return false;
@@ -213,8 +219,12 @@ public class BeliverBrowserPlugin extends Plugin {
             cookieManager.setAcceptThirdPartyCookies(webView, true);
         }
 
-        String defaultUa = settings.getUserAgentString();
-        BrowserSession session = new BrowserSession(tabId, webView, defaultUa != null ? defaultUa : "");
+        String rawDefaultUa = settings.getUserAgentString();
+        // Strip "; wv" marker from mobile UA so Google & modern OAuth sites work reliably in Mobile mode too
+        String cleanMobileUa = rawDefaultUa != null
+                ? rawDefaultUa.replace("; wv)", ")").replace("; wv", "")
+                : DESKTOP_USER_AGENT;
+        BrowserSession session = new BrowserSession(tabId, webView, cleanMobileUa);
         // Desktop site mode is enabled by default for optimal study layout
         session.desktopMode = true;
         settings.setUserAgentString(DESKTOP_USER_AGENT);
@@ -280,6 +290,13 @@ public class BeliverBrowserPlugin extends Plugin {
                 if (title != null && !title.trim().isEmpty()) {
                     session.currentTitle = title.trim();
                 }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                    try {
+                        CookieManager.getInstance().flush();
+                    } catch (Exception ignored) {
+                        // Ignore cookie flush errors
+                    }
+                }
                 emitBrowserState(session, false, 100, null);
             }
 
@@ -293,6 +310,23 @@ public class BeliverBrowserPlugin extends Plugin {
                     emitBrowserState(session, false, 100, desc);
                 }
             }
+        });
+
+        webView.setOnLongClickListener(v -> {
+            WebView.HitTestResult hit = webView.getHitTestResult();
+            if (hit == null) return false;
+            int type = hit.getType();
+            if (type == WebView.HitTestResult.SRC_ANCHOR_TYPE || type == WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE) {
+                String href = hit.getExtra();
+                if (isSafeHttpUrl(href)) {
+                    JSObject ev = new JSObject();
+                    ev.put("tabId", tabId);
+                    ev.put("url", href);
+                    notifyListeners("browserContextLink", ev);
+                    return true;
+                }
+            }
+            return false;
         });
 
         webView.setWebChromeClient(new WebChromeClient() {
@@ -312,27 +346,150 @@ public class BeliverBrowserPlugin extends Plugin {
             }
 
             @Override
+            public void onShowCustomView(View view, CustomViewCallback callback) {
+                if (customVideoView != null) {
+                    hideCustomVideoView();
+                }
+                FrameLayout root = ensureOverlayContainer();
+                if (root == null || view == null) {
+                    if (callback != null) callback.onCustomViewHidden();
+                    return;
+                }
+                customVideoView = view;
+                customVideoCallback = callback;
+                view.setBackgroundColor(Color.BLACK);
+                FrameLayout.LayoutParams fullLp = new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT
+                );
+                root.addView(view, fullLp);
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                    view.setElevation(200f);
+                }
+            }
+
+            @Override
+            public void onHideCustomView() {
+                hideCustomVideoView();
+            }
+
+            @Override
             public boolean onCreateWindow(WebView view, boolean isDialog, boolean isUserGesture, Message resultMsg) {
                 WebView.HitTestResult hit = view.getHitTestResult();
                 String extra = hit != null ? hit.getExtra() : null;
-                if (isSafeHttpUrl(extra)) {
-                    view.loadUrl(extra);
+                // Standard target="_blank" link -> emit to BELIVER to open in a real new inner browser tab
+                if (!isDialog && isSafeHttpUrl(extra)) {
+                    JSObject ev = new JSObject();
+                    ev.put("tabId", tabId);
+                    ev.put("url", extra);
+                    notifyListeners("browserNewTab", ev);
                     return false;
                 }
-                WebView tempView = new WebView(activity);
-                tempView.setWebViewClient(new WebViewClient() {
+
+                // Popup / OAuth window (e.g. "Continue with Google") -> host in temporary popup WebView
+                dismissPopupWebView();
+                FrameLayout root = ensureOverlayContainer();
+                if (root == null) return false;
+
+                FrameLayout popupHost = new FrameLayout(activity);
+                popupHost.setBackgroundColor(Color.parseColor("#CC0F172A"));
+                popupHost.setClickable(true);
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                    popupHost.setElevation(180f);
+                }
+
+                DisplayMetrics dm = activity.getResources().getDisplayMetrics();
+                float density = dm != null ? dm.density : 2f;
+                int marginPx = Math.round(14 * density);
+                int topBarH = Math.round(42 * density);
+
+                WebView popupView = new WebView(activity);
+                WebSettings ps = popupView.getSettings();
+                ps.setJavaScriptEnabled(true);
+                ps.setDomStorageEnabled(true);
+                ps.setDatabaseEnabled(true);
+                ps.setSupportZoom(true);
+                ps.setAllowFileAccess(false);
+                ps.setAllowContentAccess(false);
+                ps.setUserAgentString(session.desktopMode ? DESKTOP_USER_AGENT : session.defaultUserAgent);
+
+                CookieManager cm = CookieManager.getInstance();
+                cm.setAcceptCookie(true);
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                    cm.setAcceptThirdPartyCookies(popupView, true);
+                }
+
+                popupView.setWebViewClient(new WebViewClient() {
                     @Override
                     public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest req) {
                         String target = req != null && req.getUrl() != null ? req.getUrl().toString() : null;
-                        if (isSafeHttpUrl(target)) {
-                            view.loadUrl(target);
+                        if (!isSafeHttpUrl(target)) return true;
+                        // If a non-dialog script-opened link is not an OAuth flow, hand off to a new tab cleanly
+                        if (!isDialog && target != null && !target.contains("accounts.google.") && !target.contains("oauth") && !target.contains("login") && !target.contains("signin") && !target.contains("auth")) {
+                            JSObject ev = new JSObject();
+                            ev.put("tabId", tabId);
+                            ev.put("url", target);
+                            notifyListeners("browserNewTab", ev);
+                            dismissPopupWebView();
+                            return true;
                         }
-                        v.destroy();
-                        return true;
+                        return false;
+                    }
+
+                    @Override
+                    public void onPageFinished(WebView v, String finishedUrl) {
+                        super.onPageFinished(v, finishedUrl);
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                            try {
+                                CookieManager.getInstance().flush();
+                            } catch (Exception ignored) {
+                                // ignore
+                            }
+                        }
                     }
                 });
+
+                popupView.setWebChromeClient(new WebChromeClient() {
+                    @Override
+                    public void onCloseWindow(WebView window) {
+                        dismissPopupWebView();
+                    }
+                });
+
+                Button closeBtn = new Button(activity);
+                closeBtn.setText("Close Window");
+                closeBtn.setAllCaps(false);
+                closeBtn.setTextColor(Color.WHITE);
+                closeBtn.setBackgroundColor(Color.parseColor("#334155"));
+                closeBtn.setOnClickListener(v -> dismissPopupWebView());
+                FrameLayout.LayoutParams btnLp = new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        topBarH
+                );
+                btnLp.gravity = Gravity.TOP | Gravity.END;
+                btnLp.topMargin = marginPx;
+                btnLp.rightMargin = marginPx;
+                popupHost.addView(closeBtn, btnLp);
+
+                FrameLayout.LayoutParams webLp = new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT
+                );
+                webLp.leftMargin = marginPx;
+                webLp.rightMargin = marginPx;
+                webLp.topMargin = marginPx + topBarH + Math.round(6 * density);
+                webLp.bottomMargin = marginPx;
+                popupHost.addView(popupView, webLp);
+
+                root.addView(popupHost, new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT
+                ));
+                activePopupHost = popupHost;
+                activePopupWebView = popupView;
+
                 WebView.WebViewTransport transport = (WebView.WebViewTransport) resultMsg.obj;
-                transport.setWebView(tempView);
+                transport.setWebView(popupView);
                 resultMsg.sendToTarget();
                 return true;
             }
@@ -403,6 +560,38 @@ public class BeliverBrowserPlugin extends Plugin {
         if (candidate != null) {
             destroySession(candidate.tabId);
         }
+    }
+
+    private void hideCustomVideoView() {
+        try {
+            if (customVideoView != null && customVideoView.getParent() instanceof ViewGroup) {
+                ((ViewGroup) customVideoView.getParent()).removeView(customVideoView);
+            }
+            if (customVideoCallback != null) {
+                customVideoCallback.onCustomViewHidden();
+            }
+        } catch (Exception ignored) {
+            // Ignore
+        }
+        customVideoView = null;
+        customVideoCallback = null;
+    }
+
+    private void dismissPopupWebView() {
+        try {
+            if (activePopupWebView != null) {
+                activePopupWebView.stopLoading();
+                activePopupWebView.loadUrl("about:blank");
+                activePopupWebView.destroy();
+            }
+            if (activePopupHost != null && activePopupHost.getParent() instanceof ViewGroup) {
+                ((ViewGroup) activePopupHost.getParent()).removeView(activePopupHost);
+            }
+        } catch (Exception ignored) {
+            // Ignore
+        }
+        activePopupWebView = null;
+        activePopupHost = null;
     }
 
     private void destroySession(String tabId) {
@@ -771,6 +960,29 @@ public class BeliverBrowserPlugin extends Plugin {
     }
 
     @PluginMethod
+    public void clearCookiesAndData(PluginCall call) {
+        getActivity().runOnUiThread(() -> {
+            try {
+                CookieManager cm = CookieManager.getInstance();
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                    cm.removeAllCookies(null);
+                    cm.flush();
+                } else {
+                    cm.removeAllCookie();
+                }
+                WebStorage.getInstance().deleteAllData();
+                for (BrowserSession session : sessions.values()) {
+                    session.webView.clearCache(true);
+                    session.webView.clearFormData();
+                }
+            } catch (Exception ignored) {
+                // Ignore clear errors
+            }
+            call.resolve();
+        });
+    }
+
+    @PluginMethod
     public void findInPage(PluginCall call) {
         final String tabId = call.getString("tabId", "");
         final String query = call.getString("query", "");
@@ -872,6 +1084,24 @@ public class BeliverBrowserPlugin extends Plugin {
     @PluginMethod
     public void handleHardwareBack(PluginCall call) {
         getActivity().runOnUiThread(() -> {
+            if (customVideoView != null) {
+                hideCustomVideoView();
+                JSObject ret = new JSObject();
+                ret.put("handled", true);
+                call.resolve(ret);
+                return;
+            }
+            if (activePopupWebView != null) {
+                if (activePopupWebView.canGoBack()) {
+                    activePopupWebView.goBack();
+                } else {
+                    dismissPopupWebView();
+                }
+                JSObject ret = new JSObject();
+                ret.put("handled", true);
+                call.resolve(ret);
+                return;
+            }
             BrowserSession active = null;
             for (BrowserSession session : sessions.values()) {
                 if (session.visible && session.webView.getVisibility() == View.VISIBLE && session.webView.canGoBack()) {
@@ -916,6 +1146,13 @@ public class BeliverBrowserPlugin extends Plugin {
         Activity activity = getActivity();
         if (activity != null) {
             activity.runOnUiThread(() -> {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                    try {
+                        CookieManager.getInstance().flush();
+                    } catch (Exception ignored) {
+                        // Ignore
+                    }
+                }
                 for (BrowserSession session : sessions.values()) {
                     session.webView.onPause();
                 }
@@ -943,6 +1180,8 @@ public class BeliverBrowserPlugin extends Plugin {
         Activity activity = getActivity();
         if (activity != null) {
             activity.runOnUiThread(() -> {
+                hideCustomVideoView();
+                dismissPopupWebView();
                 Iterator<Map.Entry<String, BrowserSession>> it = sessions.entrySet().iterator();
                 while (it.hasNext()) {
                     Map.Entry<String, BrowserSession> entry = it.next();

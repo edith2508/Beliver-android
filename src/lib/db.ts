@@ -1,4 +1,4 @@
-import { createSeedDataset } from './seedData';
+import { createEmptyStudyState } from './seedData';
 import { migrateCanvasWorkspaceV2ToV3 } from './canvasFluidEngine';
 import { normalizeCanvasWorkspace } from './canvasWindowManager';
 import { WriteCoalescer } from './perfEngine';
@@ -280,14 +280,23 @@ export async function deleteStoreItem(storeName: Exclude<StoreName, 'meta'>, key
   });
 }
 
+const LEGACY_DEMO_SUBJECT_IDS = new Set(['sub1', 'sub2', 'sub3', 'sub4']);
+const LEGACY_DEMO_TOPIC_IDS = new Set(['acc1', 'acc2', 'acc3', 'law1', 'law2', 'tax1', 'tax2', 'aud1']);
+const LEGACY_DEMO_NOTE_IDS = new Set(['note-as21', 'note-sec54']);
+const LEGACY_DEMO_A4_NOTE_IDS = new Set(['note-as21']);
+const LEGACY_DEMO_RESOURCE_IDS = new Set(['res-yt-as21', 'res-pdf-as21', 'res-web-icai']);
+const LEGACY_DEMO_FLASHCARD_IDS = new Set(['fc-acc1']);
+const LEGACY_DEMO_MCQ_IDS = new Set(['mcq-acc1']);
+const LEGACY_DEMO_QUEST_IDS = new Set(['quest-seed-as21', 'quest-seed-sec54']);
+
 export async function loadFullStudyState(): Promise<FullStudyState> {
   try {
     const db = await openDB();
     const initialized = await getMeta<boolean>(db, 'initialized');
     if (!initialized) {
-      const seed = createSeedDataset();
-      await writeFullStudyState(seed);
-      return seed;
+      const fresh = createEmptyStudyState();
+      await writeFullStudyState(fresh);
+      return fresh;
     }
 
     const [
@@ -301,6 +310,7 @@ export async function loadFullStudyState(): Promise<FullStudyState> {
       scheduleConfig,
       canvasWorkspace,
       preferences,
+      demoPurgedV14,
     ] = await Promise.all([
       getAllFromStore<Subject>(db, 'subjects'),
       getAllFromStore<SyllabusTopic>(db, 'topics'),
@@ -312,26 +322,136 @@ export async function loadFullStudyState(): Promise<FullStudyState> {
       getMeta<RevisionScheduleConfig>(db, 'scheduleConfig'),
       getMeta<CanvasWorkspaceState>(db, 'canvasWorkspace'),
       getMeta<AppPreferences>(db, 'preferences'),
+      getMeta<boolean>(db, 'demoDataPurged_v14'),
     ]);
 
-    const seed = createSeedDataset();
+    const fallback = createEmptyStudyState();
+    let nextSubjects = subjects;
+    let nextTopics = topics;
+    let nextResources = resources;
+    let nextNotes = notes;
+    let nextA4Sheets = a4Sheets;
+    let nextFlashcards = flashcards;
+    let nextMcqs = mcqs;
+    let nextScheduleConfig: RevisionScheduleConfig = {
+      ...fallback.scheduleConfig,
+      ...(scheduleConfig || {}),
+    };
+    let nextCanvasWorkspace: CanvasWorkspaceState = migrateCanvasWorkspaceV2ToV3(
+      normalizeCanvasWorkspace(canvasWorkspace || fallback.canvasWorkspace)
+    );
+    let nextPreferences: AppPreferences = normalizePreferences(preferences, fallback.preferences);
+
+    if (!demoPurgedV14) {
+      const hadDemoItems =
+        nextSubjects.some((s) => LEGACY_DEMO_SUBJECT_IDS.has(s.id)) ||
+        nextTopics.some((t) => LEGACY_DEMO_TOPIC_IDS.has(t.id)) ||
+        nextNotes.some((n) => LEGACY_DEMO_NOTE_IDS.has(n.id)) ||
+        nextResources.some((r) => LEGACY_DEMO_RESOURCE_IDS.has(r.id)) ||
+        nextFlashcards.some((f) => LEGACY_DEMO_FLASHCARD_IDS.has(f.id)) ||
+        nextMcqs.some((m) => LEGACY_DEMO_MCQ_IDS.has(m.id)) ||
+        (nextCanvasWorkspace.customQuests || []).some((q) => LEGACY_DEMO_QUEST_IDS.has(q.id)) ||
+        (nextCanvasWorkspace.boards || []).some((b) => b.id === 'board-main' && b.name === 'Main Study Desk');
+
+      if (hadDemoItems) {
+        nextSubjects = nextSubjects.filter((s) => !LEGACY_DEMO_SUBJECT_IDS.has(s.id));
+        nextTopics = nextTopics.filter((t) => !LEGACY_DEMO_TOPIC_IDS.has(t.id));
+        nextNotes = nextNotes.filter((n) => !LEGACY_DEMO_NOTE_IDS.has(n.id));
+        nextA4Sheets = nextA4Sheets.filter((a) => !LEGACY_DEMO_A4_NOTE_IDS.has(a.noteId));
+        nextResources = nextResources.filter((r) => !LEGACY_DEMO_RESOURCE_IDS.has(r.id));
+        nextFlashcards = nextFlashcards.filter((f) => !LEGACY_DEMO_FLASHCARD_IDS.has(f.id));
+        nextMcqs = nextMcqs.filter((m) => !LEGACY_DEMO_MCQ_IDS.has(m.id));
+
+        const cleanedSubjectIntervals = { ...(nextScheduleConfig.subjectIntervals || {}) };
+        for (const sid of LEGACY_DEMO_SUBJECT_IDS) {
+          delete cleanedSubjectIntervals[sid];
+        }
+        nextScheduleConfig = {
+          ...nextScheduleConfig,
+          subjectIntervals: cleanedSubjectIntervals,
+          bundles: (nextScheduleConfig.bundles || []).filter((b) => b.id !== 'bundle-core-standards'),
+        };
+
+        const cleanedBoards = (nextCanvasWorkspace.boards || []).filter(
+          (b) => !(b.id === 'board-main' && b.name === 'Main Study Desk')
+        );
+        const cleanedTabs = (nextCanvasWorkspace.tabs || []).filter((tab) => {
+          if (tab.kind === 'note' && LEGACY_DEMO_NOTE_IDS.has(tab.entityId)) return false;
+          if ((tab.kind === 'doc' || tab.kind === 'youtube' || tab.kind === 'web') && LEGACY_DEMO_RESOURCE_IDS.has(tab.entityId)) return false;
+          if (tab.kind === 'flashcard' && LEGACY_DEMO_FLASHCARD_IDS.has(tab.entityId)) return false;
+          if (tab.kind === 'mcq' && LEGACY_DEMO_MCQ_IDS.has(tab.entityId)) return false;
+          if (tab.kind === 'spatial' && tab.entityId === 'board-main' && !cleanedBoards.some((b) => b.id === 'board-main')) {
+            return false;
+          }
+          return true;
+        });
+        const remainingTabIds = new Set(cleanedTabs.map((t) => t.id));
+        nextCanvasWorkspace = normalizeCanvasWorkspace({
+          ...nextCanvasWorkspace,
+          tabs: cleanedTabs,
+          paneTabIds: nextCanvasWorkspace.paneTabIds.map((tid) => (tid && remainingTabIds.has(tid) ? tid : null)) as [
+            string | null,
+            string | null,
+            string | null,
+            string | null,
+          ],
+          boards: cleanedBoards,
+          activeBoardId: cleanedBoards.some((b) => b.id === nextCanvasWorkspace.activeBoardId)
+            ? nextCanvasWorkspace.activeBoardId
+            : cleanedBoards[0]?.id || '',
+          customQuests: (nextCanvasWorkspace.customQuests || []).filter((q) => !LEGACY_DEMO_QUEST_IDS.has(q.id)),
+          activeQuestId:
+            nextCanvasWorkspace.activeQuestId && LEGACY_DEMO_QUEST_IDS.has(nextCanvasWorkspace.activeQuestId)
+              ? null
+              : nextCanvasWorkspace.activeQuestId,
+          recentlyOpened: (nextCanvasWorkspace.recentlyOpened || []).filter((item) => {
+            if (item.kind === 'note' && LEGACY_DEMO_NOTE_IDS.has(item.entityId)) return false;
+            if ((item.kind === 'doc' || item.kind === 'youtube' || item.kind === 'web') && LEGACY_DEMO_RESOURCE_IDS.has(item.entityId)) return false;
+            if (item.kind === 'flashcard' && LEGACY_DEMO_FLASHCARD_IDS.has(item.entityId)) return false;
+            if (item.kind === 'mcq' && LEGACY_DEMO_MCQ_IDS.has(item.entityId)) return false;
+            if (item.kind === 'spatial' && item.entityId === 'board-main') return false;
+            return true;
+          }),
+        });
+
+        if (nextSubjects.length === 0 && nextPreferences.targetExam === 'CA Inter') {
+          nextPreferences = { ...nextPreferences, targetExam: '' };
+        }
+
+        const cleanedState: FullStudyState = {
+          subjects: nextSubjects,
+          topics: nextTopics,
+          resources: nextResources,
+          notes: nextNotes,
+          a4Sheets: nextA4Sheets,
+          flashcards: nextFlashcards,
+          mcqs: nextMcqs,
+          scheduleConfig: nextScheduleConfig,
+          canvasWorkspace: nextCanvasWorkspace,
+          preferences: nextPreferences,
+        };
+        await writeFullStudyState(cleanedState);
+        return cleanedState;
+      } else {
+        await putMeta('demoDataPurged_v14', true);
+      }
+    }
+
     return {
-      subjects: subjects.length ? subjects : seed.subjects,
-      topics,
-      resources,
-      notes,
-      a4Sheets,
-      flashcards,
-      mcqs,
-      scheduleConfig: { ...seed.scheduleConfig, ...(scheduleConfig || {}) },
-      canvasWorkspace: migrateCanvasWorkspaceV2ToV3(
-        normalizeCanvasWorkspace(canvasWorkspace || seed.canvasWorkspace)
-      ),
-      preferences: normalizePreferences(preferences, seed.preferences),
+      subjects: nextSubjects,
+      topics: nextTopics,
+      resources: nextResources,
+      notes: nextNotes,
+      a4Sheets: nextA4Sheets,
+      flashcards: nextFlashcards,
+      mcqs: nextMcqs,
+      scheduleConfig: nextScheduleConfig,
+      canvasWorkspace: nextCanvasWorkspace,
+      preferences: nextPreferences,
     };
   } catch (err) {
-    console.warn('IndexedDB unavailable, falling back to in-memory seed state:', err);
-    return createSeedDataset();
+    console.warn('IndexedDB unavailable, falling back to clean in-memory state:', err);
+    return createEmptyStudyState();
   }
 }
 
@@ -348,6 +468,7 @@ export async function writeFullStudyState(state: FullStudyState): Promise<void> 
     putMeta('canvasWorkspace', state.canvasWorkspace),
     putMeta('preferences', state.preferences),
     putMeta('initialized', true),
+    putMeta('demoDataPurged_v14', true),
   ]);
 }
 

@@ -50,7 +50,7 @@ import {
   normalizeFallbackOrder,
   normalizeGeminiKeys,
 } from '../lib/geminiEngine';
-import { createSeedDataset } from '../lib/seedData';
+import { createEmptyStudyState } from '../lib/seedData';
 import { getNextSubjectColor, SUBJECT_COLOR_ORDER } from '../lib/subjectColors';
 import { isThemeDark, THEME_CATALOG } from '../lib/themeCatalog';
 import { parseCanvasSupportedUrl, parseLaunchpadUrl } from '../lib/urlHelpers';
@@ -687,6 +687,8 @@ interface StudyContextValue {
   switchStudyBoard: (boardId: string) => void;
   renameStudyBoard: (boardId: string, name: string) => void;
   deleteStudyBoard: (boardId: string) => void;
+  removeRecentCanvasItem: (kind: CanvasTabKind, entityId: string) => void;
+  clearRecentCanvasItems: () => void;
   setBoardViewport: (viewport: CanvasBoardViewport, immediate?: boolean) => void;
   updateBoardCardLayout: (
     tabId: string,
@@ -794,7 +796,7 @@ const StudyContext = createContext<StudyContextValue | null>(null);
 const PomodoroTickContext = createContext<number>(1500);
 
 export function StudyProvider({ children }: { children: React.ReactNode }) {
-  const seed = useRef(createSeedDataset());
+  const seed = useRef(createEmptyStudyState());
   const [loaded, setLoaded] = useState(false);
   const [activeSection, setActiveSectionState] = useState<WorkspaceSection>('brief');
   const [sectionFocusMode, setSectionFocusModeState] = useState(false);
@@ -4560,18 +4562,58 @@ export function StudyProvider({ children }: { children: React.ReactNode }) {
   const deleteStudyBoard = useCallback(
     (boardId: string) => {
       commitCanvas((prev) => {
-        const { boards, activeBoardId } = ensureWorkspaceBoards(prev);
-        if (boards.length <= 1) return prev;
-        const remaining = boards.filter((b) => b.id !== boardId);
+        const currentBoards = Array.isArray(prev.boards) ? prev.boards : [];
+        const remaining = currentBoards.filter((b) => b.id !== boardId);
+        let nextState: CanvasWorkspaceState = prev;
+        const matchingSpatialTabs = prev.tabs.filter(
+          (t) => t.kind === 'spatial' && t.entityId === boardId
+        );
+        for (const st of matchingSpatialTabs) {
+          nextState = closeTabAndUpdateState(nextState, st.id).nextState;
+        }
         return {
-          ...prev,
+          ...nextState,
           boards: remaining,
-          activeBoardId: activeBoardId === boardId ? remaining[0].id : activeBoardId,
+          activeBoardId:
+            nextState.activeBoardId === boardId ? remaining[0]?.id || '' : nextState.activeBoardId,
+          recentlyOpened: (nextState.recentlyOpened || []).filter(
+            (r) => !(r.kind === 'spatial' && r.entityId === boardId)
+          ),
+          favoriteLaunchIds: (nextState.favoriteLaunchIds || []).filter(
+            (fid) => fid !== `spatial:${boardId}`
+          ),
         };
-      });
+      }, true);
+      showToast('Spatial Desk deleted', 'info');
+    },
+    [commitCanvas, showToast]
+  );
+
+  const removeRecentCanvasItem = useCallback(
+    (kind: CanvasTabKind, entityId: string) => {
+      commitCanvas(
+        (prev) => ({
+          ...prev,
+          recentlyOpened: (prev.recentlyOpened || []).filter(
+            (r) => !(r.kind === kind && r.entityId === entityId)
+          ),
+        }),
+        true
+      );
     },
     [commitCanvas]
   );
+
+  const clearRecentCanvasItems = useCallback(() => {
+    commitCanvas(
+      (prev) => ({
+        ...prev,
+        recentlyOpened: [],
+      }),
+      true
+    );
+    showToast('Recent Launchpad history cleared', 'info');
+  }, [commitCanvas, showToast]);
 
   const setBoardViewport = useCallback(
     (viewport: CanvasBoardViewport, immediate = false) => {
@@ -5704,6 +5746,8 @@ export function StudyProvider({ children }: { children: React.ReactNode }) {
       switchStudyBoard,
       renameStudyBoard,
       deleteStudyBoard,
+      removeRecentCanvasItem,
+      clearRecentCanvasItems,
       setBoardViewport,
       updateBoardCardLayout,
       bringBoardCardFront,

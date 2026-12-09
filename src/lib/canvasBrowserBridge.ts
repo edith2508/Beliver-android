@@ -26,6 +26,16 @@ export interface NativeBrowserDownloadEvent {
   started: boolean;
 }
 
+export interface NativeBrowserNewTabEvent {
+  tabId: string;
+  url: string;
+}
+
+export interface NativeBrowserContextLinkEvent {
+  tabId: string;
+  url: string;
+}
+
 export interface ExtractedWebPagePayload {
   ok: boolean;
   title?: string;
@@ -57,6 +67,7 @@ interface BeliverBrowserPluginInterface {
   setAdBlockEnabled(options: { enabled: boolean }): Promise<void>;
   extractPageContent(options: { tabId: string }): Promise<ExtractedWebPagePayload>;
   clearAllHistory(): Promise<void>;
+  clearCookiesAndData(): Promise<void>;
   findInPage(options: { tabId: string; query: string }): Promise<void>;
   findNext(options: { tabId: string; forward: boolean }): Promise<void>;
   hideTab(options: { tabId: string }): Promise<void>;
@@ -73,6 +84,14 @@ interface BeliverBrowserPluginInterface {
   addListener(
     eventName: 'browserDownload',
     listenerFunc: (event: NativeBrowserDownloadEvent) => void
+  ): Promise<PluginListenerHandle>;
+  addListener(
+    eventName: 'browserNewTab',
+    listenerFunc: (event: NativeBrowserNewTabEvent) => void
+  ): Promise<PluginListenerHandle>;
+  addListener(
+    eventName: 'browserContextLink',
+    listenerFunc: (event: NativeBrowserContextLinkEvent) => void
   ): Promise<PluginListenerHandle>;
 }
 
@@ -170,6 +189,16 @@ export async function nativeBrowserExtractPage(
 export function nativeBrowserClearHistory(): void {
   if (!isNativeBrowserAvailable()) return;
   void BeliverBrowser.clearAllHistory().catch(() => {});
+}
+
+export async function nativeBrowserClearCookiesAndData(): Promise<boolean> {
+  if (!isNativeBrowserAvailable()) return false;
+  try {
+    await BeliverBrowser.clearCookiesAndData();
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export function nativeBrowserFindInPage(tabId: string, query: string): void {
@@ -274,3 +303,52 @@ export function subscribeNativeBrowserDownload(
     }
   };
 }
+
+export function subscribeNativeBrowserNewTab(
+  listener: (event: NativeBrowserNewTabEvent) => void
+): () => void {
+  if (!isNativeBrowserAvailable()) return () => {};
+  let handle: PluginListenerHandle | null = null;
+  let disposed = false;
+
+  void BeliverBrowser.addListener('browserNewTab', listener).then((h) => {
+    if (disposed) {
+      void h.remove();
+    } else {
+      handle = h;
+    }
+  });
+
+  return () => {
+    disposed = true;
+    if (handle) {
+      void handle.remove();
+      handle = null;
+    }
+  };
+}
+
+export function subscribeNativeBrowserContextLink(
+  listener: (event: NativeBrowserContextLinkEvent) => void
+): () => void {
+  if (!isNativeBrowserAvailable()) return () => {};
+  let handle: PluginListenerHandle | null = null;
+  let disposed = false;
+
+  void BeliverBrowser.addListener('browserContextLink', listener).then((h) => {
+    if (disposed) {
+      void h.remove();
+    } else {
+      handle = h;
+    }
+  });
+
+  return () => {
+    disposed = true;
+    if (handle) {
+      void handle.remove();
+      handle = null;
+    }
+  };
+}
+

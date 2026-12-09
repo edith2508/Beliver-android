@@ -592,3 +592,97 @@ export function createSeedDataset() {
     preferences,
   };
 }
+
+/**
+ * Clean brand-new workspace with zero demo/sample records.
+ * Used as the default initial state for fresh app launches.
+ */
+export function createEmptyStudyState() {
+  const today = formatLocalDateISO();
+  const scheduleConfig: RevisionScheduleConfig = {
+    globalIntervals: [1, 3, 7, 15, 30],
+    subjectIntervals: {},
+    bundles: [],
+    topicIntervals: {},
+    dailyRevisionCap: 6,
+    dailyStudyHours: 6,
+    offWeekdays: [0],
+    examCutoffDate: '',
+    horizonMode: 'max_count',
+    horizonCount: 5,
+    horizonCustomDate: '',
+  };
+
+  const canvasWorkspace: CanvasWorkspaceState = {
+    tabs: [],
+    paneTabIds: [null, null, null, null],
+    activePaneIndex: 0,
+    layoutMode: 'single',
+    splitRatio: 50,
+    viewMode: 'studio',
+    presentationMode: 'split',
+    splitTree: { id: 'leaf-0', type: 'leaf', tabId: null },
+    activeSplitLeafId: 'leaf-0',
+    supportingTabIds: [],
+    extendedWindows: [],
+    floatingWindows: [],
+    openCanvasVirtual2: false,
+    openCanvasFocusSlot: 0,
+    openCanvasTopRowRatio: 60,
+    canvasV3MigratedAt: Date.now(),
+    activeBoardId: '',
+    boards: [],
+    windowSidebarOpen: false,
+    tabGroupBy: 'none',
+    closedTabs: [],
+    savedWorkspaces: [],
+    recentlyOpened: [],
+    tabViewStates: {},
+    favoriteLaunchIds: [],
+    recentLaunchIds: [],
+    materialLinks: [],
+    syncRules: [],
+    topicQuests: {},
+    layoutHistory: [],
+    layoutFuture: [],
+    customQuests: [],
+    activeQuestId: null,
+  };
+
+  const preferences: AppPreferences = {
+    themeId: 'light',
+    darkMode: false,
+    accentTheme: 'light',
+    targetExam: '',
+    sidebarCollapsed: false,
+    planStartDate: today,
+    targetEndDate: addDaysISO(today, 90),
+    revisionBufferDays: 14,
+    dailyTimeBudget: { lectures: 3.0, revision: 1.5, recall: 1.0, mock: 0.5 },
+    flashcardPersona: 'Strict AIR-1 Ranker Examiner: crisp recall rules, section numbers, and numerical traps.',
+    mcqPersona: 'Official Exam Setter: subtle realistic distractors, statutory provisos, and caselets.',
+    notesPersona: 'Scholar: Clear, authoritative academic synthesis with logical structure, examples, and exam traps.',
+    geminiModel: 'gemini-4-hydrogen',
+    geminiCustomModel: '',
+    geminiKeys: ['', '', '', '', ''],
+    activeGeminiKeyIndex: 0,
+    scratchpadText: '',
+    studyLogDates: {},
+    pomodoroSettings: { workMins: 25, shortMins: 5, longMins: 15 },
+    pomodoroToday: { date: today, sessions: 0, minutes: 0 },
+  };
+
+  return {
+    subjects: [] as Subject[],
+    topics: [] as SyllabusTopic[],
+    scheduleConfig,
+    notes: [] as StudyNote[],
+    a4Sheets: [] as NoteA4SheetRecord[],
+    resources: [] as StudyResource[],
+    flashcards: [] as FlashcardDeck[],
+    mcqs: [] as McqDeck[],
+    canvasWorkspace,
+    preferences,
+  };
+}
+

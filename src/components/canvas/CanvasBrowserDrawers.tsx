@@ -1,30 +1,44 @@
 import React, { useMemo, useState } from 'react';
 import {
+  ArrowLeft,
   Bookmark,
   BookOpen,
+  Check,
   CloudOff,
+  Copy,
   Download,
   ExternalLink,
   FilePlus2,
   FolderOpen,
   History,
+  Home,
   Layers,
   Loader2,
+  Monitor,
   Plus,
   Search,
+  Settings,
+  Shield,
+  ShieldOff,
+  Smartphone,
   Sparkles,
   Trash2,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react';
-import type {
-  BrowserBookmark,
-  BrowserDownloadRecord,
-  BrowserHistoryEntry,
-  BrowserTabGroup,
-  OfflineWebArticle,
+import {
+  BROWSER_SEARCH_ENGINES,
+  type BrowserBookmark,
+  type BrowserDownloadRecord,
+  type BrowserHistoryEntry,
+  type BrowserSearchEngineId,
+  type BrowserTabGroup,
+  type OfflineWebArticle,
 } from '../../lib/canvasBrowserEngine';
 
 export type BrowserDrawerPanel =
   | 'none'
+  | 'menu'
   | 'bookmarks'
   | 'history'
   | 'reader'
@@ -42,7 +56,28 @@ export interface ActiveReaderArticle {
 interface CanvasBrowserDrawersProps {
   tabId: string;
   drawerPanel: Exclude<BrowserDrawerPanel, 'none'>;
+  onSelectPanel: (panel: BrowserDrawerPanel) => void;
   onClose: () => void;
+  // Menu / Settings Controls
+  isHomePage: boolean;
+  effectiveUrl: string;
+  desktopMode: boolean;
+  onToggleDesktopMode: () => void;
+  adBlockEnabled: boolean;
+  blockedCount: number;
+  onToggleAdBlock: () => void;
+  zoomPercent: number;
+  canZoomOut: boolean;
+  canZoomIn: boolean;
+  onAdjustZoom: (delta: number) => void;
+  searchEngine: BrowserSearchEngineId;
+  onChangeSearchEngine: (engine: BrowserSearchEngineId) => void;
+  copiedUrl: boolean;
+  onCopyUrl: () => void;
+  onToggleFind: () => void;
+  onGoHome: () => void;
+  onOpenExternalCurrent: () => void;
+  onClearCookiesAndData: () => void;
   // Bookmarks
   bookmarks: BrowserBookmark[];
   onNavigateUrl: (url: string) => void;
@@ -91,7 +126,27 @@ function formatBytes(bytes?: number): string {
 export function CanvasBrowserDrawers({
   tabId,
   drawerPanel,
+  onSelectPanel,
   onClose,
+  isHomePage,
+  effectiveUrl,
+  desktopMode,
+  onToggleDesktopMode,
+  adBlockEnabled,
+  blockedCount,
+  onToggleAdBlock,
+  zoomPercent,
+  canZoomOut,
+  canZoomIn,
+  onAdjustZoom,
+  searchEngine,
+  onChangeSearchEngine,
+  copiedUrl,
+  onCopyUrl,
+  onToggleFind,
+  onGoHome,
+  onOpenExternalCurrent,
+  onClearCookiesAndData,
   bookmarks,
   onNavigateUrl,
   onOpenNewTab,
@@ -140,6 +195,306 @@ export function CanvasBrowserDrawers({
     );
   }, [offlineArticles, offlineQuery]);
 
+  // Dedicated Browser Menu & Settings Panel
+  if (drawerPanel === 'menu') {
+    return (
+      <div
+        data-testid={`browser-settings-menu-panel-${tabId}`}
+        className="flex-1 overflow-y-auto p-4 bg-[var(--theme-bg-surface)]"
+      >
+        <div className="max-w-xl mx-auto space-y-4">
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-xs font-bold uppercase tracking-wider text-[var(--theme-text-muted)] inline-flex items-center gap-1.5">
+              <Settings className="w-3.5 h-3.5 text-[var(--theme-accent)]" />
+              Browser Menu &amp; Settings
+            </h3>
+            <button
+              type="button"
+              onClick={onClose}
+              className="px-2.5 py-1 rounded-lg border border-[var(--theme-border)] text-xs font-medium hover:bg-[var(--theme-bg-elevated)] cursor-pointer"
+            >
+              Done
+            </button>
+          </div>
+
+          {/* Quick Site Toggles */}
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+            <button
+              type="button"
+              onClick={onToggleDesktopMode}
+              data-testid={`browser-desktop-toggle-${tabId}`}
+              data-desktop={desktopMode ? 'true' : 'false'}
+              className={`flex items-center justify-between gap-2 px-3 py-2.5 rounded-xl border text-left cursor-pointer transition-colors ${
+                desktopMode
+                  ? 'border-[var(--theme-accent)]/50 bg-[var(--theme-accent)]/10 text-[var(--theme-text-primary)]'
+                  : 'border-[var(--theme-border)] bg-[var(--theme-bg-elevated)] text-[var(--theme-text-secondary)]'
+              }`}
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                {desktopMode ? (
+                  <Monitor className="w-4 h-4 text-[var(--theme-accent)] shrink-0" />
+                ) : (
+                  <Smartphone className="w-4 h-4 text-[var(--theme-text-muted)] shrink-0" />
+                )}
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold truncate">
+                    {desktopMode ? 'Desktop Site' : 'Mobile Site'}
+                  </div>
+                  <div className="text-[10px] text-[var(--theme-text-muted)]">Default ON</div>
+                </div>
+              </div>
+              <span
+                className={`text-[10px] font-bold px-1.5 py-0.5 rounded-md shrink-0 ${
+                  desktopMode
+                    ? 'bg-[var(--theme-accent)] text-white'
+                    : 'bg-[var(--theme-bg-surface)] text-[var(--theme-text-muted)]'
+                }`}
+              >
+                {desktopMode ? 'ON' : 'OFF'}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={onToggleAdBlock}
+              data-testid={`browser-adblock-toggle-${tabId}`}
+              data-enabled={adBlockEnabled ? 'true' : 'false'}
+              className={`flex items-center justify-between gap-2 px-3 py-2.5 rounded-xl border text-left cursor-pointer transition-colors ${
+                adBlockEnabled
+                  ? 'border-emerald-500/45 bg-emerald-500/10 text-[var(--theme-text-primary)]'
+                  : 'border-[var(--theme-border)] bg-[var(--theme-bg-elevated)] text-[var(--theme-text-secondary)]'
+              }`}
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                {adBlockEnabled ? (
+                  <Shield className="w-4 h-4 text-emerald-500 shrink-0" />
+                ) : (
+                  <ShieldOff className="w-4 h-4 text-[var(--theme-text-muted)] shrink-0" />
+                )}
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold truncate">Ad Blocker</div>
+                  <div className="text-[10px] text-[var(--theme-text-muted)] truncate">
+                    {adBlockEnabled
+                      ? blockedCount > 0
+                        ? `${blockedCount} blocked`
+                        : 'Optional · Active'
+                      : 'Paused'}
+                  </div>
+                </div>
+              </div>
+              <span
+                className={`text-[10px] font-bold px-1.5 py-0.5 rounded-md shrink-0 ${
+                  adBlockEnabled
+                    ? 'bg-emerald-600 text-white'
+                    : 'bg-[var(--theme-bg-surface)] text-[var(--theme-text-muted)]'
+                }`}
+              >
+                {adBlockEnabled ? 'ON' : 'OFF'}
+              </span>
+            </button>
+
+            <div className="flex items-center justify-between gap-1.5 px-3 py-2.5 rounded-xl border border-[var(--theme-border)] bg-[var(--theme-bg-elevated)]">
+              <span className="text-xs font-semibold text-[var(--theme-text-secondary)]">Zoom</span>
+              <div className="inline-flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => onAdjustZoom(-0.1)}
+                  disabled={isHomePage || !canZoomOut}
+                  aria-label="Browser zoom out"
+                  className="p-1 rounded-md border border-[var(--theme-border)] bg-[var(--theme-bg-surface)] disabled:opacity-35 cursor-pointer"
+                >
+                  <ZoomOut className="w-3.5 h-3.5" />
+                </button>
+                <span className="text-xs font-mono font-bold tabular-nums min-w-[38px] text-center">
+                  {zoomPercent}%
+                </span>
+                <button
+                  type="button"
+                  onClick={() => onAdjustZoom(0.1)}
+                  disabled={isHomePage || !canZoomIn}
+                  aria-label="Browser zoom in"
+                  className="p-1 rounded-md border border-[var(--theme-border)] bg-[var(--theme-bg-surface)] disabled:opacity-35 cursor-pointer"
+                >
+                  <ZoomIn className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {/* Browser Vaults & Page Tools */}
+          <div className="space-y-2">
+            <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--theme-text-muted)]">
+              Library &amp; Page Tools
+            </div>
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+              <button
+                type="button"
+                data-testid={`browser-bookmarks-btn-${tabId}`}
+                onClick={() => onSelectPanel('bookmarks')}
+                className="flex flex-col items-start gap-1 p-2.5 rounded-xl border border-[var(--theme-border)] bg-[var(--theme-bg-elevated)] hover:border-[var(--theme-accent)] text-left cursor-pointer"
+              >
+                <Bookmark className="w-4 h-4 text-amber-500" />
+                <div className="text-xs font-semibold">Bookmarks</div>
+                <div className="text-[10px] text-[var(--theme-text-muted)] tabular-nums">
+                  {bookmarks.length} saved
+                </div>
+              </button>
+
+              <button
+                type="button"
+                data-testid={`browser-history-btn-${tabId}`}
+                onClick={() => onSelectPanel('history')}
+                className="flex flex-col items-start gap-1 p-2.5 rounded-xl border border-[var(--theme-border)] bg-[var(--theme-bg-elevated)] hover:border-[var(--theme-accent)] text-left cursor-pointer"
+              >
+                <History className="w-4 h-4 text-[var(--theme-accent)]" />
+                <div className="text-xs font-semibold">History</div>
+                <div className="text-[10px] text-[var(--theme-text-muted)] tabular-nums">
+                  {historyItems.length} pages
+                </div>
+              </button>
+
+              <button
+                type="button"
+                data-testid={`browser-offline-btn-${tabId}`}
+                onClick={() => onSelectPanel('offline')}
+                className="flex flex-col items-start gap-1 p-2.5 rounded-xl border border-[var(--theme-border)] bg-[var(--theme-bg-elevated)] hover:border-[var(--theme-accent)] text-left cursor-pointer"
+              >
+                <CloudOff className="w-4 h-4 text-emerald-500" />
+                <div className="text-xs font-semibold">Offline Read</div>
+                <div className="text-[10px] text-[var(--theme-text-muted)] tabular-nums">
+                  {offlineArticles.length} articles
+                </div>
+              </button>
+
+              <button
+                type="button"
+                data-testid={`browser-downloads-btn-${tabId}`}
+                onClick={() => onSelectPanel('downloads')}
+                className="flex flex-col items-start gap-1 p-2.5 rounded-xl border border-[var(--theme-border)] bg-[var(--theme-bg-elevated)] hover:border-[var(--theme-accent)] text-left cursor-pointer"
+              >
+                <Download className="w-4 h-4 text-sky-500" />
+                <div className="text-xs font-semibold">Downloads</div>
+                <div className="text-[10px] text-[var(--theme-text-muted)] tabular-nums">
+                  {downloads.length} files
+                </div>
+              </button>
+
+              <button
+                type="button"
+                data-testid={`browser-tabgroups-btn-${tabId}`}
+                onClick={() => onSelectPanel('tabgroups')}
+                className="flex flex-col items-start gap-1 p-2.5 rounded-xl border border-[var(--theme-border)] bg-[var(--theme-bg-elevated)] hover:border-[var(--theme-accent)] text-left cursor-pointer"
+              >
+                <Layers className="w-4 h-4 text-violet-500" />
+                <div className="text-xs font-semibold">Tab Groups</div>
+                <div className="text-[10px] text-[var(--theme-text-muted)] tabular-nums">
+                  {tabGroups.length} sessions
+                </div>
+              </button>
+
+              <button
+                type="button"
+                data-testid={`browser-find-btn-${tabId}`}
+                disabled={isHomePage}
+                onClick={onToggleFind}
+                className="flex flex-col items-start gap-1 p-2.5 rounded-xl border border-[var(--theme-border)] bg-[var(--theme-bg-elevated)] hover:border-[var(--theme-accent)] disabled:opacity-40 text-left cursor-pointer"
+              >
+                <Search className="w-4 h-4 text-[var(--theme-text-secondary)]" />
+                <div className="text-xs font-semibold">Find in Page</div>
+                <div className="text-[10px] text-[var(--theme-text-muted)]">Search text</div>
+              </button>
+
+              <button
+                type="button"
+                data-testid={`browser-copy-url-${tabId}`}
+                disabled={isHomePage}
+                onClick={onCopyUrl}
+                className="flex flex-col items-start gap-1 p-2.5 rounded-xl border border-[var(--theme-border)] bg-[var(--theme-bg-elevated)] hover:border-[var(--theme-accent)] disabled:opacity-40 text-left cursor-pointer"
+              >
+                {copiedUrl ? (
+                  <Check className="w-4 h-4 text-emerald-500" />
+                ) : (
+                  <Copy className="w-4 h-4 text-[var(--theme-text-secondary)]" />
+                )}
+                <div className="text-xs font-semibold">{copiedUrl ? 'Copied' : 'Copy Link'}</div>
+                <div className="text-[10px] text-[var(--theme-text-muted)]">Clipboard</div>
+              </button>
+
+              <button
+                type="button"
+                onClick={onGoHome}
+                className="flex flex-col items-start gap-1 p-2.5 rounded-xl border border-[var(--theme-border)] bg-[var(--theme-bg-elevated)] hover:border-[var(--theme-accent)] text-left cursor-pointer"
+              >
+                <Home className="w-4 h-4 text-[var(--theme-accent)]" />
+                <div className="text-xs font-semibold">Start Page</div>
+                <div className="text-[10px] text-[var(--theme-text-muted)]">Speed Dial</div>
+              </button>
+            </div>
+          </div>
+
+          {/* Settings & Privacy Controls */}
+          <div className="rounded-xl border border-[var(--theme-border)] bg-[var(--theme-bg-elevated)] p-3.5 space-y-3">
+            <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--theme-text-muted)]">
+              Settings &amp; Privacy
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <div className="text-xs font-semibold">Default Search Engine</div>
+                <div className="text-[10.5px] text-[var(--theme-text-muted)]">
+                  Used when typing search queries into the address bar
+                </div>
+              </div>
+              <select
+                aria-label="Default browser search engine"
+                data-testid={`browser-settings-engine-${tabId}`}
+                value={searchEngine}
+                onChange={(e) => onChangeSearchEngine(e.target.value as BrowserSearchEngineId)}
+                className="px-2.5 py-1.5 rounded-lg border border-[var(--theme-border)] bg-[var(--theme-bg-surface)] text-xs font-semibold text-[var(--theme-text-primary)] cursor-pointer focus:outline-none focus:border-[var(--theme-accent)]"
+              >
+                {BROWSER_SEARCH_ENGINES.map((eng) => (
+                  <option key={eng.id} value={eng.id}>
+                    {eng.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="pt-2.5 border-t border-[var(--theme-border)] flex flex-wrap items-center gap-2">
+              {!isHomePage && effectiveUrl && (
+                <button
+                  type="button"
+                  onClick={onOpenExternalCurrent}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[var(--theme-border)] bg-[var(--theme-bg-surface)] hover:border-[var(--theme-accent)] text-xs font-semibold cursor-pointer"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" />
+                  Open in System Chrome
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={onClearAllHistory}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-rose-500/30 bg-rose-500/5 hover:bg-rose-500/15 text-rose-500 text-xs font-semibold cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                Clear History
+              </button>
+              <button
+                type="button"
+                data-testid={`browser-clear-cookies-btn-${tabId}`}
+                onClick={onClearCookiesAndData}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-amber-500/35 bg-amber-500/5 hover:bg-amber-500/15 text-amber-600 dark:text-amber-400 text-xs font-semibold cursor-pointer"
+              >
+                <ShieldOff className="w-3.5 h-3.5" />
+                Clear Cookies &amp; Logins
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   if (drawerPanel === 'bookmarks') {
     return (
       <div
@@ -147,11 +502,21 @@ export function CanvasBrowserDrawers({
         className="flex-1 overflow-y-auto p-4 bg-[var(--theme-bg-surface)]"
       >
         <div className="max-w-xl mx-auto space-y-3">
-          <div className="flex items-center justify-between">
-            <h3 className="text-xs font-bold uppercase tracking-wider text-[var(--theme-text-muted)] inline-flex items-center gap-1.5">
-              <Bookmark className="w-3.5 h-3.5 text-amber-500" />
-              Browser Bookmarks ({bookmarks.length})
-            </h3>
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => onSelectPanel('menu')}
+                className="p-1 rounded-lg border border-[var(--theme-border)] hover:bg-[var(--theme-bg-elevated)] cursor-pointer"
+                title="Back to Browser Menu"
+              >
+                <ArrowLeft className="w-3.5 h-3.5" />
+              </button>
+              <h3 className="text-xs font-bold uppercase tracking-wider text-[var(--theme-text-muted)] inline-flex items-center gap-1.5">
+                <Bookmark className="w-3.5 h-3.5 text-amber-500" />
+                Browser Bookmarks ({bookmarks.length})
+              </h3>
+            </div>
             <button
               type="button"
               onClick={onClose}
@@ -214,10 +579,20 @@ export function CanvasBrowserDrawers({
       >
         <div className="max-w-xl mx-auto space-y-3">
           <div className="flex items-center justify-between gap-2">
-            <h3 className="text-xs font-bold uppercase tracking-wider text-[var(--theme-text-muted)] inline-flex items-center gap-1.5">
-              <History className="w-3.5 h-3.5 text-[var(--theme-accent)]" />
-              Recent Browsing History ({historyItems.length})
-            </h3>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => onSelectPanel('menu')}
+                className="p-1 rounded-lg border border-[var(--theme-border)] hover:bg-[var(--theme-bg-elevated)] cursor-pointer"
+                title="Back to Browser Menu"
+              >
+                <ArrowLeft className="w-3.5 h-3.5" />
+              </button>
+              <h3 className="text-xs font-bold uppercase tracking-wider text-[var(--theme-text-muted)] inline-flex items-center gap-1.5">
+                <History className="w-3.5 h-3.5 text-[var(--theme-accent)]" />
+                Recent Browsing History ({historyItems.length})
+              </h3>
+            </div>
             <div className="flex items-center gap-1.5">
               {historyItems.length > 0 && (
                 <button
@@ -437,10 +812,20 @@ export function CanvasBrowserDrawers({
       >
         <div className="max-w-xl mx-auto space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <h3 className="text-xs font-bold uppercase tracking-wider text-[var(--theme-text-muted)] inline-flex items-center gap-1.5">
-              <CloudOff className="w-3.5 h-3.5 text-emerald-500" />
-              Offline Web Articles ({offlineArticles.length})
-            </h3>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => onSelectPanel('menu')}
+                className="p-1 rounded-lg border border-[var(--theme-border)] hover:bg-[var(--theme-bg-elevated)] cursor-pointer"
+                title="Back to Browser Menu"
+              >
+                <ArrowLeft className="w-3.5 h-3.5" />
+              </button>
+              <h3 className="text-xs font-bold uppercase tracking-wider text-[var(--theme-text-muted)] inline-flex items-center gap-1.5">
+                <CloudOff className="w-3.5 h-3.5 text-emerald-500" />
+                Offline Web Articles ({offlineArticles.length})
+              </h3>
+            </div>
             <div className="flex items-center gap-1.5">
               {canSaveCurrentPageOffline && (
                 <button
@@ -481,7 +866,7 @@ export function CanvasBrowserDrawers({
                 No offline articles saved yet
               </div>
               <p>
-                Open any study webpage and tap <strong>Reader Mode → Save Offline</strong> to read it anytime with zero internet.
+                Open any study webpage and tap <strong>Study → Save Offline</strong> to read it anytime with zero internet.
               </p>
             </div>
           ) : (
@@ -558,10 +943,20 @@ export function CanvasBrowserDrawers({
       >
         <div className="max-w-xl mx-auto space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <h3 className="text-xs font-bold uppercase tracking-wider text-[var(--theme-text-muted)] inline-flex items-center gap-1.5">
-              <Download className="w-3.5 h-3.5 text-sky-500" />
-              Downloads Vault ({downloads.length})
-            </h3>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => onSelectPanel('menu')}
+                className="p-1 rounded-lg border border-[var(--theme-border)] hover:bg-[var(--theme-bg-elevated)] cursor-pointer"
+                title="Back to Browser Menu"
+              >
+                <ArrowLeft className="w-3.5 h-3.5" />
+              </button>
+              <h3 className="text-xs font-bold uppercase tracking-wider text-[var(--theme-text-muted)] inline-flex items-center gap-1.5">
+                <Download className="w-3.5 h-3.5 text-sky-500" />
+                Downloads Vault ({downloads.length})
+              </h3>
+            </div>
             <div className="flex items-center gap-1.5">
               {downloads.length > 0 && (
                 <button
@@ -667,7 +1062,7 @@ export function CanvasBrowserDrawers({
                         onClick={() => onOpenDownloadExternal(rec.url)}
                         className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-[var(--theme-border)] text-[11px] font-semibold hover:bg-[var(--theme-bg-surface)] cursor-pointer"
                       >
-                        <ExternalLink className="w-3 h-3" /> External
+                        <ExternalLink className="w-3 h-3" /> Chrome
                       </button>
                     </div>
                   </div>
@@ -688,10 +1083,20 @@ export function CanvasBrowserDrawers({
     >
       <div className="max-w-xl mx-auto space-y-3">
         <div className="flex items-center justify-between gap-2">
-          <h3 className="text-xs font-bold uppercase tracking-wider text-[var(--theme-text-muted)] inline-flex items-center gap-1.5">
-            <Layers className="w-3.5 h-3.5 text-violet-500" />
-            Saved Study Tab Groups ({tabGroups.length})
-          </h3>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => onSelectPanel('menu')}
+              className="p-1 rounded-lg border border-[var(--theme-border)] hover:bg-[var(--theme-bg-elevated)] cursor-pointer"
+              title="Back to Browser Menu"
+            >
+              <ArrowLeft className="w-3.5 h-3.5" />
+            </button>
+            <h3 className="text-xs font-bold uppercase tracking-wider text-[var(--theme-text-muted)] inline-flex items-center gap-1.5">
+              <Layers className="w-3.5 h-3.5 text-violet-500" />
+              Saved Study Tab Groups ({tabGroups.length})
+            </h3>
+          </div>
           <button
             type="button"
             onClick={onClose}
