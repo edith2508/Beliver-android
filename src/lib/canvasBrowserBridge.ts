@@ -12,6 +12,8 @@ export interface NativeBrowserStateEvent {
   progress: number;
   isSecure: boolean;
   desktopMode: boolean;
+  adBlockEnabled?: boolean;
+  blockedCount?: number;
   error?: string;
 }
 
@@ -19,7 +21,16 @@ export interface NativeBrowserDownloadEvent {
   tabId: string;
   url: string;
   filename: string;
+  mimeType?: string;
+  contentLength?: number;
   started: boolean;
+}
+
+export interface ExtractedWebPagePayload {
+  ok: boolean;
+  title?: string;
+  url?: string;
+  paragraphs?: string[];
 }
 
 interface BeliverBrowserPluginInterface {
@@ -43,6 +54,9 @@ interface BeliverBrowserPluginInterface {
   reload(options: { tabId: string }): Promise<void>;
   stopLoading(options: { tabId: string }): Promise<void>;
   setDesktopMode(options: { tabId: string; enabled: boolean }): Promise<void>;
+  setAdBlockEnabled(options: { enabled: boolean }): Promise<void>;
+  extractPageContent(options: { tabId: string }): Promise<ExtractedWebPagePayload>;
+  clearAllHistory(): Promise<void>;
   findInPage(options: { tabId: string; query: string }): Promise<void>;
   findNext(options: { tabId: string; forward: boolean }): Promise<void>;
   hideTab(options: { tabId: string }): Promise<void>;
@@ -135,6 +149,27 @@ export function nativeBrowserStop(tabId: string): void {
 export function nativeBrowserSetDesktopMode(tabId: string, enabled: boolean): void {
   if (!isNativeBrowserAvailable()) return;
   void BeliverBrowser.setDesktopMode({ tabId, enabled }).catch(() => {});
+}
+
+export function nativeBrowserSetAdBlock(enabled: boolean): void {
+  if (!isNativeBrowserAvailable()) return;
+  void BeliverBrowser.setAdBlockEnabled({ enabled }).catch(() => {});
+}
+
+export async function nativeBrowserExtractPage(
+  tabId: string
+): Promise<ExtractedWebPagePayload> {
+  if (!isNativeBrowserAvailable()) return { ok: false };
+  try {
+    return await BeliverBrowser.extractPageContent({ tabId });
+  } catch {
+    return { ok: false };
+  }
+}
+
+export function nativeBrowserClearHistory(): void {
+  if (!isNativeBrowserAvailable()) return;
+  void BeliverBrowser.clearAllHistory().catch(() => {});
 }
 
 export function nativeBrowserFindInPage(tabId: string, query: string): void {

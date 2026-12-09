@@ -1,6 +1,11 @@
 package com.beliver.studio;
 
+import android.app.Activity;
+import android.app.KeyguardManager;
+import android.content.Context;
+import android.content.Intent;
 import android.graphics.Color;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.view.View;
@@ -16,8 +21,19 @@ import androidx.core.view.WindowInsetsCompat;
 import androidx.core.view.WindowInsetsControllerCompat;
 
 import com.getcapacitor.BridgeActivity;
+import com.getcapacitor.JSObject;
 
 public class MainActivity extends BridgeActivity {
+    public static final int REQ_DEVICE_LOCK = 9411;
+
+    public interface DeviceLockCallback {
+        void onResult(boolean authenticated, String reason);
+    }
+
+    private JSObject pendingSharePayload = null;
+    private String pendingDeepLinkUrl = null;
+    private DeviceLockCallback pendingLockCallback = null;
+
     @Override
     public void onCreate(Bundle savedInstanceState) {
         registerPlugin(BeliverNativePlugin.class);
@@ -64,6 +80,107 @@ public class MainActivity extends BridgeActivity {
             cookieManager.setAcceptCookie(true);
             cookieManager.setAcceptThirdPartyCookies(webView, true);
         }
+
+        captureIncomingIntent(getIntent(), false);
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        captureIncomingIntent(intent, true);
+    }
+
+    private void captureIncomingIntent(Intent intent, boolean notifyNow) {
+        if (intent == null) return;
+        String action = intent.getAction();
+
+        if (Intent.ACTION_SEND.equals(action)) {
+            String sharedText = intent.getStringExtra(Intent.EXTRA_TEXT);
+            String sharedSubject = intent.getStringExtra(Intent.EXTRA_SUBJECT);
+            if (sharedText != null && !sharedText.trim().isEmpty()) {
+                JSObject payload = new JSObject();
+                payload.put("text", sharedText.trim());
+                payload.put("subject", sharedSubject != null ? sharedSubject.trim() : "");
+                payload.put("receivedAt", System.currentTimeMillis());
+                this.pendingSharePayload = payload;
+                if (notifyNow) {
+                    BeliverNativePlugin.dispatchSharedContent(payload);
+                }
+            }
+            return;
+        }
+
+        if (Intent.ACTION_VIEW.equals(action)) {
+            Uri data = intent.getData();
+            if (data != null && "beliver".equalsIgnoreCase(data.getScheme())) {
+                String deepUrl = data.toString();
+                this.pendingDeepLinkUrl = deepUrl;
+                if (notifyNow) {
+                    BeliverNativePlugin.dispatchDeepLink(deepUrl);
+                }
+            }
+        }
+    }
+
+    public JSObject consumePendingSharePayload() {
+        JSObject out = this.pendingSharePayload;
+        this.pendingSharePayload = null;
+        return out;
+    }
+
+    public String consumePendingDeepLinkUrl() {
+        String out = this.pendingDeepLinkUrl;
+        this.pendingDeepLinkUrl = null;
+        return out;
+    }
+
+    public boolean isDeviceLockSecure() {
+        KeyguardManager km = (KeyguardManager) getSystemService(Context.KEYGUARD_SERVICE);
+        if (km == null) return false;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            return km.isDeviceSecure();
+        }
+        return km.isKeyguardSecure();
+    }
+
+    public void requestDeviceAuthentication(String title, String description, DeviceLockCallback callback) {
+        runOnUiThread(() -> {
+            KeyguardManager km = (KeyguardManager) getSystemService(Context.KEYGUARD_SERVICE);
+            if (km == null || !isDeviceLockSecure()) {
+                callback.onResult(false, "no_device_lock");
+                return;
+            }
+            try {
+                @SuppressWarnings("deprecation")
+                Intent authIntent = km.createConfirmDeviceCredentialIntent(
+                        title != null && !title.isEmpty() ? title : "Unlock BELIVER",
+                        description != null && !description.isEmpty() ? description : "Verify with Fingerprint, Face, or Device PIN"
+                );
+                if (authIntent == null) {
+                    callback.onResult(false, "unavailable");
+                    return;
+                }
+                this.pendingLockCallback = callback;
+                startActivityForResult(authIntent, REQ_DEVICE_LOCK);
+            } catch (Exception ex) {
+                this.pendingLockCallback = null;
+                callback.onResult(false, "error");
+            }
+        });
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        if (requestCode == REQ_DEVICE_LOCK) {
+            DeviceLockCallback cb = this.pendingLockCallback;
+            this.pendingLockCallback = null;
+            if (cb != null) {
+                cb.onResult(resultCode == Activity.RESULT_OK, resultCode == Activity.RESULT_OK ? "ok" : "cancelled");
+            }
+            return;
+        }
+        super.onActivityResult(requestCode, resultCode, data);
     }
 
     public void applySystemBarTheme(String hexColor, boolean isDarkTheme) {

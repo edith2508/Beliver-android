@@ -39,7 +39,37 @@
                 <data android:scheme="beliver" />
             </intent-filter>
 
+            <!-- Android "Share to BELIVER" for URLs, YouTube, Drive links & study notes text -->
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
+
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/*" />
+            </intent-filter>
+
+            <meta-data
+                android:name="android.app.shortcuts"
+                android:resource="@xml/shortcuts" />
+
         </activity>
+
+        <!-- Native Android Home-Screen Study Progress & Revisions Widget -->
+        <receiver
+            android:name=".BeliverWidgetProvider"
+            android:exported="true"
+            android:label="@string/widget_name">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/beliver_widget_info" />
+        </receiver>
 
         <provider
             android:name="androidx.core.content.FileProvider"

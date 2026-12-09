@@ -28,28 +28,53 @@ import {
 } from 'lucide-react';
 import { usePomodoroSecondsLeft, useStudy, type PomodoroMode } from '../../context/StudyContext';
 import {
+  consumePendingAndroidDeepLink,
+  consumePendingAndroidShare,
   exitAndroidApp,
   fireNativeStudyNotification,
   hideNativeSplashScreen,
   isNativeAndroid,
   resolveBackButtonAction,
+  saveRollingAutoBackupNative,
+  scheduleDailyRevisionReminders,
   subscribeAndroidAppLifecycle,
   subscribeAndroidHardwareBack,
+  subscribeAndroidSharedContent,
+  subscribeAndroidShortcutDeepLink,
   syncAndroidStatusBar,
   triggerNativeHaptic,
+  updateAndroidStudyWidget,
+  type NativeSharedContentEvent,
 } from '../../lib/androidBridge';
+import {
+  classifySharedContent,
+  parseDeepLinkIntent,
+  readAutoBackupConfig,
+  readPrivacyLockConfig,
+  readReminderConfig,
+  recordAutoBackupRun,
+  shouldRunDailyAutoBackup,
+  writeAutoBackupConfig,
+  writeLocalAutoBackupSnapshot,
+  type PrivacyLockConfig,
+  type RevisionReminderConfig,
+} from '../../lib/androidPowerEngine';
+import { BROWSER_HOME_SENTINEL } from '../../lib/canvasBrowserEngine';
 import { handleNativeBrowserHardwareBack } from '../../lib/canvasBrowserBridge';
 import { resolveVideoProgressKey } from '../../lib/canvasHelpers';
 import { flushPendingDbWrites } from '../../lib/db';
 import { clampGeminiKeyIndex, normalizeGeminiKeys } from '../../lib/geminiEngine';
+import { buildDailyBrief, formatLocalDateISO } from '../../lib/scheduler';
 import { THEME_CATALOG } from '../../lib/themeCatalog';
 import type { WorkspaceSection } from '../../types/study';
 import { ContextualAiDrawer } from '../ai/ContextualAiDrawer';
 import { PersistentYouTubeLayer } from '../canvas/PersistentYouTubeLayer';
 import { PersistentWebDriveLayer } from '../canvas/PersistentWebDriveLayer';
 import { getVideoCommandController, registerVideoSlot } from '../canvas/youtubeSessionRegistry';
+import { AppPrivacyLockGate } from './AppPrivacyLockGate';
 import { BackupVaultModal } from './BackupVaultModal';
 import { GeminiVaultModal } from './GeminiVaultModal';
+import { SettingsPowerSection } from './SettingsPowerSection';
 import { OfflineIndicator } from '../common/OfflineIndicator';
 import { PWAInstallButton } from '../common/PWAInstallButton';
 import { CardLaunchMenuHost } from '../common/useCardCanvasLaunch';
@@ -670,6 +695,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     canvasWorkspace,
     subjects,
     topics,
+    flashcards,
+    openInCanvas,
+    createNote,
+    exportBackupArchive,
     pomodoroMode,
     pomodoroOverlayOpen,
     setPomodoroOverlayOpen,
@@ -686,6 +715,18 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const [themePopoverOpen, setThemePopoverOpen] = useState(false);
   const [confirmResetProgress, setConfirmResetProgress] = useState(false);
   const [tabletRailExpanded, setTabletRailExpanded] = useState(false);
+  const [reminderConfig, setReminderConfig] = useState<RevisionReminderConfig>(() =>
+    readReminderConfig()
+  );
+  const [privacyConfig, setPrivacyConfig] = useState<PrivacyLockConfig>(() =>
+    readPrivacyLockConfig()
+  );
+  const [appLocked, setAppLocked] = useState<boolean>(() => {
+    const cfg = readPrivacyLockConfig();
+    return Boolean(cfg.enabled && (cfg.pinHash || (isNativeAndroid() && cfg.useDeviceBiometric)));
+  });
+  const privacyConfigRef = useRef(privacyConfig);
+  privacyConfigRef.current = privacyConfig;
   const sectionHistoryRef = useRef<WorkspaceSection[]>([]);
   const prevSectionRef = useRef<WorkspaceSection>(activeSection);
   const lastBackPressAtRef = useRef(0);
@@ -699,40 +740,217 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     }
   }, [activeSection]);
 
-  // Native Android boot setup: mark html class, hide splash, flush IndexedDB on pause, handle beliver:// deep links
+  // Compute live study metrics for Android Home-Screen Widget & Daily Revision Reminders
+  const widgetSummary = useMemo(() => {
+    const todayISO = formatLocalDateISO();
+    const brief = buildDailyBrief(topics, subjects, flashcards, scheduleConfig, todayISO);
+    const dueRevisions = brief.revisionsDueToday.length + brief.revisionsOverdue.length;
+    const dueTopics = brief.studyDueToday.length + brief.studyOverdue.length;
+    const countdownLabel =
+      brief.nearestExamDays !== null
+        ? `${brief.nearestExamDays}d left`
+        : 'Set exam date';
+    const todayLog = preferences.studyLogDates?.[todayISO];
+    const focusMinutes = todayLog?.focusMinutes || 0;
+    // Count consecutive active study days up to today
+    let streakDays = 0;
+    const logs = preferences.studyLogDates || {};
+    const cursor = new Date();
+    for (let i = 0; i < 365; i += 1) {
+      const iso = formatLocalDateISO(cursor);
+      const entry = logs[iso];
+      if (entry && (entry.focusMinutes > 0 || entry.checkins > 0)) {
+        streakDays += 1;
+        cursor.setDate(cursor.getDate() - 1);
+      } else if (i === 0) {
+        cursor.setDate(cursor.getDate() - 1);
+      } else {
+        break;
+      }
+    }
+    return {
+      examName: preferences.targetExam || brief.nearestExamLabel || 'BELIVER Study',
+      countdownLabel,
+      dueRevisions,
+      dueTopics,
+      streakDays,
+      focusMinutes,
+    };
+  }, [flashcards, preferences.studyLogDates, preferences.targetExam, scheduleConfig, subjects, topics]);
+
+  // Keep native Android Home-Screen Study Widget & Daily Reminders synchronized
+  useEffect(() => {
+    updateAndroidStudyWidget(widgetSummary);
+    if (isNativeAndroid() && reminderConfig.enabled) {
+      void scheduleDailyRevisionReminders(reminderConfig, {
+        dueRevisions: widgetSummary.dueRevisions,
+        dueTopics: widgetSummary.dueTopics,
+        examName: widgetSummary.examName,
+      });
+    }
+  }, [reminderConfig, widgetSummary]);
+
+  // Automatic Daily Local Backup Safety Net (runs quietly once per calendar day after boot)
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      const cfg = readAutoBackupConfig();
+      const todayISO = formatLocalDateISO();
+      if (!shouldRunDailyAutoBackup(cfg, todayISO)) return;
+      void (async () => {
+        try {
+          const json = await exportBackupArchive();
+          const nativeRes = await saveRollingAutoBackupNative(todayISO, json);
+          writeLocalAutoBackupSnapshot(json);
+          const nextCfg = recordAutoBackupRun(cfg, {
+            dateISO: todayISO,
+            savedAt: Date.now(),
+            filename: nativeRes.filename,
+            location: nativeRes.saved ? 'android-documents' : 'local-vault',
+          });
+          writeAutoBackupConfig(nextCfg);
+        } catch {
+          // Silent background safety net — never interrupt user study flow
+        }
+      })();
+    }, 3200);
+    return () => window.clearTimeout(timer);
+  }, [exportBackupArchive]);
+
+  // Helper: handle Android Quick Shortcut / beliver:// deep links with ?action= params
+  const handleShortcutDeepLinkRef = useRef<(rawUrl: string) => void>(() => {});
+  handleShortcutDeepLinkRef.current = (rawUrl: string) => {
+    const parsed = parseDeepLinkIntent(rawUrl);
+    if (!parsed) return;
+    setActiveSection(parsed.section);
+    if (parsed.action === 'browser') {
+      openInCanvas({
+        kind: 'web',
+        entityId: `shortcut-browser-${Date.now()}`,
+        title: 'Web Browser',
+        url: BROWSER_HOME_SENTINEL,
+      });
+    } else if (parsed.action === 'new') {
+      createNote({
+        title: `Quick Note · ${new Date().toLocaleDateString([], { month: 'short', day: '2-digit' })}`,
+        contentHtml: '<p></p>',
+      });
+      showToast('Opened a fresh note', 'success');
+    } else if (parsed.action === 'focus') {
+      setPomodoroOverlayOpen(true);
+    }
+  };
+
+  // Helper: handle Android "Share to BELIVER" incoming links & study text
+  const handleIncomingShareRef = useRef<(payload: NativeSharedContentEvent) => void>(() => {});
+  handleIncomingShareRef.current = (payload: NativeSharedContentEvent) => {
+    const classified = classifySharedContent(payload.text, payload.subject);
+    if (!classified) return;
+    if (classified.kind === 'youtube') {
+      openInCanvas({
+        kind: 'youtube',
+        entityId: `shared-yt-${Date.now()}`,
+        url: classified.url,
+        title: classified.title,
+      });
+      setActiveSection('canvas');
+      showToast(`Opened shared YouTube video in Canvas Study`, 'success');
+    } else if (classified.kind === 'drive') {
+      openInCanvas({
+        kind: 'web',
+        entityId: `shared-drive-${Date.now()}`,
+        url: classified.url,
+        title: classified.title,
+      });
+      setActiveSection('canvas');
+      showToast(`Opened shared Drive file in Canvas Study`, 'success');
+    } else if (classified.kind === 'web') {
+      openInCanvas({
+        kind: 'web',
+        entityId: `shared-web-${Date.now()}`,
+        url: classified.url,
+        title: classified.title,
+      });
+      setActiveSection('canvas');
+      showToast(`Opened shared link in BELIVER Browser`, 'success');
+    } else {
+      const esc = (s: string) =>
+        s
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;')
+          .replace(/'/g, '&#39;');
+      const paragraphs = classified.text
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean)
+        .map((line) => `<p>${esc(line)}</p>`)
+        .join('');
+      createNote({
+        title: classified.title,
+        contentHtml: paragraphs || `<p>${esc(classified.text)}</p>`,
+      });
+      setActiveSection('notes');
+      showToast(`Saved shared text to Smart Notes`, 'success');
+    }
+  };
+
+  // Native Android boot setup: mark html class, hide splash, flush IndexedDB on pause, handle Share & Shortcuts
   useEffect(() => {
     if (!isNativeAndroid()) return;
     document.documentElement.classList.add('android-native');
     void hideNativeSplashScreen();
+
+    // Consume any cold-start Share-to-BELIVER or Quick Shortcut deep link
+    void consumePendingAndroidShare().then((pending) => {
+      if (pending) handleIncomingShareRef.current(pending);
+    });
+    void consumePendingAndroidDeepLink().then((pendingUrl) => {
+      if (pendingUrl) handleShortcutDeepLinkRef.current(pendingUrl);
+    });
+
+    const unsubShare = subscribeAndroidSharedContent((ev) => {
+      handleIncomingShareRef.current(ev);
+    });
+    const unsubShortcut = subscribeAndroidShortcutDeepLink((url) => {
+      handleShortcutDeepLinkRef.current(url);
+    });
+
     const unsubLifecycle = subscribeAndroidAppLifecycle({
       onPause: () => {
         void flushPendingDbWrites();
       },
       onResume: () => {
         void syncAndroidStatusBar(preferences.themeId);
+        const cfg = privacyConfigRef.current;
+        if (cfg.enabled && cfg.lockOnResume && (cfg.pinHash || cfg.useDeviceBiometric)) {
+          setAppLocked(true);
+        }
       },
-      onDeepLink: (section) => {
-        setActiveSection(section);
+      onRawDeepLink: (url) => {
+        handleShortcutDeepLinkRef.current(url);
       },
     });
     return () => {
+      unsubShare();
+      unsubShortcut();
       unsubLifecycle();
     };
-  }, [preferences.themeId, setActiveSection]);
+  }, [preferences.themeId]);
 
   // Keep Android system status bar matched to BELIVER's 8-theme catalog
   useEffect(() => {
     void syncAndroidStatusBar(preferences.themeId);
   }, [preferences.themeId]);
 
-  // Hide native Android browser overlays cleanly whenever AppShell popovers/drawers are open
+  // Hide native Android browser overlays cleanly whenever AppShell popovers/drawers or Privacy Lock are open
   useEffect(() => {
     window.dispatchEvent(
       new CustomEvent<boolean>('canvas:overlay-change', {
-        detail: Boolean(themePopoverOpen || tabletRailExpanded),
+        detail: Boolean(themePopoverOpen || tabletRailExpanded || appLocked),
       })
     );
-  }, [themePopoverOpen, tabletRailExpanded]);
+  }, [themePopoverOpen, tabletRailExpanded, appLocked]);
 
   // Deterministic Android hardware Back button handling
   const backStateRef = useRef({
@@ -1576,6 +1794,24 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               </div>
             </div>
 
+            {/* Scheduled Daily Revision Reminders & Optional App Privacy Lock */}
+            <SettingsPowerSection
+              reminderConfig={reminderConfig}
+              onChangeReminderConfig={setReminderConfig}
+              reminderSummary={{
+                dueRevisions: widgetSummary.dueRevisions,
+                dueTopics: widgetSummary.dueTopics,
+                examName: widgetSummary.examName,
+              }}
+              privacyConfig={privacyConfig}
+              onChangePrivacyConfig={setPrivacyConfig}
+              onLockNow={() => {
+                setSettingsModalOpen(false);
+                setAppLocked(true);
+              }}
+              showToast={showToast}
+            />
+
             {/* Safe Progress Reset */}
             <div className="pt-3 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3">
               <div>
@@ -1702,6 +1938,14 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
       {/* Offline Status Indicator */}
       <OfflineIndicator />
+
+      {/* Optional App Privacy Lock Overlay (Fingerprint / Device Lock / PIN) */}
+      {appLocked && (
+        <AppPrivacyLockGate
+          config={privacyConfig}
+          onUnlock={() => setAppLocked(false)}
+        />
+      )}
     </div>
   );
 }

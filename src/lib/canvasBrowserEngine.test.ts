@@ -209,3 +209,75 @@ test('recordBrowserHistoryList deduplicates recent URLs and ignores Home/unsafe 
   assert.equal(list[0].title, 'arXiv Updated');
   assert.equal(list[1].title, 'Wikipedia');
 });
+
+test('new browser tabs default to Desktop Site mode and history entries are individually deletable', async () => {
+  const {
+    createInnerBrowserTab,
+    recordBrowserHistoryList,
+    removeBrowserHistoryEntry,
+  } = await import('./canvasBrowserEngine');
+
+  const tab = createInnerBrowserTab('https://en.wikipedia.org/wiki/Tax');
+  assert.equal(tab.desktopMode, true);
+
+  let history = recordBrowserHistoryList([], { url: 'https://arxiv.org', title: 'arXiv' });
+  history = recordBrowserHistoryList(history, { url: 'https://en.wikipedia.org', title: 'Wiki' });
+  assert.equal(history.length, 2);
+
+  const afterDelete = removeBrowserHistoryEntry(history, history[0].id);
+  assert.equal(afterDelete.length, 1);
+  assert.equal(afterDelete[0].url, 'https://arxiv.org/');
+});
+
+test('offline web articles, downloads vault, and saved browser tab groups operate deterministically', async () => {
+  const {
+    createInnerBrowserTab,
+    saveOfflineArticleList,
+    deleteOfflineArticleList,
+    recordBrowserDownloadList,
+    removeBrowserDownloadList,
+    saveBrowserTabGroupList,
+    deleteBrowserTabGroupList,
+    restoreTabGroupToPaneState,
+  } = await import('./canvasBrowserEngine');
+
+  // Offline Articles
+  let articles = saveOfflineArticleList([], {
+    title: 'Fundamental Rights',
+    url: 'https://en.wikipedia.org/wiki/Fundamental_rights',
+    paragraphs: ['Article 14 guarantees equality before law.', 'Article 21 protects life and personal liberty.'],
+  });
+  assert.equal(articles.length, 1);
+  assert.ok(articles[0].wordCount >= 10);
+  articles = deleteOfflineArticleList(articles, articles[0].id);
+  assert.equal(articles.length, 0);
+
+  // Downloads Vault
+  let downloads = recordBrowserDownloadList([], {
+    url: 'https://ncert.nic.in/textbook/pdf/lebo101.pdf',
+    filename: 'NCERT_Bio_Ch1.pdf',
+    mimeType: 'application/pdf',
+    sizeBytes: 245000,
+  });
+  assert.equal(downloads.length, 1);
+  assert.equal(downloads[0].filename, 'NCERT_Bio_Ch1.pdf');
+  downloads = removeBrowserDownloadList(downloads, downloads[0].id);
+  assert.equal(downloads.length, 0);
+
+  // Saved Tab Groups
+  const t1 = createInnerBrowserTab('https://en.wikipedia.org/wiki/GST', 'GST');
+  const t2 = createInnerBrowserTab('https://scholar.google.com', 'Scholar');
+  let groups = saveBrowserTabGroupList([], 'Taxation Research', [t1, t2]);
+  assert.equal(groups.length, 1);
+  assert.equal(groups[0].name, 'Taxation Research');
+  assert.equal(groups[0].tabs.length, 2);
+
+  const restored = restoreTabGroupToPaneState(groups[0]);
+  assert.equal(restored.tabs.length, 2);
+  assert.equal(restored.tabs[0].desktopMode, true);
+  assert.equal(restored.activeTabId, restored.tabs[0].id);
+
+  groups = deleteBrowserTabGroupList(groups, groups[0].id);
+  assert.equal(groups.length, 0);
+});
+

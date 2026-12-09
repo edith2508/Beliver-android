@@ -437,7 +437,8 @@ export function makeNativeBrowserTabKey(canvasTabId: string, innerTabId: string)
 
 export function createInnerBrowserTab(
   initialUrl?: string | null,
-  initialTitle?: string | null
+  initialTitle?: string | null,
+  desktopMode = true
 ): InnerBrowserTab {
   const safeInitial =
     initialUrl && !isBrowserHomeUrl(initialUrl) && isSafeHttpUrl(initialUrl)
@@ -453,7 +454,7 @@ export function createInnerBrowserTab(
     url: safeInitial,
     historyEntries: [safeInitial],
     historyIndex: 0,
-    desktopMode: false,
+    desktopMode,
     zoom: 1,
     createdAt: Date.now(),
   };
@@ -463,7 +464,7 @@ export function initInnerBrowserPaneState(
   initialUrl?: string | null,
   initialTitle?: string | null
 ): InnerBrowserPaneState {
-  const firstTab = createInnerBrowserTab(initialUrl, initialTitle);
+  const firstTab = createInnerBrowserTab(initialUrl, initialTitle, true);
   return {
     tabs: [firstTab],
     activeTabId: firstTab.id,
@@ -475,7 +476,7 @@ export function addInnerBrowserTab(
   initialUrl?: string | null,
   initialTitle?: string | null
 ): InnerBrowserPaneState {
-  const newTab = createInnerBrowserTab(initialUrl, initialTitle);
+  const newTab = createInnerBrowserTab(initialUrl, initialTitle, true);
   const trimmedTabs =
     state.tabs.length >= MAX_INNER_TABS ? state.tabs.slice(-(MAX_INNER_TABS - 1)) : state.tabs;
   return {
@@ -504,7 +505,7 @@ export function closeInnerBrowserTab(
     return { nextState: state, closedTabId: null };
   }
   if (state.tabs.length === 1) {
-    const fresh = createInnerBrowserTab(BROWSER_HOME_SENTINEL, 'New Tab');
+    const fresh = createInnerBrowserTab(BROWSER_HOME_SENTINEL, 'New Tab', true);
     return {
       nextState: {
         tabs: [fresh],
@@ -629,7 +630,6 @@ export function recordBrowserHistoryList(
   const cleanTitle = formatBrowserTabTitle(candidate.title, safe);
   const now = Date.now();
   const normalizedTarget = safe.replace(/\/+$/, '');
-  // Remove older duplicate of same URL so the latest visit rises to the top cleanly
   const deduped = existing.filter((item) => item.url.replace(/\/+$/, '') !== normalizedTarget);
   const nextEntry: BrowserHistoryEntry = {
     id: `bh-${now}-${Math.random().toString(36).slice(2, 6)}`,
@@ -638,6 +638,13 @@ export function recordBrowserHistoryList(
     visitedAt: now,
   };
   return [nextEntry, ...deduped].slice(0, MAX_HISTORY_ENTRIES);
+}
+
+export function removeBrowserHistoryEntry(
+  existing: BrowserHistoryEntry[],
+  entryId: string
+): BrowserHistoryEntry[] {
+  return existing.filter((item) => item.id !== entryId);
 }
 
 export function readBrowserHistory(): BrowserHistoryEntry[] {
@@ -703,7 +710,7 @@ export function readBrowserPaneTabs(
               url: safeUrl,
               historyEntries: safeEntries,
               historyIndex: idx,
-              desktopMode: Boolean(t.desktopMode),
+              desktopMode: typeof t.desktopMode === 'boolean' ? t.desktopMode : true,
               zoom: typeof t.zoom === 'number' ? Math.max(0.5, Math.min(2.2, t.zoom)) : 1,
               createdAt: typeof t.createdAt === 'number' ? t.createdAt : Date.now(),
             };
@@ -740,3 +747,253 @@ export function clearBrowserPaneTabs(canvasTabId: string): void {
     // ignore
   }
 }
+
+// ============================================================================
+// Ad Blocker Preference, Offline Articles, Downloads Vault & Saved Tab Groups
+// ============================================================================
+
+export interface OfflineWebArticle {
+  id: string;
+  title: string;
+  url: string;
+  excerpt: string;
+  paragraphs: string[];
+  savedAt: number;
+  wordCount: number;
+}
+
+export interface BrowserDownloadRecord {
+  id: string;
+  filename: string;
+  url: string;
+  mimeType: string;
+  sizeBytes?: number;
+  downloadedAt: number;
+}
+
+export interface BrowserTabGroup {
+  id: string;
+  name: string;
+  tabs: Array<{ title: string; url: string; desktopMode?: boolean }>;
+  createdAt: number;
+}
+
+const ADBLOCK_STORAGE_KEY = 'beliver_canvas_browser_adblock_v1';
+const OFFLINE_ARTICLES_STORAGE_KEY = 'beliver_canvas_browser_offline_articles_v1';
+const DOWNLOADS_VAULT_STORAGE_KEY = 'beliver_canvas_browser_downloads_v1';
+const TAB_GROUPS_STORAGE_KEY = 'beliver_canvas_browser_tab_groups_v1';
+
+export function readAdBlockEnabled(): boolean {
+  try {
+    const raw = window.localStorage.getItem(ADBLOCK_STORAGE_KEY);
+    if (raw === null) return true; // Optional, defaults ON
+    return raw === 'true';
+  } catch {
+    return true;
+  }
+}
+
+export function writeAdBlockEnabled(enabled: boolean): void {
+  try {
+    window.localStorage.setItem(ADBLOCK_STORAGE_KEY, enabled ? 'true' : 'false');
+  } catch {
+    // ignore
+  }
+}
+
+export function saveOfflineArticleList(
+  existing: OfflineWebArticle[],
+  candidate: { title: string; url: string; paragraphs: string[] }
+): OfflineWebArticle[] {
+  const safeUrl = sanitizeExternalUrl(candidate.url);
+  if (!safeUrl) return existing;
+  const cleanParagraphs = candidate.paragraphs
+    .map((p) => (p || '').replace(/\s+/g, ' ').trim())
+    .filter((p) => p.length > 0)
+    .slice(0, 120);
+  if (cleanParagraphs.length === 0) return existing;
+  const cleanTitle = formatBrowserTabTitle(candidate.title, safeUrl);
+  const fullText = cleanParagraphs.join(' ');
+  const wordCount = fullText.split(/\s+/).filter(Boolean).length;
+  const excerpt = cleanParagraphs[0].slice(0, 180);
+  const normalizedTarget = safeUrl.replace(/\/+$/, '');
+  const deduped = existing.filter((a) => a.url.replace(/\/+$/, '') !== normalizedTarget);
+  const item: OfflineWebArticle = {
+    id: `off-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    title: cleanTitle,
+    url: safeUrl,
+    excerpt,
+    paragraphs: cleanParagraphs,
+    savedAt: Date.now(),
+    wordCount,
+  };
+  return [item, ...deduped].slice(0, 40);
+}
+
+export function deleteOfflineArticleList(
+  existing: OfflineWebArticle[],
+  articleId: string
+): OfflineWebArticle[] {
+  return existing.filter((a) => a.id !== articleId);
+}
+
+export function readOfflineArticles(): OfflineWebArticle[] {
+  try {
+    const raw = window.localStorage.getItem(OFFLINE_ARTICLES_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (a): a is OfflineWebArticle =>
+        Boolean(a) &&
+        typeof a.id === 'string' &&
+        typeof a.url === 'string' &&
+        Array.isArray(a.paragraphs) &&
+        isSafeHttpUrl(a.url)
+    );
+  } catch {
+    return [];
+  }
+}
+
+export function writeOfflineArticles(articles: OfflineWebArticle[]): void {
+  try {
+    window.localStorage.setItem(OFFLINE_ARTICLES_STORAGE_KEY, JSON.stringify(articles.slice(0, 40)));
+  } catch {
+    // ignore quota errors
+  }
+}
+
+export function recordBrowserDownloadList(
+  existing: BrowserDownloadRecord[],
+  incoming: { filename?: string; url: string; mimeType?: string; sizeBytes?: number }
+): BrowserDownloadRecord[] {
+  const safeUrl = sanitizeExternalUrl(incoming.url);
+  if (!safeUrl) return existing;
+  const fallbackName = (() => {
+    try {
+      const seg = new URL(safeUrl).pathname.split('/').filter(Boolean).pop();
+      return seg || 'download-file';
+    } catch {
+      return 'download-file';
+    }
+  })();
+  const filename = (incoming.filename || fallbackName).trim().slice(0, 120) || 'download-file';
+  const rec: BrowserDownloadRecord = {
+    id: `dl-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    filename,
+    url: safeUrl,
+    mimeType: (incoming.mimeType || 'application/octet-stream').trim(),
+    sizeBytes:
+      typeof incoming.sizeBytes === 'number' && incoming.sizeBytes > 0
+        ? incoming.sizeBytes
+        : undefined,
+    downloadedAt: Date.now(),
+  };
+  const deduped = existing.filter((item) => item.url !== safeUrl);
+  return [rec, ...deduped].slice(0, 80);
+}
+
+export function removeBrowserDownloadList(
+  existing: BrowserDownloadRecord[],
+  downloadId: string
+): BrowserDownloadRecord[] {
+  return existing.filter((item) => item.id !== downloadId);
+}
+
+export function readBrowserDownloads(): BrowserDownloadRecord[] {
+  try {
+    const raw = window.localStorage.getItem(DOWNLOADS_VAULT_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (d): d is BrowserDownloadRecord =>
+        Boolean(d) &&
+        typeof d.id === 'string' &&
+        typeof d.url === 'string' &&
+        isSafeHttpUrl(d.url)
+    );
+  } catch {
+    return [];
+  }
+}
+
+export function writeBrowserDownloads(records: BrowserDownloadRecord[]): void {
+  try {
+    window.localStorage.setItem(DOWNLOADS_VAULT_STORAGE_KEY, JSON.stringify(records.slice(0, 80)));
+  } catch {
+    // ignore
+  }
+}
+
+export function saveBrowserTabGroupList(
+  existing: BrowserTabGroup[],
+  name: string,
+  tabs: InnerBrowserTab[]
+): BrowserTabGroup[] {
+  const cleanName = (name || '').trim().slice(0, 60) || `Study Session ${existing.length + 1}`;
+  const validTabs = tabs
+    .filter((t) => !isBrowserHomeUrl(t.url) && isSafeHttpUrl(t.url))
+    .map((t) => ({
+      title: formatBrowserTabTitle(t.title, t.url),
+      url: t.url,
+      desktopMode: t.desktopMode,
+    }));
+  if (validTabs.length === 0) return existing;
+  const group: BrowserTabGroup = {
+    id: `tgrp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    name: cleanName,
+    tabs: validTabs.slice(0, MAX_INNER_TABS),
+    createdAt: Date.now(),
+  };
+  return [group, ...existing].slice(0, 30);
+}
+
+export function deleteBrowserTabGroupList(
+  existing: BrowserTabGroup[],
+  groupId: string
+): BrowserTabGroup[] {
+  return existing.filter((g) => g.id !== groupId);
+}
+
+export function restoreTabGroupToPaneState(group: BrowserTabGroup): InnerBrowserPaneState {
+  const restored = group.tabs
+    .filter((t) => isSafeHttpUrl(t.url))
+    .slice(0, MAX_INNER_TABS)
+    .map((t) => createInnerBrowserTab(t.url, t.title, t.desktopMode !== false));
+  if (restored.length === 0) {
+    return initInnerBrowserPaneState(BROWSER_HOME_SENTINEL, 'New Tab');
+  }
+  return {
+    tabs: restored,
+    activeTabId: restored[0].id,
+  };
+}
+
+export function readBrowserTabGroups(): BrowserTabGroup[] {
+  try {
+    const raw = window.localStorage.getItem(TAB_GROUPS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (g): g is BrowserTabGroup =>
+        Boolean(g) &&
+        typeof g.id === 'string' &&
+        typeof g.name === 'string' &&
+        Array.isArray(g.tabs)
+    );
+  } catch {
+    return [];
+  }
+}
+
+export function writeBrowserTabGroups(groups: BrowserTabGroup[]): void {
+  try {
+    window.localStorage.setItem(TAB_GROUPS_STORAGE_KEY, JSON.stringify(groups.slice(0, 30)));
+  } catch {
+    // ignore
+  }
+}
+

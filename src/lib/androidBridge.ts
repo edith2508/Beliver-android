@@ -9,6 +9,26 @@ import { StatusBar, Style } from '@capacitor/status-bar';
 import { THEME_CATALOG } from './themeCatalog';
 import type { ThemeCatalogId, WorkspaceSection } from '../types/study';
 
+import {
+  parseHourMinute,
+  type RevisionReminderConfig,
+} from './androidPowerEngine';
+
+export interface NativeSharedContentEvent {
+  text?: string;
+  subject?: string;
+  mimeType?: string;
+}
+
+export interface StudyWidgetPayload {
+  examName: string;
+  countdownLabel: string;
+  dueRevisions: number;
+  dueTopics: number;
+  streakDays: number;
+  focusMinutes: number;
+}
+
 interface BeliverNativePluginInterface {
   printHtml(options: { html: string; jobName: string }): Promise<{ started: boolean }>;
   speakText(options: {
@@ -19,9 +39,25 @@ interface BeliverNativePluginInterface {
   }): Promise<{ utteranceId: string }>;
   stopSpeaking(): Promise<void>;
   setSystemBarsTheme(options: { backgroundColor: string; isDarkTheme: boolean }): Promise<void>;
+  consumePendingShare(): Promise<{ hasShare: boolean; text?: string; subject?: string; mimeType?: string }>;
+  consumePendingDeepLink(): Promise<{ hasDeepLink: boolean; url?: string }>;
+  updateWidgetData(options: StudyWidgetPayload): Promise<{ updated: boolean }>;
+  isDeviceLockAvailable(): Promise<{ available: boolean }>;
+  authenticateDeviceLock(options: {
+    title?: string;
+    description?: string;
+  }): Promise<{ authenticated: boolean; reason?: string }>;
   addListener(
     eventName: 'ttsState',
     listenerFunc: (event: { state: 'start' | 'done' | 'error'; utteranceId?: string }) => void
+  ): Promise<PluginListenerHandle>;
+  addListener(
+    eventName: 'sharedContent',
+    listenerFunc: (event: NativeSharedContentEvent) => void
+  ): Promise<PluginListenerHandle>;
+  addListener(
+    eventName: 'shortcutDeepLink',
+    listenerFunc: (event: { url: string }) => void
   ): Promise<PluginListenerHandle>;
 }
 
@@ -218,6 +254,7 @@ export function subscribeAndroidAppLifecycle(callbacks: {
   onPause?: () => void;
   onResume?: () => void;
   onDeepLink?: (section: WorkspaceSection) => void;
+  onRawDeepLink?: (url: string) => void;
 }): () => void {
   if (!isNativeAndroid()) return () => {};
   const handles: PluginListenerHandle[] = [];
@@ -249,9 +286,12 @@ export function subscribeAndroidAppLifecycle(callbacks: {
     })
   );
 
-  if (callbacks.onDeepLink) {
+  if (callbacks.onDeepLink || callbacks.onRawDeepLink) {
     track(
       CapApp.addListener('appUrlOpen', ({ url }) => {
+        if (url && callbacks.onRawDeepLink) {
+          callbacks.onRawDeepLink(url);
+        }
         const section = parseDeepLinkSection(url);
         if (section) callbacks.onDeepLink?.(section);
       })
@@ -397,3 +437,235 @@ export function subscribeNativeTtsState(
     }
   };
 }
+
+// ============================================================================
+// Android Share-to-BELIVER, Quick Shortcuts, Study Widget, Lock, Reminders & Auto-Backup
+// ============================================================================
+
+export async function consumePendingAndroidShare(): Promise<NativeSharedContentEvent | null> {
+  if (!isNativeAndroid()) return null;
+  try {
+    const res = await BeliverNative.consumePendingShare();
+    if (res?.hasShare) {
+      return { text: res.text, subject: res.subject, mimeType: res.mimeType };
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+export async function consumePendingAndroidDeepLink(): Promise<string | null> {
+  if (!isNativeAndroid()) return null;
+  try {
+    const res = await BeliverNative.consumePendingDeepLink();
+    if (res?.hasDeepLink && res.url) return res.url;
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+export function subscribeAndroidSharedContent(
+  listener: (event: NativeSharedContentEvent) => void
+): () => void {
+  if (!isNativeAndroid()) return () => {};
+  let handle: PluginListenerHandle | null = null;
+  let disposed = false;
+
+  void BeliverNative.addListener('sharedContent', listener).then((h) => {
+    if (disposed) {
+      void h.remove();
+    } else {
+      handle = h;
+    }
+  });
+
+  return () => {
+    disposed = true;
+    if (handle) {
+      void handle.remove();
+      handle = null;
+    }
+  };
+}
+
+export function subscribeAndroidShortcutDeepLink(
+  listener: (url: string) => void
+): () => void {
+  if (!isNativeAndroid()) return () => {};
+  let handle: PluginListenerHandle | null = null;
+  let disposed = false;
+
+  void BeliverNative.addListener('shortcutDeepLink', (ev) => {
+    if (ev?.url) listener(ev.url);
+  }).then((h) => {
+    if (disposed) {
+      void h.remove();
+    } else {
+      handle = h;
+    }
+  });
+
+  return () => {
+    disposed = true;
+    if (handle) {
+      void handle.remove();
+      handle = null;
+    }
+  };
+}
+
+export function updateAndroidStudyWidget(payload: StudyWidgetPayload): void {
+  if (!isNativeAndroid()) return;
+  void BeliverNative.updateWidgetData(payload).catch(() => {});
+}
+
+export async function isAndroidDeviceLockAvailable(): Promise<boolean> {
+  if (!isNativeAndroid()) return false;
+  try {
+    const res = await BeliverNative.isDeviceLockAvailable();
+    return Boolean(res?.available);
+  } catch {
+    return false;
+  }
+}
+
+export async function authenticateAndroidDeviceLock(
+  title = 'Unlock BELIVER',
+  description = 'Confirm your fingerprint, face, or device screen lock to enter BELIVER.'
+): Promise<{ authenticated: boolean; reason?: string }> {
+  if (!isNativeAndroid()) return { authenticated: false, reason: 'web_environment' };
+  try {
+    return await BeliverNative.authenticateDeviceLock({ title, description });
+  } catch {
+    return { authenticated: false, reason: 'native_error' };
+  }
+}
+
+const MORNING_REMINDER_ID = 7101;
+const EVENING_REMINDER_ID = 7102;
+
+/**
+ * Schedules true daily repeating Android notifications for BELIVER spaced-repetition revisions.
+ */
+export async function scheduleDailyRevisionReminders(
+  cfg: RevisionReminderConfig,
+  summary: { dueRevisions: number; dueTopics: number; examName: string }
+): Promise<{ scheduledCount: number; permissionDenied?: boolean }> {
+  if (!isNativeAndroid()) {
+    const count = cfg.enabled
+      ? (cfg.morningEnabled ? 1 : 0) + (cfg.eveningEnabled ? 1 : 0)
+      : 0;
+    return { scheduledCount: count };
+  }
+  try {
+    await LocalNotifications.cancel({
+      notifications: [{ id: MORNING_REMINDER_ID }, { id: EVENING_REMINDER_ID }],
+    }).catch(() => {});
+
+    if (!cfg.enabled || (!cfg.morningEnabled && !cfg.eveningEnabled)) {
+      return { scheduledCount: 0 };
+    }
+
+    const perms = await LocalNotifications.checkPermissions();
+    if (perms.display !== 'granted') {
+      const requested = await LocalNotifications.requestPermissions();
+      if (requested.display !== 'granted') {
+        return { scheduledCount: 0, permissionDenied: true };
+      }
+    }
+
+    const notifications: Array<{
+      id: number;
+      title: string;
+      body: string;
+      schedule: { on: { hour: number; minute: number }; repeats: boolean; allowWhileIdle: boolean };
+      smallIcon: string;
+      iconColor: string;
+    }> = [];
+
+    const revText =
+      summary.dueRevisions > 0
+        ? `${summary.dueRevisions} revision${summary.dueRevisions === 1 ? '' : 's'} due`
+        : 'Stay ahead on your revision curve';
+
+    if (cfg.morningEnabled) {
+      const { hour, minute } = parseHourMinute(cfg.morningTime, 8, 30);
+      notifications.push({
+        id: MORNING_REMINDER_ID,
+        title: `BELIVER Morning Brief · ${summary.examName || 'Study'}`,
+        body: `${revText} today (${summary.dueTopics} planned topic${summary.dueTopics === 1 ? '' : 's'}). Open Today's Brief to begin.`,
+        schedule: { on: { hour, minute }, repeats: true, allowWhileIdle: true },
+        smallIcon: 'ic_stat_beliver',
+        iconColor: '#4f46e5',
+      });
+    }
+
+    if (cfg.eveningEnabled) {
+      const { hour, minute } = parseHourMinute(cfg.eveningTime, 20, 0);
+      notifications.push({
+        id: EVENING_REMINDER_ID,
+        title: 'BELIVER Evening Revision Check-In',
+        body: 'Protect your study streak! Wrap up pending spaced-repetition revisions before bedtime.',
+        schedule: { on: { hour, minute }, repeats: true, allowWhileIdle: true },
+        smallIcon: 'ic_stat_beliver',
+        iconColor: '#4f46e5',
+      });
+    }
+
+    if (notifications.length > 0) {
+      await LocalNotifications.schedule({ notifications });
+    }
+    return { scheduledCount: notifications.length };
+  } catch {
+    return { scheduledCount: 0 };
+  }
+}
+
+/**
+ * Writes a rolling daily JSON backup directly to Android's Documents/BELIVER/auto-backups/ folder
+ * and prunes backups older than the newest 7 snapshots.
+ */
+export async function saveRollingAutoBackupNative(
+  dateISO: string,
+  jsonContent: string
+): Promise<{ saved: boolean; filename: string; location: 'android-documents' | 'local-vault' }> {
+  const filename = `BELIVER-AutoBackup-${dateISO}.json`;
+  if (!isNativeAndroid()) {
+    return { saved: false, filename, location: 'local-vault' };
+  }
+  try {
+    await Filesystem.writeFile({
+      path: `BELIVER/auto-backups/${filename}`,
+      data: jsonContent,
+      directory: Directory.Documents,
+      encoding: Encoding.UTF8,
+      recursive: true,
+    });
+    // Prune older auto-backups beyond 7 rolling days
+    try {
+      const listed = await Filesystem.readdir({
+        path: 'BELIVER/auto-backups',
+        directory: Directory.Documents,
+      });
+      const files = (listed.files || [])
+        .map((f) => (typeof f === 'string' ? f : f.name))
+        .filter((name) => /^BELIVER-AutoBackup-\d{4}-\d{2}-\d{2}\.json$/.test(name))
+        .sort()
+        .reverse();
+      for (const oldFile of files.slice(7)) {
+        await Filesystem.deleteFile({
+          path: `BELIVER/auto-backups/${oldFile}`,
+          directory: Directory.Documents,
+        }).catch(() => {});
+      }
+    } catch {
+      // Ignore prune failures
+    }
+    return { saved: true, filename, location: 'android-documents' };
+  } catch {
+    return { saved: false, filename, location: 'local-vault' };
+  }
+}
+

@@ -4,4 +4,14 @@
     <string name="title_activity_main">BELIVER</string>
     <string name="package_name">com.beliver.studio</string>
     <string name="custom_url_scheme">com.beliver.studio</string>
+    <string name="widget_name">BELIVER Study Brief</string>
+    <string name="widget_description">Shows today\'s due revisions, exam countdown, streak, and focus minutes.</string>
+    <string name="shortcut_revisions_short">Revisions</string>
+    <string name="shortcut_revisions_long">Today\'s Revisions</string>
+    <string name="shortcut_browser_short">Web Browser</string>
+    <string name="shortcut_browser_long">Open Canvas Web Browser</string>
+    <string name="shortcut_note_short">New Note</string>
+    <string name="shortcut_note_long">Create Smart Note</string>
+    <string name="shortcut_focus_short">Focus Timer</string>
+    <string name="shortcut_focus_long">Start Focus Sprint</string>
 </resources>

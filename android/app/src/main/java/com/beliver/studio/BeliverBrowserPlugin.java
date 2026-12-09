@@ -20,6 +20,7 @@ import android.webkit.URLUtil;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
@@ -31,11 +32,19 @@ import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
 
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.ByteArrayInputStream;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 
 @CapacitorPlugin(name = "BeliverBrowser")
 public class BeliverBrowserPlugin extends Plugin {
@@ -43,15 +52,57 @@ public class BeliverBrowserPlugin extends Plugin {
     private static final String DESKTOP_USER_AGENT =
             "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
+    private static final Set<String> AD_TRACKER_DOMAINS = new HashSet<>(Arrays.asList(
+            "doubleclick.net",
+            "googlesyndication.com",
+            "googleadservices.com",
+            "google-analytics.com",
+            "googletagmanager.com",
+            "adservice.google.com",
+            "adnxs.com",
+            "adsrvr.org",
+            "criteo.com",
+            "criteo.net",
+            "outbrain.com",
+            "taboola.com",
+            "pubmatic.com",
+            "rubiconproject.com",
+            "openx.net",
+            "amazon-adsystem.com",
+            "moatads.com",
+            "scorecardresearch.com",
+            "hotjar.com",
+            "popads.net",
+            "propellerads.com",
+            "mgid.com",
+            "revcontent.com",
+            "zedo.com",
+            "adroll.com",
+            "bidswitch.net",
+            "casalemedia.com",
+            "quantserve.com",
+            "chartbeat.com",
+            "mixpanel.com",
+            "segment.io",
+            "ads-twitter.com",
+            "advertising.com",
+            "adform.net",
+            "media.net",
+            "sharethrough.com",
+            "smartadserver.com",
+            "yieldmo.com"
+    ));
+
     private static final class BrowserSession {
         final String tabId;
         final WebView webView;
         final String defaultUserAgent;
         String currentUrl = "";
         String currentTitle = "";
-        boolean desktopMode = false;
+        boolean desktopMode = true;
         boolean visible = false;
         int zIndex = 10;
+        int blockedCount = 0;
         long lastTouchedAt = System.currentTimeMillis();
 
         BrowserSession(String tabId, WebView webView, String defaultUserAgent) {
@@ -63,6 +114,7 @@ public class BeliverBrowserPlugin extends Plugin {
 
     private final LinkedHashMap<String, BrowserSession> sessions = new LinkedHashMap<>();
     private FrameLayout overlayContainer;
+    private volatile boolean adBlockEnabled = true;
 
     private static boolean isSafeHttpUrl(String rawUrl) {
         if (rawUrl == null) return false;
@@ -71,6 +123,21 @@ public class BeliverBrowserPlugin extends Plugin {
         Uri uri = Uri.parse(trimmed);
         String scheme = uri.getScheme();
         return "http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme);
+    }
+
+    private static boolean isAdOrTrackerHost(String host) {
+        if (host == null || host.isEmpty()) return false;
+        String lower = host.toLowerCase(Locale.US);
+        if (AD_TRACKER_DOMAINS.contains(lower)) return true;
+        int dot = lower.indexOf('.');
+        while (dot > 0 && dot < lower.length() - 1) {
+            String suffix = lower.substring(dot + 1);
+            if (AD_TRACKER_DOMAINS.contains(suffix)) {
+                return true;
+            }
+            dot = lower.indexOf('.', dot + 1);
+        }
+        return false;
     }
 
     private FrameLayout ensureOverlayContainer() {
@@ -148,8 +215,31 @@ public class BeliverBrowserPlugin extends Plugin {
 
         String defaultUa = settings.getUserAgentString();
         BrowserSession session = new BrowserSession(tabId, webView, defaultUa != null ? defaultUa : "");
+        // Desktop site mode is enabled by default for optimal study layout
+        session.desktopMode = true;
+        settings.setUserAgentString(DESKTOP_USER_AGENT);
 
         webView.setWebViewClient(new WebViewClient() {
+            @Override
+            public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+                if (adBlockEnabled && request != null && !request.isForMainFrame()) {
+                    Uri uri = request.getUrl();
+                    String host = uri != null ? uri.getHost() : null;
+                    if (isAdOrTrackerHost(host)) {
+                        session.blockedCount += 1;
+                        return new WebResourceResponse(
+                                "text/plain",
+                                "utf-8",
+                                204,
+                                "Blocked",
+                                null,
+                                new ByteArrayInputStream(new byte[0])
+                        );
+                    }
+                }
+                return super.shouldInterceptRequest(view, request);
+            }
+
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
                 Uri uri = request != null ? request.getUrl() : null;
@@ -173,6 +263,7 @@ public class BeliverBrowserPlugin extends Plugin {
             @Override
             public void onPageStarted(WebView view, String url, Bitmap favicon) {
                 super.onPageStarted(view, url, favicon);
+                session.blockedCount = 0;
                 if (isSafeHttpUrl(url)) {
                     session.currentUrl = url;
                 }
@@ -270,6 +361,8 @@ public class BeliverBrowserPlugin extends Plugin {
                     ev.put("tabId", tabId);
                     ev.put("url", url);
                     ev.put("filename", filename);
+                    ev.put("mimeType", mimeType != null ? mimeType : "");
+                    ev.put("contentLength", contentLength);
                     ev.put("started", true);
                     notifyListeners("browserDownload", ev);
                 }
@@ -340,6 +433,8 @@ public class BeliverBrowserPlugin extends Plugin {
         data.put("progress", Math.max(0, Math.min(100, progress)));
         data.put("isSecure", session.currentUrl != null && session.currentUrl.startsWith("https://"));
         data.put("desktopMode", session.desktopMode);
+        data.put("adBlockEnabled", adBlockEnabled);
+        data.put("blockedCount", session.blockedCount);
         if (errorMessage != null) {
             data.put("error", errorMessage);
         }
@@ -461,7 +556,7 @@ public class BeliverBrowserPlugin extends Plugin {
         final boolean visible = call.getBoolean("visible", false);
         final int zIndex = call.getInt("zIndex", 10);
         final int textZoom = call.getInt("textZoom", 100);
-        final boolean desktopMode = call.getBoolean("desktopMode", false);
+        final boolean desktopMode = call.getBoolean("desktopMode", true);
 
         if (tabId == null || tabId.trim().isEmpty()) {
             call.reject("tabId is required");
@@ -585,7 +680,7 @@ public class BeliverBrowserPlugin extends Plugin {
     @PluginMethod
     public void setDesktopMode(PluginCall call) {
         final String tabId = call.getString("tabId", "");
-        final boolean enabled = call.getBoolean("enabled", false);
+        final boolean enabled = call.getBoolean("enabled", true);
         getActivity().runOnUiThread(() -> {
             BrowserSession session = sessions.get(tabId);
             if (session != null) {
@@ -597,6 +692,79 @@ public class BeliverBrowserPlugin extends Plugin {
                     session.webView.reload();
                 }
                 emitBrowserState(session, true, 20, null);
+            }
+            call.resolve();
+        });
+    }
+
+    @PluginMethod
+    public void setAdBlockEnabled(PluginCall call) {
+        this.adBlockEnabled = call.getBoolean("enabled", true);
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void extractPageContent(PluginCall call) {
+        final String tabId = call.getString("tabId", "");
+        getActivity().runOnUiThread(() -> {
+            BrowserSession session = sessions.get(tabId);
+            if (session == null) {
+                JSObject empty = new JSObject();
+                empty.put("ok", false);
+                call.resolve(empty);
+                return;
+            }
+            final String js = "(function(){"
+                    + "try{"
+                    + "var title=document.title||'';"
+                    + "var url=location.href||'';"
+                    + "var root=document.querySelector('article')||document.querySelector('main')||document.body;"
+                    + "var blocks=[];"
+                    + "if(root){"
+                    + "var nodes=root.querySelectorAll('h1,h2,h3,p,li,blockquote');"
+                    + "for(var i=0;i<nodes.length&&blocks.length<180;i++){"
+                    + "var n=nodes[i];"
+                    + "if(n.closest('nav,header,footer,aside,script,style'))continue;"
+                    + "var t=(n.innerText||'').replace(/\\s+/g,' ').trim();"
+                    + "if(t.length>=25){blocks.push(t.slice(0,1500));}"
+                    + "}"
+                    + "}"
+                    + "return JSON.stringify({ok:true,title:title,url:url,paragraphs:blocks});"
+                    + "}catch(e){return JSON.stringify({ok:false});}"
+                    + "})()";
+
+            session.webView.evaluateJavascript(js, rawValue -> {
+                JSObject out = new JSObject();
+                try {
+                    if (rawValue != null && !"null".equals(rawValue)) {
+                        String unwrapped = new JSONArray("[" + rawValue + "]").getString(0);
+                        JSONObject parsed = new JSONObject(unwrapped);
+                        out.put("ok", parsed.optBoolean("ok", false));
+                        out.put("title", parsed.optString("title", session.currentTitle));
+                        out.put("url", parsed.optString("url", session.currentUrl));
+                        JSONArray arr = parsed.optJSONArray("paragraphs");
+                        out.put("paragraphs", arr != null ? arr : new JSONArray());
+                        call.resolve(out);
+                        return;
+                    }
+                } catch (Exception ignored) {
+                    // Fall through to failure payload
+                }
+                out.put("ok", false);
+                call.resolve(out);
+            });
+        });
+    }
+
+    @PluginMethod
+    public void clearAllHistory(PluginCall call) {
+        getActivity().runOnUiThread(() -> {
+            for (BrowserSession session : sessions.values()) {
+                try {
+                    session.webView.clearHistory();
+                } catch (Exception ignored) {
+                    // Ignore
+                }
             }
             call.resolve();
         });

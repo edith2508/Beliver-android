@@ -1617,6 +1617,93 @@ For each question, also provide:
     }
   });
 
+  // Safe SSRF-guarded article extractor for Reader Mode & Offline Web Article Saver
+  app.post('/api/browser/extract', async (req: Request, res: Response) => {
+    try {
+      const rawUrl = String((req.body as { url?: string } | undefined)?.url || '').trim();
+      let parsed: URL;
+      try {
+        parsed = new URL(rawUrl);
+      } catch {
+        res.status(400).json({ ok: false, error: 'Invalid URL' });
+        return;
+      }
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        res.status(400).json({ ok: false, error: 'Only http(s) URLs are allowed' });
+        return;
+      }
+      const host = parsed.hostname.toLowerCase();
+      const isPrivateHost =
+        host === 'localhost' ||
+        host.endsWith('.local') ||
+        host === '0.0.0.0' ||
+        host === '::1' ||
+        /^127\./.test(host) ||
+        /^10\./.test(host) ||
+        /^192\.168\./.test(host) ||
+        /^169\.254\./.test(host) ||
+        /^172\.(1[6-9]|2\d|3[0-1])\./.test(host);
+      if (isPrivateHost) {
+        res.status(403).json({ ok: false, error: 'Private network addresses are blocked' });
+        return;
+      }
+
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 8000);
+      try {
+        const upstream = await fetch(parsed.toString(), {
+          redirect: 'follow',
+          signal: controller.signal,
+          headers: {
+            'User-Agent':
+              'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+            Accept: 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.8',
+          },
+        });
+        if (!upstream.ok) {
+          res.status(200).json({ ok: false, error: `Site returned HTTP ${upstream.status}` });
+          return;
+        }
+        const rawHtml = (await upstream.text()).slice(0, 1_500_000);
+        const titleMatch = rawHtml.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+        const decodeEntities = (s: string) =>
+          s
+            .replace(/&nbsp;/gi, ' ')
+            .replace(/&amp;/gi, '&')
+            .replace(/&lt;/gi, '<')
+            .replace(/&gt;/gi, '>')
+            .replace(/&quot;/gi, '"')
+            .replace(/&#39;/gi, "'")
+            .replace(/&#(\d+);/g, (_m, n) => String.fromCharCode(Number(n) || 32));
+        const cleanTitle = titleMatch
+          ? decodeEntities(titleMatch[1].replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim())
+          : parsed.hostname.replace(/^www\./, '');
+
+        const stripped = rawHtml
+          .replace(/<(script|style|noscript|svg|iframe|nav|footer|aside|header)[^>]*>[\s\S]*?<\/\1>/gi, ' ');
+        const paragraphs: string[] = [];
+        const blockRe = /<(h1|h2|h3|p|li|blockquote)[^>]*>([\s\S]*?)<\/\1>/gi;
+        let match: RegExpExecArray | null;
+        while ((match = blockRe.exec(stripped)) !== null && paragraphs.length < 160) {
+          const text = decodeEntities(match[2].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim());
+          if (text.length >= 28 && !paragraphs.includes(text)) {
+            paragraphs.push(text.slice(0, 1500));
+          }
+        }
+        res.json({
+          ok: paragraphs.length > 0,
+          title: cleanTitle,
+          url: parsed.toString(),
+          paragraphs,
+        });
+      } finally {
+        clearTimeout(timer);
+      }
+    } catch {
+      res.status(200).json({ ok: false, error: 'Unable to fetch clean article content' });
+    }
+  });
+
   // Vite dev middleware or static dist serving
   const isProd = process.env.NODE_ENV === 'production';
   if (!isProd) {

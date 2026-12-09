@@ -17,7 +17,20 @@ import {
   X,
 } from 'lucide-react';
 import { useStudy } from '../../context/StudyContext';
-import { saveOrShareFileNative } from '../../lib/androidBridge';
+import {
+  isNativeAndroid,
+  saveOrShareFileNative,
+  saveRollingAutoBackupNative,
+} from '../../lib/androidBridge';
+import {
+  readAutoBackupConfig,
+  readLocalAutoBackupSnapshot,
+  recordAutoBackupRun,
+  writeAutoBackupConfig,
+  writeLocalAutoBackupSnapshot,
+  type AutoBackupConfig,
+} from '../../lib/androidPowerEngine';
+import { formatLocalDateISO } from '../../lib/scheduler';
 import {
   computeCountsFromState,
   DEFAULT_MODULE_SELECTION,
@@ -73,7 +86,56 @@ export function BackupVaultModal() {
     DEFAULT_MODULE_SELECTION
   );
   const [busy, setBusy] = useState(false);
+  const [autoBackupCfg, setAutoBackupCfg] = useState<AutoBackupConfig>(() =>
+    readAutoBackupConfig()
+  );
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const handleRunAutoBackupNow = async () => {
+    try {
+      setBusy(true);
+      const json = await exportBackupArchive();
+      const todayISO = formatLocalDateISO();
+      const nativeRes = await saveRollingAutoBackupNative(todayISO, json);
+      writeLocalAutoBackupSnapshot(json);
+      const nextCfg = recordAutoBackupRun(autoBackupCfg, {
+        dateISO: todayISO,
+        savedAt: Date.now(),
+        filename: nativeRes.filename,
+        location: nativeRes.saved ? 'android-documents' : 'local-vault',
+      });
+      setAutoBackupCfg(nextCfg);
+      writeAutoBackupConfig(nextCfg);
+      showToast(
+        nativeRes.saved
+          ? `Auto-backup saved to Documents/BELIVER/auto-backups/${nativeRes.filename}`
+          : `Daily auto-backup snapshot saved locally (${nativeRes.filename})`,
+        'success'
+      );
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Auto-backup failed', 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDownloadLatestAutoBackup = () => {
+    const json = readLocalAutoBackupSnapshot();
+    if (!json) {
+      showToast('Run an auto-backup first to download it.', 'info');
+      return;
+    }
+    const filename =
+      autoBackupCfg.history[0]?.filename || `BELIVER-AutoBackup-${formatLocalDateISO()}.json`;
+    const blob = new Blob([json], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    a.click();
+    URL.revokeObjectURL(url);
+    showToast(`Downloaded ${filename}`, 'success');
+  };
 
   const liveCounts = useMemo(
     () =>
@@ -494,6 +556,92 @@ export function BackupVaultModal() {
               )}
             </div>
           )}
+
+          {/* Automatic Local Backup Safety Net */}
+          <div
+            data-testid="auto-backup-safety-net-card"
+            className="rounded-2xl border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/50 dark:bg-emerald-950/20 p-4 space-y-3"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="space-y-0.5">
+                <div className="flex items-center gap-1.5 text-xs font-bold text-slate-900 dark:text-white">
+                  <ShieldCheck className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+                  <span>Automatic Local Backup Safety Net</span>
+                </div>
+                <p className="text-[11px] text-slate-600 dark:text-slate-400">
+                  {isNativeAndroid()
+                    ? 'Saves a rolling 7-day backup automatically into Android Documents/BELIVER/auto-backups/.'
+                    : 'Automatically saves a daily safety snapshot locally (and writes to Android Documents on APK).'}
+                </p>
+              </div>
+              <label className="inline-flex items-center gap-2 text-xs font-bold cursor-pointer">
+                <input
+                  type="checkbox"
+                  data-testid="auto-backup-toggle"
+                  checked={autoBackupCfg.enabled}
+                  onChange={(e) => {
+                    const next = { ...autoBackupCfg, enabled: e.target.checked };
+                    setAutoBackupCfg(next);
+                    writeAutoBackupConfig(next);
+                    showToast(
+                      next.enabled
+                        ? 'Daily Automatic Backup enabled'
+                        : 'Daily Automatic Backup paused',
+                      'info'
+                    );
+                  }}
+                />
+                <span>{autoBackupCfg.enabled ? 'Daily ON' : 'Paused'}</span>
+              </label>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+              <span className="text-slate-600 dark:text-slate-300 font-mono">
+                {autoBackupCfg.lastBackupAt > 0
+                  ? `Last auto-backup: ${new Date(autoBackupCfg.lastBackupAt).toLocaleString([], {
+                      month: 'short',
+                      day: '2-digit',
+                      hour: '2-digit',
+                      minute: '2-digit',
+                    })}`
+                  : 'No daily auto-backup recorded yet'}
+              </span>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={busy}
+                  data-testid="auto-backup-run-now-btn"
+                  onClick={() => void handleRunAutoBackupNow()}
+                  className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold cursor-pointer disabled:opacity-50"
+                >
+                  Run Auto-Backup Now
+                </button>
+                {autoBackupCfg.history.length > 0 && !isNativeAndroid() && (
+                  <button
+                    type="button"
+                    onClick={handleDownloadLatestAutoBackup}
+                    className="px-2.5 py-1 rounded-lg border border-emerald-500/40 text-emerald-700 dark:text-emerald-300 text-[11px] font-bold hover:bg-emerald-500/10 cursor-pointer"
+                  >
+                    Download Latest
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {autoBackupCfg.history.length > 0 && (
+              <div className="flex flex-wrap gap-1.5 pt-1">
+                {autoBackupCfg.history.slice(0, 5).map((item) => (
+                  <span
+                    key={item.dateISO}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white dark:bg-slate-900 border border-emerald-200 dark:border-emerald-900 text-[10px] font-mono text-slate-600 dark:text-slate-300"
+                  >
+                    <CheckCircle2 className="w-3 h-3 text-emerald-500" />
+                    {item.dateISO}
+                  </span>
+                ))}
+              </div>
+            )}
+          </div>
 
           {/* Local IndexedDB Checkpoint Slots */}
           <div className="rounded-2xl border border-slate-200 dark:border-slate-800 p-4 space-y-3">

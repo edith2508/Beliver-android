@@ -1,6 +1,7 @@
 package com.beliver.studio;
 
 import android.content.Context;
+import android.content.SharedPreferences;
 import android.os.Build;
 import android.print.PrintAttributes;
 import android.print.PrintDocumentAdapter;
@@ -17,11 +18,14 @@ import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
 
+import java.lang.ref.WeakReference;
 import java.util.Locale;
 import java.util.UUID;
 
 @CapacitorPlugin(name = "BeliverNative")
 public class BeliverNativePlugin extends Plugin {
+    private static WeakReference<BeliverNativePlugin> activeInstance = new WeakReference<>(null);
+
     private TextToSpeech textToSpeech;
     private boolean ttsReady = false;
     private WebView activePrintWebView;
@@ -29,7 +33,24 @@ public class BeliverNativePlugin extends Plugin {
     @Override
     public void load() {
         super.load();
+        activeInstance = new WeakReference<>(this);
         initTtsIfNeeded();
+    }
+
+    public static void dispatchSharedContent(JSObject payload) {
+        BeliverNativePlugin inst = activeInstance.get();
+        if (inst != null && payload != null) {
+            inst.notifyListeners("sharedContent", payload);
+        }
+    }
+
+    public static void dispatchDeepLink(String url) {
+        BeliverNativePlugin inst = activeInstance.get();
+        if (inst != null && url != null && !url.isEmpty()) {
+            JSObject ev = new JSObject();
+            ev.put("url", url);
+            inst.notifyListeners("shortcutDeepLink", ev);
+        }
     }
 
     private void initTtsIfNeeded() {
@@ -179,6 +200,93 @@ public class BeliverNativePlugin extends Plugin {
             ((MainActivity) getActivity()).applySystemBarTheme(backgroundColor, isDarkTheme);
         }
         call.resolve();
+    }
+
+    @PluginMethod
+    public void consumePendingShare(PluginCall call) {
+        JSObject ret = new JSObject();
+        if (getActivity() instanceof MainActivity) {
+            JSObject pending = ((MainActivity) getActivity()).consumePendingSharePayload();
+            if (pending != null) {
+                ret.put("hasShare", true);
+                ret.put("text", pending.getString("text", ""));
+                ret.put("subject", pending.getString("subject", ""));
+                call.resolve(ret);
+                return;
+            }
+        }
+        ret.put("hasShare", false);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void consumePendingDeepLink(PluginCall call) {
+        JSObject ret = new JSObject();
+        if (getActivity() instanceof MainActivity) {
+            String url = ((MainActivity) getActivity()).consumePendingDeepLinkUrl();
+            if (url != null && !url.isEmpty()) {
+                ret.put("url", url);
+            }
+        }
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void updateWidgetData(PluginCall call) {
+        Context context = getContext();
+        if (context == null) {
+            call.resolve();
+            return;
+        }
+        String examTitle = call.getString("examTitle", "BELIVER Study Brief");
+        int countdownDays = call.getInt("countdownDays", -1);
+        int dueRevisions = call.getInt("dueRevisions", 0);
+        int dueTopics = call.getInt("dueTopics", 0);
+        int streakDays = call.getInt("streakDays", 0);
+        int focusMinutes = call.getInt("focusMinutes", 0);
+
+        SharedPreferences prefs = context.getSharedPreferences(BeliverWidgetProvider.PREFS_NAME, Context.MODE_PRIVATE);
+        prefs.edit()
+                .putString("examTitle", examTitle)
+                .putInt("countdownDays", countdownDays)
+                .putInt("dueRevisions", dueRevisions)
+                .putInt("dueTopics", dueTopics)
+                .putInt("streakDays", streakDays)
+                .putInt("focusMinutes", focusMinutes)
+                .apply();
+
+        BeliverWidgetProvider.refreshAllWidgets(context);
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void isDeviceLockAvailable(PluginCall call) {
+        boolean available = false;
+        if (getActivity() instanceof MainActivity) {
+            available = ((MainActivity) getActivity()).isDeviceLockSecure();
+        }
+        JSObject ret = new JSObject();
+        ret.put("available", available);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void authenticateDeviceLock(PluginCall call) {
+        if (!(getActivity() instanceof MainActivity)) {
+            JSObject ret = new JSObject();
+            ret.put("authenticated", false);
+            ret.put("reason", "unsupported");
+            call.resolve(ret);
+            return;
+        }
+        final String title = call.getString("title", "Unlock BELIVER");
+        final String description = call.getString("description", "Verify with Fingerprint, Face, or Device PIN");
+        ((MainActivity) getActivity()).requestDeviceAuthentication(title, description, (authenticated, reason) -> {
+            JSObject ret = new JSObject();
+            ret.put("authenticated", authenticated);
+            ret.put("reason", reason);
+            call.resolve(ret);
+        });
     }
 
     @Override

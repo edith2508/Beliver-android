@@ -3,64 +3,96 @@ import {
   ArrowLeft,
   ArrowRight,
   Bookmark,
+  BookOpen,
   Check,
   ChevronDown,
   ChevronUp,
+  CloudOff,
   Copy,
+  Download,
   ExternalLink,
   FilePlus2,
   Globe,
   History,
   Home,
+  Layers,
   Loader2,
   Lock,
   Monitor,
   Plus,
   RefreshCw,
   Search,
+  Shield,
+  ShieldOff,
   Smartphone,
+  Sparkles,
   Star,
-  Trash2,
   X,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
 import { useStudy } from '../../context/StudyContext';
 import type { CanvasTab } from '../../types/study';
+import { resolveApiUrl } from '../../lib/apiConfig';
+import { getSectionMemory, patchSectionMemory } from '../../lib/sectionMemory';
+import { addStudioSource } from '../../lib/studyStudioEngine';
 import { sanitizeExternalUrl } from '../../lib/urlHelpers';
 import {
   addInnerBrowserTab,
   BROWSER_HOME_SENTINEL,
   BROWSER_SEARCH_ENGINES,
   closeInnerBrowserTab,
+  deleteBrowserTabGroupList,
+  deleteOfflineArticleList,
   formatBrowserTabTitle,
   isBrowserHomeUrl,
   isGoogleAuthUrl,
   isSafeHttpUrl,
   makeNativeBrowserTabKey,
+  makeNativeBrowserTabPrefix,
   navigateInnerBrowserTab,
+  readAdBlockEnabled,
   readBrowserBookmarks,
+  readBrowserDownloads,
   readBrowserHistory,
   readBrowserPaneTabs,
+  readBrowserTabGroups,
+  readOfflineArticles,
   readPreferredSearchEngine,
+  recordBrowserDownloadList,
   recordBrowserHistoryList,
+  removeBrowserDownloadList,
+  removeBrowserHistoryEntry,
   resolveBrowserInputToUrl,
+  restoreTabGroupToPaneState,
+  saveBrowserTabGroupList,
+  saveOfflineArticleList,
   selectInnerBrowserTab,
   stepInnerBrowserTabHistory,
   toggleBrowserBookmarkList,
   updateInnerBrowserTabMeta,
+  writeAdBlockEnabled,
   writeBrowserBookmarks,
+  writeBrowserDownloads,
   writeBrowserHistory,
   writeBrowserPaneTabs,
+  writeBrowserTabGroups,
+  writeOfflineArticles,
   writePreferredSearchEngine,
   type BrowserBookmark,
+  type BrowserDownloadRecord,
   type BrowserHistoryEntry,
   type BrowserSearchEngineId,
+  type BrowserTabGroup,
   type InnerBrowserPaneState,
+  type OfflineWebArticle,
 } from '../../lib/canvasBrowserEngine';
 import {
   isNativeBrowserAvailable,
+  nativeBrowserClearHistory,
+  nativeBrowserCloseByPrefix,
   nativeBrowserCloseTab,
+  nativeBrowserExtractPage,
   nativeBrowserFindInPage,
   nativeBrowserFindNext,
   nativeBrowserGoBack,
@@ -68,6 +100,7 @@ import {
   nativeBrowserHideTab,
   nativeBrowserLoadUrl,
   nativeBrowserReload,
+  nativeBrowserSetAdBlock,
   nativeBrowserSetDesktopMode,
   nativeBrowserStop,
   openInExternalAndroidBrowser,
@@ -80,8 +113,20 @@ import {
   registerWebDriveSlot,
 } from './webDriveSessionRegistry';
 import { CanvasBrowserHome } from './CanvasBrowserHome';
+import {
+  CanvasBrowserDrawers,
+  type ActiveReaderArticle,
+  type BrowserDrawerPanel,
+} from './CanvasBrowserDrawers';
 
-type BrowserDrawerPanel = 'none' | 'bookmarks' | 'history';
+function escapeHtml(raw: string): string {
+  return raw
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
 
 export function CanvasDedicatedBrowserPane({
   tab,
@@ -97,8 +142,10 @@ export function CanvasDedicatedBrowserPane({
     notes,
     updateNote,
     createNote,
+    addResource,
     openInCanvas,
     updateCanvasTabMeta,
+    setActiveSection,
     showToast,
   } = useStudy();
 
@@ -110,11 +157,24 @@ export function CanvasDedicatedBrowserPane({
   const [searchEngine, setSearchEngine] = useState<BrowserSearchEngineId>(() =>
     readPreferredSearchEngine()
   );
+  const [adBlockEnabled, setAdBlockEnabled] = useState<boolean>(() => readAdBlockEnabled());
   const [bookmarks, setBookmarks] = useState<BrowserBookmark[]>(() => readBrowserBookmarks());
   const [historyItems, setHistoryItems] = useState<BrowserHistoryEntry[]>(() =>
     readBrowserHistory()
   );
+  const [offlineArticles, setOfflineArticles] = useState<OfflineWebArticle[]>(() =>
+    readOfflineArticles()
+  );
+  const [downloads, setDownloads] = useState<BrowserDownloadRecord[]>(() =>
+    readBrowserDownloads()
+  );
+  const [tabGroups, setTabGroups] = useState<BrowserTabGroup[]>(() => readBrowserTabGroups());
+
   const [drawerPanel, setDrawerPanel] = useState<BrowserDrawerPanel>('none');
+  const [readerLoading, setReaderLoading] = useState(false);
+  const [readerArticle, setReaderArticle] = useState<ActiveReaderArticle | null>(null);
+  const [readerError, setReaderError] = useState<string | null>(null);
+
   const [findOpen, setFindOpen] = useState(false);
   const [findQuery, setFindQuery] = useState('');
   const [copiedUrl, setCopiedUrl] = useState(false);
@@ -131,6 +191,7 @@ export function CanvasDedicatedBrowserPane({
         loading: boolean;
         progress: number;
         isSecure: boolean;
+        blockedCount: number;
         error?: string;
       }
     >
@@ -139,6 +200,13 @@ export function CanvasDedicatedBrowserPane({
   const slotElRef = useRef<HTMLDivElement | null>(null);
   const omniInputRef = useRef<HTMLInputElement | null>(null);
   const omniFocusedRef = useRef(false);
+
+  // Sync optional Ad Blocker preference to native Android engine on mount/change
+  useEffect(() => {
+    if (isNativeAndroidBrowser) {
+      nativeBrowserSetAdBlock(adBlockEnabled);
+    }
+  }, [adBlockEnabled, isNativeAndroidBrowser]);
 
   // Persist inner tabs cleanly per Canvas browser pane
   useEffect(() => {
@@ -163,14 +231,13 @@ export function CanvasDedicatedBrowserPane({
 
   const [omniValue, setOmniValue] = useState<string>(() => (isHomePage ? '' : effectiveUrl));
 
-  // Keep omni-bar synchronized with active tab navigation unless user is actively typing
   useEffect(() => {
     if (!omniFocusedRef.current) {
       setOmniValue(isHomePage ? '' : effectiveUrl);
     }
   }, [activeInnerTab.id, effectiveUrl, isHomePage]);
 
-  // Keep outer Canvas tab title/url gently synced with the active inner browser tab
+  // Sync outer Canvas tab title/url with active inner browser tab
   useEffect(() => {
     const desiredTitle = isHomePage
       ? 'Web Browser'
@@ -184,10 +251,10 @@ export function CanvasDedicatedBrowserPane({
     }
   }, [tab.id, tab.title, tab.url, effectiveTitle, effectiveUrl, isHomePage, updateCanvasTabMeta]);
 
-  // Subscribe to native Android WebView state events for ALL inner tabs belonging to this Canvas pane
+  // Subscribe to native Android WebView state & download events for this pane
   useEffect(() => {
     if (!isNativeAndroidBrowser) return;
-    const prefix = `${tab.id}::`;
+    const prefix = makeNativeBrowserTabPrefix(tab.id);
     const unsubState = subscribeNativeBrowserState((ev: NativeBrowserStateEvent) => {
       if (!ev.tabId.startsWith(prefix)) return;
       const innerTabId = ev.tabId.slice(prefix.length);
@@ -201,6 +268,7 @@ export function CanvasDedicatedBrowserPane({
           loading: Boolean(ev.loading),
           progress: ev.progress ?? 100,
           isSecure: Boolean(ev.isSecure),
+          blockedCount: ev.blockedCount ?? 0,
           error: ev.error,
         },
       }));
@@ -227,7 +295,19 @@ export function CanvasDedicatedBrowserPane({
 
     const unsubDownload = subscribeNativeBrowserDownload((ev) => {
       if (!ev.tabId.startsWith(prefix)) return;
-      showToast(`Downloading ${ev.filename || 'file'} to Android Downloads`, 'success');
+      if (ev.url && isSafeHttpUrl(ev.url)) {
+        setDownloads((prev) => {
+          const next = recordBrowserDownloadList(prev, {
+            url: ev.url,
+            filename: ev.filename,
+            mimeType: ev.mimeType,
+            sizeBytes: ev.contentLength,
+          });
+          writeBrowserDownloads(next);
+          return next;
+        });
+      }
+      showToast(`Saved ${ev.filename || 'file'} to Downloads Vault`, 'success');
     });
 
     return () => {
@@ -409,17 +489,266 @@ export function CanvasDedicatedBrowserPane({
       nativeBrowserSetDesktopMode(activeNativeKey, nextDesktop);
     }
     showToast(nextDesktop ? 'Desktop site view enabled' : 'Mobile site view enabled', 'info');
-  }, [activeInnerTab.desktopMode, activeInnerTab.id, activeNativeKey, isHomePage, isNativeAndroidBrowser, showToast]);
+  }, [
+    activeInnerTab.desktopMode,
+    activeInnerTab.id,
+    activeNativeKey,
+    isHomePage,
+    isNativeAndroidBrowser,
+    showToast,
+  ]);
+
+  const handleToggleAdBlock = useCallback(() => {
+    const next = !adBlockEnabled;
+    setAdBlockEnabled(next);
+    writeAdBlockEnabled(next);
+    if (isNativeAndroidBrowser) {
+      nativeBrowserSetAdBlock(next);
+    }
+    showToast(
+      next ? 'Ad & tracker blocker enabled' : 'Ad & tracker blocker paused (optional)',
+      'info'
+    );
+  }, [adBlockEnabled, isNativeAndroidBrowser, showToast]);
 
   const handleAdjustZoom = useCallback(
     (delta: number) => {
-      const nextZoom = Math.round(Math.max(0.6, Math.min(2.0, activeInnerTab.zoom + delta)) * 10) / 10;
+      const nextZoom =
+        Math.round(Math.max(0.6, Math.min(2.0, activeInnerTab.zoom + delta)) * 10) / 10;
       setPaneState((prev) =>
         updateInnerBrowserTabMeta(prev, activeInnerTab.id, { zoom: nextZoom })
       );
     },
     [activeInnerTab.id, activeInnerTab.zoom]
   );
+
+  // Clean article extraction (Android WebView JS first -> backend /api/browser/extract fallback)
+  const extractCurrentPageArticle = useCallback(async (): Promise<ActiveReaderArticle | null> => {
+    if (!effectiveUrl || isHomePage || !isSafeHttpUrl(effectiveUrl)) {
+      return null;
+    }
+
+    if (isNativeAndroidBrowser) {
+      const nativeExtracted = await nativeBrowserExtractPage(activeNativeKey);
+      if (
+        nativeExtracted?.ok &&
+        Array.isArray(nativeExtracted.paragraphs) &&
+        nativeExtracted.paragraphs.length > 0
+      ) {
+        return {
+          title: formatBrowserTabTitle(nativeExtracted.title || effectiveTitle, effectiveUrl),
+          url: nativeExtracted.url || effectiveUrl,
+          paragraphs: nativeExtracted.paragraphs,
+        };
+      }
+    }
+
+    const apiEndpoint = resolveApiUrl('/api/browser/extract');
+    if (apiEndpoint) {
+      try {
+        const res = await fetch(apiEndpoint, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ url: effectiveUrl }),
+        });
+        const data = (await res.json()) as {
+          ok?: boolean;
+          title?: string;
+          url?: string;
+          paragraphs?: string[];
+          error?: string;
+        };
+        if (res.ok && data.ok && Array.isArray(data.paragraphs) && data.paragraphs.length > 0) {
+          return {
+            title: formatBrowserTabTitle(data.title || effectiveTitle, effectiveUrl),
+            url: data.url || effectiveUrl,
+            paragraphs: data.paragraphs,
+          };
+        }
+        throw new Error(data.error || 'Page did not expose readable article text.');
+      } catch (err) {
+        throw new Error(
+          err instanceof Error
+            ? err.message
+            : 'Unable to extract article text on this network.'
+        );
+      }
+    }
+
+    // Offline / standalone fallback summary
+    return {
+      title: formatBrowserTabTitle(effectiveTitle, effectiveUrl),
+      url: effectiveUrl,
+      paragraphs: [
+        `Saved reference page from ${effectiveUrl}. Open this page inside the BELIVER Android APK for full on-device Reader extraction.`,
+      ],
+    };
+  }, [activeNativeKey, effectiveTitle, effectiveUrl, isHomePage, isNativeAndroidBrowser]);
+
+  const handleOpenReaderMode = useCallback(async () => {
+    if (drawerPanel === 'reader') {
+      setDrawerPanel('none');
+      return;
+    }
+    if (!effectiveUrl || isHomePage) {
+      showToast('Open a webpage first to use Reader Mode.', 'info');
+      return;
+    }
+    setDrawerPanel('reader');
+    setReaderLoading(true);
+    setReaderError(null);
+    setReaderArticle(null);
+    try {
+      const article = await extractCurrentPageArticle();
+      if (article) {
+        setReaderArticle(article);
+      } else {
+        setReaderError('No readable content found on this page.');
+      }
+    } catch (err) {
+      setReaderError(err instanceof Error ? err.message : 'Failed to extract page text.');
+    } finally {
+      setReaderLoading(false);
+    }
+  }, [drawerPanel, effectiveUrl, extractCurrentPageArticle, isHomePage, showToast]);
+
+  const handleSaveArticleOffline = useCallback(
+    (article: ActiveReaderArticle) => {
+      setOfflineArticles((prev) => {
+        const next = saveOfflineArticleList(prev, {
+          title: article.title,
+          url: article.url,
+          paragraphs: article.paragraphs,
+        });
+        writeOfflineArticles(next);
+        return next;
+      });
+      showToast(`Saved "${article.title}" for Offline Reading`, 'success');
+    },
+    [showToast]
+  );
+
+  const handleTriggerSaveCurrentOffline = useCallback(async () => {
+    if (!effectiveUrl || isHomePage) {
+      showToast('Open an article webpage first to save it offline.', 'info');
+      return;
+    }
+    showToast('Saving article for offline reading...', 'info');
+    try {
+      const article = await extractCurrentPageArticle();
+      if (article) {
+        handleSaveArticleOffline(article);
+      }
+    } catch {
+      // Fallback: save bookmark reference even if extraction blocked
+      handleSaveArticleOffline({
+        title: formatBrowserTabTitle(effectiveTitle, effectiveUrl),
+        url: effectiveUrl,
+        paragraphs: [
+          `Reference saved from ${effectiveUrl}. Some dynamic pages require Android on-device Reader extraction.`,
+        ],
+      });
+    }
+  }, [
+    effectiveTitle,
+    effectiveUrl,
+    extractCurrentPageArticle,
+    handleSaveArticleOffline,
+    isHomePage,
+    showToast,
+  ]);
+
+  const handleSaveArticleToNote = useCallback(
+    (article: ActiveReaderArticle) => {
+      const safeTitle = escapeHtml(article.title);
+      const safeHref = escapeHtml(article.url);
+      const bodyParagraphs = article.paragraphs
+        .slice(0, 35)
+        .map((p) => `<p>${escapeHtml(p)}</p>`)
+        .join('');
+      const created = createNote({
+        title: `Article: ${article.title}`,
+        contentHtml: `<h2>${safeTitle}</h2><p><strong>Source:</strong> <a href="${safeHref}" target="_blank" rel="noopener noreferrer">${safeHref}</a></p>${bodyParagraphs}`,
+        subjectId: tab.subjectId,
+        topicId: tab.topicId,
+      });
+      openInCanvas({
+        kind: 'note',
+        entityId: created.id,
+        title: created.title,
+        subjectId: created.subjectId,
+        topicId: created.topicId,
+        targetPane: 'split',
+      });
+      setDrawerPanel('none');
+      showToast(`Saved article into Smart Note "${created.title}"`, 'success');
+    },
+    [createNote, openInCanvas, showToast, tab.subjectId, tab.topicId]
+  );
+
+  const handleSendArticleToStudio = useCallback(
+    (article: ActiveReaderArticle) => {
+      const textContent = article.paragraphs.join('\n\n').slice(0, 14000);
+      const currentPractice = getSectionMemory().practice;
+      const prevStudio = currentPractice.studio || {};
+      const nextSources = addStudioSource(prevStudio.sources || [], {
+        id: `web-src-${Date.now()}`,
+        title: article.title,
+        kind: 'url',
+        url: article.url,
+        content: textContent || `Web Reference: ${article.url}`,
+      });
+      patchSectionMemory('practice', {
+        ...currentPractice,
+        studioTab: 'studio',
+        studio: {
+          ...prevStudio,
+          sources: nextSources,
+        },
+      });
+      addResource({
+        title: article.title,
+        kind: 'web',
+        url: article.url,
+        extractedText: textContent.slice(0, 6000),
+        subjectId: tab.subjectId || '',
+        topicId: tab.topicId || '',
+        pinned: false,
+        tags: ['browser', 'study-studio'],
+      });
+      showToast(`Sent "${article.title}" to Study Studio & Resource Library`, 'success');
+      setActiveSection('practice');
+    },
+    [addResource, setActiveSection, showToast, tab.subjectId, tab.topicId]
+  );
+
+  const handleQuickSendPageToStudio = useCallback(async () => {
+    if (!effectiveUrl || isHomePage) {
+      showToast('Open a webpage first to send it to Study Studio.', 'info');
+      return;
+    }
+    try {
+      const article = await extractCurrentPageArticle();
+      if (article) {
+        handleSendArticleToStudio(article);
+        return;
+      }
+    } catch {
+      // fall through to URL-only source
+    }
+    handleSendArticleToStudio({
+      title: formatBrowserTabTitle(effectiveTitle, effectiveUrl),
+      url: effectiveUrl,
+      paragraphs: [`Reference study webpage: ${effectiveUrl}`],
+    });
+  }, [
+    effectiveTitle,
+    effectiveUrl,
+    extractCurrentPageArticle,
+    handleSendArticleToStudio,
+    isHomePage,
+    showToast,
+  ]);
 
   const isBookmarked = useMemo(() => {
     if (!effectiveUrl || isHomePage) return false;
@@ -450,6 +779,23 @@ export function CanvasDedicatedBrowserPane({
     [bookmarks]
   );
 
+  const handleDeleteHistoryItem = useCallback((id: string) => {
+    setHistoryItems((prev) => {
+      const next = removeBrowserHistoryEntry(prev, id);
+      writeBrowserHistory(next);
+      return next;
+    });
+  }, []);
+
+  const handleClearAllHistory = useCallback(() => {
+    setHistoryItems([]);
+    writeBrowserHistory([]);
+    if (isNativeAndroidBrowser) {
+      nativeBrowserClearHistory();
+    }
+    showToast('Browsing history deleted', 'info');
+  }, [isNativeAndroidBrowser, showToast]);
+
   const handleCopyUrl = useCallback(async () => {
     if (!effectiveUrl || isHomePage) return;
     try {
@@ -462,14 +808,17 @@ export function CanvasDedicatedBrowserPane({
     }
   }, [effectiveUrl, isHomePage, showToast]);
 
-  const handleOpenExternal = useCallback(() => {
-    if (!effectiveUrl || !isSafeHttpUrl(effectiveUrl)) return;
-    if (isNativeAndroidBrowser) {
-      void openInExternalAndroidBrowser(effectiveUrl);
-    } else {
-      window.open(effectiveUrl, '_blank', 'noopener,noreferrer');
-    }
-  }, [effectiveUrl, isNativeAndroidBrowser]);
+  const handleOpenExternalUrl = useCallback(
+    (url: string) => {
+      if (!url || !isSafeHttpUrl(url)) return;
+      if (isNativeAndroidBrowser) {
+        void openInExternalAndroidBrowser(url);
+      } else {
+        window.open(url, '_blank', 'noopener,noreferrer');
+      }
+    },
+    [isNativeAndroidBrowser]
+  );
 
   const handleClipToNote = useCallback(() => {
     if (!effectiveUrl || isHomePage) {
@@ -477,15 +826,8 @@ export function CanvasDedicatedBrowserPane({
       return;
     }
     const cleanTitle = formatBrowserTabTitle(effectiveTitle, effectiveUrl);
-    const esc = (s: string) =>
-      s
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;')
-        .replace(/'/g, '&#39;');
-    const safeHref = esc(effectiveUrl);
-    const safeLabel = esc(cleanTitle);
+    const safeHref = escapeHtml(effectiveUrl);
+    const safeLabel = escapeHtml(cleanTitle);
     const clipHtml = `<p><a href="${safeHref}" target="_blank" rel="noopener noreferrer">${safeLabel}</a></p>`;
     const openNoteTab = canvasWorkspace.tabs.find((t) => t.kind === 'note' && t.entityId);
     const targetNote = openNoteTab ? notes.find((n) => n.id === openNoteTab.entityId) : null;
@@ -525,6 +867,48 @@ export function CanvasDedicatedBrowserPane({
     updateNote,
   ]);
 
+  const handleOpenDownloadInCanvas = useCallback(
+    (rec: BrowserDownloadRecord) => {
+      setDrawerPanel('none');
+      openInCanvas({
+        kind: 'web',
+        entityId: `download-${rec.id}`,
+        title: rec.filename,
+        url: rec.url,
+        targetPane: 'split',
+      });
+      showToast(`Opened ${rec.filename} in Canvas Study`, 'success');
+    },
+    [openInCanvas, showToast]
+  );
+
+  const handleSaveCurrentTabGroup = useCallback(
+    (name: string) => {
+      const next = saveBrowserTabGroupList(tabGroups, name, paneState.tabs);
+      if (next.length === tabGroups.length) {
+        showToast('Open at least one website tab first to save a Tab Group.', 'info');
+        return;
+      }
+      setTabGroups(next);
+      writeBrowserTabGroups(next);
+      showToast(`Saved Study Tab Group "${next[0].name}"`, 'success');
+    },
+    [paneState.tabs, showToast, tabGroups]
+  );
+
+  const handleRestoreTabGroup = useCallback(
+    (group: BrowserTabGroup) => {
+      if (isNativeAndroidBrowser) {
+        nativeBrowserCloseByPrefix(makeNativeBrowserTabPrefix(tab.id));
+      }
+      const nextState = restoreTabGroupToPaneState(group);
+      setPaneState(nextState);
+      setDrawerPanel('none');
+      showToast(`Opened "${group.name}" (${nextState.tabs.length} tabs)`, 'success');
+    },
+    [isNativeAndroidBrowser, showToast, tab.id]
+  );
+
   const handleToggleFind = useCallback(() => {
     if (isHomePage) return;
     setDrawerPanel('none');
@@ -547,7 +931,6 @@ export function CanvasDedicatedBrowserPane({
     [activeNativeKey, isNativeAndroidBrowser]
   );
 
-  // Determine whether the web viewport (native Android WebView or web preview iframe) should show right now
   const iframeBlockedOnWeb =
     !isNativeAndroidBrowser &&
     !isHomePage &&
@@ -611,13 +994,16 @@ export function CanvasDedicatedBrowserPane({
     findOpen,
   ]);
 
-  // Notify slot layout movement whenever find bar opens/closes
   useEffect(() => {
     notifyWebDriveSlotsLayoutMoved();
   }, [findOpen, paneState.tabs.length]);
 
   const isSecureUrl = !isHomePage && effectiveUrl.startsWith('https://');
   const zoomPercent = Math.round(activeInnerTab.zoom * 100);
+  const blockedCount = activeNativeMeta?.blockedCount ?? 0;
+  const savableTabsCount = paneState.tabs.filter(
+    (t) => !isBrowserHomeUrl(t.url) && isSafeHttpUrl(t.url)
+  ).length;
 
   return (
     <div
@@ -692,7 +1078,7 @@ export function CanvasDedicatedBrowserPane({
         </button>
       </div>
 
-      {/* Row 2: Dedicated Browser Navigation, Omni-Bar & Browser Tools */}
+      {/* Row 2: Dedicated Browser Navigation, Omni-Bar & Smart Study Browser Tools */}
       <div
         data-testid={`browser-toolbar-${tab.id}`}
         className="flex flex-wrap items-center gap-1.5 px-2 py-1.5 border-b border-[var(--theme-border)] bg-[var(--theme-bg-surface)] shrink-0"
@@ -744,7 +1130,7 @@ export function CanvasDedicatedBrowserPane({
           </button>
         </div>
 
-        {/* Unified Omni-Bar (Search Engine + URL/Query + Bookmark Star) */}
+        {/* Unified Omni-Bar */}
         <form
           onSubmit={(e) => {
             e.preventDefault();
@@ -826,8 +1212,134 @@ export function CanvasDedicatedBrowserPane({
           </button>
         </form>
 
-        {/* Browser-native utility tools */}
+        {/* Browser-native & Smart Study Tools */}
         <div className="flex items-center gap-0.5 max-w-full overflow-x-auto no-scrollbar shrink-0">
+          {/* Optional Ad & Tracker Blocker */}
+          <button
+            type="button"
+            onClick={handleToggleAdBlock}
+            data-testid={`browser-adblock-toggle-${tab.id}`}
+            data-enabled={adBlockEnabled ? 'true' : 'false'}
+            title={
+              adBlockEnabled
+                ? `Ad Blocker ON${blockedCount > 0 ? ` (${blockedCount} blocked)` : ''} — tap to disable`
+                : 'Ad Blocker OFF — tap to enable'
+            }
+            aria-label="Toggle optional ad blocker"
+            className={`inline-flex items-center gap-0.5 px-1.5 py-1.5 rounded-lg cursor-pointer text-[10px] font-bold ${
+              adBlockEnabled
+                ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                : 'text-[var(--theme-text-muted)] hover:bg-[var(--theme-bg-elevated)]'
+            }`}
+          >
+            {adBlockEnabled ? (
+              <Shield className="w-3.5 h-3.5" />
+            ) : (
+              <ShieldOff className="w-3.5 h-3.5" />
+            )}
+            {adBlockEnabled && blockedCount > 0 && (
+              <span className="font-mono leading-none">{blockedCount}</span>
+            )}
+          </button>
+
+          {/* Distraction-Free Reader Mode */}
+          <button
+            type="button"
+            onClick={() => void handleOpenReaderMode()}
+            disabled={isHomePage}
+            data-testid={`browser-reader-btn-${tab.id}`}
+            title="Reader Mode (clean text + save offline)"
+            aria-label="Toggle reader mode"
+            className={`p-1.5 rounded-lg cursor-pointer disabled:opacity-35 ${
+              drawerPanel === 'reader'
+                ? 'bg-[var(--theme-accent)]/15 text-[var(--theme-accent)]'
+                : 'text-[var(--theme-text-secondary)] hover:bg-[var(--theme-bg-elevated)]'
+            }`}
+          >
+            <BookOpen className="w-3.5 h-3.5" />
+          </button>
+
+          {/* Offline Web Articles Vault */}
+          <button
+            type="button"
+            onClick={() => setDrawerPanel((prev) => (prev === 'offline' ? 'none' : 'offline'))}
+            data-testid={`browser-offline-btn-${tab.id}`}
+            title={`Offline Web Articles (${offlineArticles.length})`}
+            aria-label="Offline saved articles"
+            className={`inline-flex items-center gap-0.5 px-1.5 py-1.5 rounded-lg cursor-pointer text-[10px] font-mono ${
+              drawerPanel === 'offline'
+                ? 'bg-emerald-500/15 text-emerald-500'
+                : 'text-[var(--theme-text-secondary)] hover:bg-[var(--theme-bg-elevated)]'
+            }`}
+          >
+            <CloudOff className="w-3.5 h-3.5" />
+            {offlineArticles.length > 0 && <span>{offlineArticles.length}</span>}
+          </button>
+
+          {/* Desktop / Mobile Site Mode (Desktop Default) */}
+          <button
+            type="button"
+            onClick={handleToggleDesktopMode}
+            title={
+              activeInnerTab.desktopMode
+                ? 'Desktop Site ON (default) — tap for Mobile Site'
+                : 'Mobile Site ON — tap for Desktop Site'
+            }
+            aria-label="Toggle desktop site"
+            data-testid={`browser-desktop-toggle-${tab.id}`}
+            data-desktop={activeInnerTab.desktopMode ? 'true' : 'false'}
+            className={`p-1.5 rounded-lg cursor-pointer ${
+              activeInnerTab.desktopMode
+                ? 'bg-[var(--theme-accent)]/15 text-[var(--theme-accent)]'
+                : 'text-[var(--theme-text-secondary)] hover:bg-[var(--theme-bg-elevated)]'
+            }`}
+          >
+            {activeInnerTab.desktopMode ? (
+              <Monitor className="w-3.5 h-3.5" />
+            ) : (
+              <Smartphone className="w-3.5 h-3.5" />
+            )}
+          </button>
+
+          {/* Saved Tab Groups (Reusable Study Sessions) */}
+          <button
+            type="button"
+            onClick={() =>
+              setDrawerPanel((prev) => (prev === 'tabgroups' ? 'none' : 'tabgroups'))
+            }
+            data-testid={`browser-tabgroups-btn-${tab.id}`}
+            title={`Saved Study Tab Groups (${tabGroups.length})`}
+            aria-label="Saved browser tab groups"
+            className={`inline-flex items-center gap-0.5 px-1.5 py-1.5 rounded-lg cursor-pointer text-[10px] font-mono ${
+              drawerPanel === 'tabgroups'
+                ? 'bg-violet-500/15 text-violet-500'
+                : 'text-[var(--theme-text-secondary)] hover:bg-[var(--theme-bg-elevated)]'
+            }`}
+          >
+            <Layers className="w-3.5 h-3.5" />
+            {tabGroups.length > 0 && <span>{tabGroups.length}</span>}
+          </button>
+
+          {/* Downloads Vault */}
+          <button
+            type="button"
+            onClick={() =>
+              setDrawerPanel((prev) => (prev === 'downloads' ? 'none' : 'downloads'))
+            }
+            data-testid={`browser-downloads-btn-${tab.id}`}
+            title={`Downloads Vault (${downloads.length})`}
+            aria-label="Browser downloads vault"
+            className={`inline-flex items-center gap-0.5 px-1.5 py-1.5 rounded-lg cursor-pointer text-[10px] font-mono ${
+              drawerPanel === 'downloads'
+                ? 'bg-sky-500/15 text-sky-500'
+                : 'text-[var(--theme-text-secondary)] hover:bg-[var(--theme-bg-elevated)]'
+            }`}
+          >
+            <Download className="w-3.5 h-3.5" />
+            {downloads.length > 0 && <span>{downloads.length}</span>}
+          </button>
+
+          {/* Find in Page */}
           <button
             type="button"
             onClick={handleToggleFind}
@@ -844,27 +1356,8 @@ export function CanvasDedicatedBrowserPane({
             <Search className="w-3.5 h-3.5" />
           </button>
 
-          <button
-            type="button"
-            onClick={handleToggleDesktopMode}
-            title={activeInnerTab.desktopMode ? 'Switch to Mobile Site' : 'Request Desktop Site'}
-            aria-label="Toggle desktop site"
-            data-testid={`browser-desktop-toggle-${tab.id}`}
-            className={`p-1.5 rounded-lg cursor-pointer ${
-              activeInnerTab.desktopMode
-                ? 'bg-[var(--theme-accent)]/15 text-[var(--theme-accent)]'
-                : 'text-[var(--theme-text-secondary)] hover:bg-[var(--theme-bg-elevated)]'
-            }`}
-          >
-            {activeInnerTab.desktopMode ? (
-              <Monitor className="w-3.5 h-3.5" />
-            ) : (
-              <Smartphone className="w-3.5 h-3.5" />
-            )}
-          </button>
-
           {/* Compact Text Zoom Controls */}
-          <div className="hidden sm:inline-flex items-center rounded-lg border border-[var(--theme-border)] bg-[var(--theme-bg-elevated)]/70">
+          <div className="hidden lg:inline-flex items-center rounded-lg border border-[var(--theme-border)] bg-[var(--theme-bg-elevated)]/70">
             <button
               type="button"
               onClick={() => handleAdjustZoom(-0.1)}
@@ -926,7 +1419,7 @@ export function CanvasDedicatedBrowserPane({
           <button
             type="button"
             onClick={() => setDrawerPanel((prev) => (prev === 'history' ? 'none' : 'history'))}
-            title="Browsing History"
+            title="Browsing History (deletable)"
             aria-label="Browsing history"
             data-testid={`browser-history-btn-${tab.id}`}
             className={`p-1.5 rounded-lg cursor-pointer ${
@@ -942,7 +1435,7 @@ export function CanvasDedicatedBrowserPane({
             type="button"
             onClick={handleClipToNote}
             disabled={isHomePage}
-            title="Clip current link to Canvas Note"
+            title="Save page link to Canvas Note"
             aria-label="Clip link to note"
             className="p-1.5 rounded-lg text-[var(--theme-text-secondary)] hover:bg-[var(--theme-bg-elevated)] disabled:opacity-35 cursor-pointer"
           >
@@ -951,7 +1444,18 @@ export function CanvasDedicatedBrowserPane({
 
           <button
             type="button"
-            onClick={handleOpenExternal}
+            onClick={() => void handleQuickSendPageToStudio()}
+            disabled={isHomePage}
+            title="Send page to Study Studio (Quiz / Flashcards / Mind Map)"
+            aria-label="Send page to Study Studio"
+            className="p-1.5 rounded-lg text-indigo-500 hover:bg-indigo-500/10 disabled:opacity-35 cursor-pointer"
+          >
+            <Sparkles className="w-3.5 h-3.5" />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => handleOpenExternalUrl(effectiveUrl)}
             disabled={isHomePage}
             title="Open in External Browser"
             aria-label="Open in external browser"
@@ -1029,138 +1533,85 @@ export function CanvasDedicatedBrowserPane({
         )}
       </div>
 
-      {/* Main Content Area: Bookmarks Drawer / History Drawer / Speed Dial Home / Live Web Viewport */}
-      {drawerPanel === 'bookmarks' ? (
-        <div
-          data-testid={`browser-bookmarks-panel-${tab.id}`}
-          className="flex-1 overflow-y-auto p-4 bg-[var(--theme-bg-surface)]"
-        >
-          <div className="max-w-xl mx-auto space-y-3">
-            <div className="flex items-center justify-between">
-              <h3 className="text-xs font-bold uppercase tracking-wider text-[var(--theme-text-muted)] inline-flex items-center gap-1.5">
-                <Bookmark className="w-3.5 h-3.5 text-amber-500" />
-                Browser Bookmarks ({bookmarks.length})
-              </h3>
-              <button
-                type="button"
-                onClick={() => setDrawerPanel('none')}
-                className="px-2.5 py-1 rounded-lg border border-[var(--theme-border)] text-xs font-medium hover:bg-[var(--theme-bg-elevated)] cursor-pointer"
-              >
-                Done
-              </button>
-            </div>
-            {bookmarks.length === 0 ? (
-              <div className="rounded-xl border border-dashed border-[var(--theme-border)] p-6 text-center text-xs text-[var(--theme-text-muted)]">
-                No bookmarks yet. Tap the star icon in the address bar on any page to save it here.
-              </div>
-            ) : (
-              <div className="space-y-1.5">
-                {bookmarks.map((bm) => (
-                  <div
-                    key={bm.id}
-                    className="flex items-center gap-2 px-3 py-2 rounded-xl border border-[var(--theme-border)] bg-[var(--theme-bg-elevated)] hover:border-[var(--theme-accent)]"
-                  >
-                    <button
-                      type="button"
-                      onClick={() => navigateActiveTabToInput(bm.url)}
-                      className="flex-1 min-w-0 text-left cursor-pointer"
-                    >
-                      <div className="text-xs font-semibold truncate">{bm.title}</div>
-                      <div className="text-[10px] font-mono text-[var(--theme-text-muted)] truncate">
-                        {bm.url}
-                      </div>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => openUrlInNewInnerTab(bm.url, bm.title)}
-                      title="Open in new tab"
-                      className="p-1.5 rounded-lg text-[var(--theme-text-secondary)] hover:bg-[var(--theme-bg-surface)] hover:text-[var(--theme-accent)] cursor-pointer shrink-0"
-                    >
-                      <Plus className="w-3.5 h-3.5" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleRemoveBookmark(bm.url)}
-                      title="Delete bookmark"
-                      className="p-1.5 rounded-lg text-[var(--theme-text-muted)] hover:text-rose-500 hover:bg-rose-500/10 cursor-pointer shrink-0"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-        </div>
-      ) : drawerPanel === 'history' ? (
-        <div
-          data-testid={`browser-history-panel-${tab.id}`}
-          className="flex-1 overflow-y-auto p-4 bg-[var(--theme-bg-surface)]"
-        >
-          <div className="max-w-xl mx-auto space-y-3">
-            <div className="flex items-center justify-between gap-2">
-              <h3 className="text-xs font-bold uppercase tracking-wider text-[var(--theme-text-muted)] inline-flex items-center gap-1.5">
-                <History className="w-3.5 h-3.5 text-[var(--theme-accent)]" />
-                Recent Browsing History ({historyItems.length})
-              </h3>
-              <div className="flex items-center gap-1.5">
-                {historyItems.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setHistoryItems([]);
-                      writeBrowserHistory([]);
-                      showToast('Browsing history cleared', 'info');
-                    }}
-                    className="px-2.5 py-1 rounded-lg border border-rose-500/30 text-rose-500 text-xs font-medium hover:bg-rose-500/10 cursor-pointer"
-                  >
-                    Clear All
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={() => setDrawerPanel('none')}
-                  className="px-2.5 py-1 rounded-lg border border-[var(--theme-border)] text-xs font-medium hover:bg-[var(--theme-bg-elevated)] cursor-pointer"
-                >
-                  Done
-                </button>
-              </div>
-            </div>
-            {historyItems.length === 0 ? (
-              <div className="rounded-xl border border-dashed border-[var(--theme-border)] p-6 text-center text-xs text-[var(--theme-text-muted)]">
-                Pages you visit in BELIVER Browser will appear here for quick access.
-              </div>
-            ) : (
-              <div className="space-y-1.5">
-                {historyItems.map((item) => (
-                  <div
-                    key={item.id}
-                    className="flex items-center gap-2 px-3 py-2 rounded-xl border border-[var(--theme-border)] bg-[var(--theme-bg-elevated)] hover:border-[var(--theme-accent)]"
-                  >
-                    <button
-                      type="button"
-                      onClick={() => navigateActiveTabToInput(item.url)}
-                      className="flex-1 min-w-0 text-left cursor-pointer"
-                    >
-                      <div className="text-xs font-semibold truncate">{item.title}</div>
-                      <div className="text-[10px] font-mono text-[var(--theme-text-muted)] truncate">
-                        {item.url}
-                      </div>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => openUrlInNewInnerTab(item.url, item.title)}
-                      title="Open in new tab"
-                      className="p-1.5 rounded-lg text-[var(--theme-text-secondary)] hover:bg-[var(--theme-bg-surface)] hover:text-[var(--theme-accent)] cursor-pointer shrink-0"
-                    >
-                      <Plus className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-        </div>
+      {/* Main Content Area: Smart Drawers / Reader / Speed Dial Home / Live Web Viewport */}
+      {drawerPanel !== 'none' ? (
+        <CanvasBrowserDrawers
+          tabId={tab.id}
+          drawerPanel={drawerPanel}
+          onClose={() => setDrawerPanel('none')}
+          bookmarks={bookmarks}
+          onNavigateUrl={navigateActiveTabToInput}
+          onOpenNewTab={openUrlInNewInnerTab}
+          onRemoveBookmark={handleRemoveBookmark}
+          historyItems={historyItems}
+          onDeleteHistoryItem={handleDeleteHistoryItem}
+          onClearAllHistory={handleClearAllHistory}
+          readerLoading={readerLoading}
+          readerArticle={readerArticle}
+          readerError={readerError}
+          onRetryReader={() => {
+            setDrawerPanel('none');
+            window.setTimeout(() => void handleOpenReaderMode(), 30);
+          }}
+          onSaveArticleOffline={handleSaveArticleOffline}
+          onSaveArticleToNote={handleSaveArticleToNote}
+          onSendArticleToStudio={handleSendArticleToStudio}
+          offlineArticles={offlineArticles}
+          canSaveCurrentPageOffline={!isHomePage && Boolean(effectiveUrl)}
+          onTriggerSaveCurrentOffline={() => void handleTriggerSaveCurrentOffline()}
+          onOpenOfflineArticle={(article) => {
+            setReaderError(null);
+            setReaderLoading(false);
+            setReaderArticle({
+              title: article.title,
+              url: article.url,
+              paragraphs: article.paragraphs,
+              isSavedOffline: true,
+            });
+            setDrawerPanel('reader');
+          }}
+          onDeleteOfflineArticle={(id) => {
+            setOfflineArticles((prev) => {
+              const next = deleteOfflineArticleList(prev, id);
+              writeOfflineArticles(next);
+              return next;
+            });
+          }}
+          downloads={downloads}
+          onOpenDownloadInCanvas={handleOpenDownloadInCanvas}
+          onOpenDownloadExternal={handleOpenExternalUrl}
+          onRemoveDownload={(id) => {
+            setDownloads((prev) => {
+              const next = removeBrowserDownloadList(prev, id);
+              writeBrowserDownloads(next);
+              return next;
+            });
+          }}
+          onClearAllDownloads={() => {
+            setDownloads([]);
+            writeBrowserDownloads([]);
+            showToast('Downloads Vault cleared', 'info');
+          }}
+          onSaveManualDownloadLink={(url, filename) => {
+            setDownloads((prev) => {
+              const next = recordBrowserDownloadList(prev, { url, filename });
+              writeBrowserDownloads(next);
+              return next;
+            });
+            showToast('Pinned file to Downloads Vault', 'success');
+          }}
+          tabGroups={tabGroups}
+          savableTabsCount={savableTabsCount}
+          onSaveCurrentTabGroup={handleSaveCurrentTabGroup}
+          onRestoreTabGroup={handleRestoreTabGroup}
+          onDeleteTabGroup={(id) => {
+            setTabGroups((prev) => {
+              const next = deleteBrowserTabGroupList(prev, id);
+              writeBrowserTabGroups(next);
+              return next;
+            });
+          }}
+        />
       ) : isHomePage ? (
         <CanvasBrowserHome
           tabId={tab.id}
@@ -1182,13 +1633,21 @@ export function CanvasDedicatedBrowserPane({
           <div className="max-w-sm space-y-1">
             <h3 className="text-sm font-bold">This site blocks web browser frames</h3>
             <p className="text-xs text-[var(--theme-text-muted)] leading-relaxed">
-              In the BELIVER Android APK this website opens directly inside Canvas Study. On Web Preview, open it in a browser tab below.
+              In the BELIVER Android APK this website opens directly inside Canvas Study. On Web Preview, try Reader Mode or open it in a browser tab.
             </p>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center justify-center gap-2">
             <button
               type="button"
-              onClick={handleOpenExternal}
+              onClick={() => void handleOpenReaderMode()}
+              className="px-3.5 py-2 rounded-xl bg-emerald-600 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <BookOpen className="w-3.5 h-3.5" />
+              Open in Reader Mode
+            </button>
+            <button
+              type="button"
+              onClick={() => handleOpenExternalUrl(effectiveUrl)}
               className="px-3.5 py-2 rounded-xl bg-[var(--theme-accent)] text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
             >
               <ExternalLink className="w-3.5 h-3.5" />

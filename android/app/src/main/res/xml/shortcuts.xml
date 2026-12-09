@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="beliver_revisions"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher_round"
+        android:shortcutShortLabel="@string/shortcut_revisions_short"
+        android:shortcutLongLabel="@string/shortcut_revisions_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="com.beliver.studio"
+            android:targetClass="com.beliver.studio.MainActivity"
+            android:data="beliver://brief" />
+    </shortcut>
+
+    <shortcut
+        android:shortcutId="beliver_browser"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher_round"
+        android:shortcutShortLabel="@string/shortcut_browser_short"
+        android:shortcutLongLabel="@string/shortcut_browser_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="com.beliver.studio"
+            android:targetClass="com.beliver.studio.MainActivity"
+            android:data="beliver://canvas?action=browser" />
+    </shortcut>
+
+    <shortcut
+        android:shortcutId="beliver_new_note"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher_round"
+        android:shortcutShortLabel="@string/shortcut_note_short"
+        android:shortcutLongLabel="@string/shortcut_note_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="com.beliver.studio"
+            android:targetClass="com.beliver.studio.MainActivity"
+            android:data="beliver://notes?action=new" />
+    </shortcut>
+
+    <shortcut
+        android:shortcutId="beliver_focus"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher_round"
+        android:shortcutShortLabel="@string/shortcut_focus_short"
+        android:shortcutLongLabel="@string/shortcut_focus_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="com.beliver.studio"
+            android:targetClass="com.beliver.studio.MainActivity"
+            android:data="beliver://brief?action=focus" />
+    </shortcut>
+</shortcuts>
