@@ -463,6 +463,74 @@ test('computeDefaultLaunchpadFloatRect always fits inside Canvas Study internal 
   assert.ok(draggedOut.x + draggedOut.w <= desktopBounds.width - 6);
 });
 
+test('isGoogleAuthUrl and isGoogleSignInBlockedState detect Google/YouTube sign-in routes and blocked states accurately', async () => {
+  const { isGoogleAuthUrl, isGoogleSignInBlockedState } = await import('./canvasBrowserEngine');
 
+  const ytRedirectAuthUrl =
+    'https://accounts.google.com/v3/signin/identifier?continue=https://www.youtube.com/signin';
+  assert.equal(isGoogleAuthUrl(ytRedirectAuthUrl), true);
+  assert.equal(isGoogleAuthUrl('https://accounts.youtube.com/accounts/CheckConnection'), true);
+  assert.equal(isGoogleAuthUrl('https://www.youtube.com/signin?next=%2F'), true);
+  assert.equal(isGoogleAuthUrl('https://www.youtube.com/watch?v=5C560hrMjVA'), false);
+  assert.equal(isGoogleAuthUrl('https://en.wikipedia.org/wiki/OAuth'), false);
 
+  const blocked = isGoogleSignInBlockedState(ytRedirectAuthUrl, "Couldn't sign you in");
+  assert.equal(blocked.isGoogleAuth, true);
+  assert.equal(blocked.isBlocked, true);
 
+  const normalAuth = isGoogleSignInBlockedState(ytRedirectAuthUrl, 'Sign in - Google Accounts');
+  assert.equal(normalAuth.isGoogleAuth, true);
+  assert.equal(normalAuth.isBlocked, false);
+
+  const normalSite = isGoogleSignInBlockedState(
+    'https://example.com',
+    "Couldn't sign you in"
+  );
+  assert.equal(normalSite.isGoogleAuth, false);
+  assert.equal(normalSite.isBlocked, false);
+});
+
+test('ref-counted native WebView overlay locks coordinate multiple overlapping menus cleanly', async () => {
+  const {
+    setNativeWebViewOverlayLock,
+    hasActiveNativeWebViewOverlayLock,
+    getActiveNativeWebViewOverlayLocks,
+    subscribeNativeWebViewOverlayLocks,
+    resetNativeWebViewOverlayLocks,
+  } = await import('../components/canvas/webDriveSessionRegistry');
+
+  resetNativeWebViewOverlayLocks();
+  assert.equal(hasActiveNativeWebViewOverlayLock(), false);
+
+  let notifications = 0;
+  const unsub = subscribeNativeWebViewOverlayLocks(() => {
+    notifications += 1;
+  });
+
+  setNativeWebViewOverlayLock('pane-menu-1', true);
+  assert.equal(hasActiveNativeWebViewOverlayLock(), true);
+  assert.deepEqual(getActiveNativeWebViewOverlayLocks(), ['pane-menu-1']);
+  assert.equal(notifications, 1);
+
+  // Duplicate acquire does not re-notify
+  setNativeWebViewOverlayLock('pane-menu-1', true);
+  assert.equal(notifications, 1);
+
+  // Second overlapping menu acquires its own lock
+  setNativeWebViewOverlayLock('bottom-dock-hover', true);
+  assert.equal(getActiveNativeWebViewOverlayLocks().length, 2);
+  assert.equal(notifications, 2);
+
+  // Releasing only the first menu keeps WebViews locked while second menu is still open
+  setNativeWebViewOverlayLock('pane-menu-1', false);
+  assert.equal(hasActiveNativeWebViewOverlayLock(), true);
+  assert.deepEqual(getActiveNativeWebViewOverlayLocks(), ['bottom-dock-hover']);
+
+  // Releasing the last lock unlocks cleanly
+  setNativeWebViewOverlayLock('bottom-dock-hover', false);
+  assert.equal(hasActiveNativeWebViewOverlayLock(), false);
+  assert.deepEqual(getActiveNativeWebViewOverlayLocks(), []);
+
+  unsub();
+  resetNativeWebViewOverlayLocks();
+});

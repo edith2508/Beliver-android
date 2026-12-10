@@ -9,6 +9,7 @@ import android.graphics.Color;
 import android.graphics.Rect;
 import android.net.Uri;
 import android.os.Build;
+import android.os.Bundle;
 import android.os.Environment;
 import android.os.Message;
 import android.util.DisplayMetrics;
@@ -28,6 +29,7 @@ import android.webkit.WebViewClient;
 import android.widget.Button;
 import android.widget.FrameLayout;
 
+import androidx.webkit.UserAgentMetadata;
 import androidx.webkit.WebSettingsCompat;
 import androidx.webkit.WebViewFeature;
 
@@ -44,7 +46,6 @@ import java.io.ByteArrayInputStream;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
-import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
@@ -52,17 +53,24 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 @CapacitorPlugin(name = "BeliverBrowser")
 public class BeliverBrowserPlugin extends Plugin {
     private static final int MAX_LIVE_WEBVIEWS = 6;
+    private static final Pattern CHROME_VERSION_PATTERN = Pattern.compile("Chrome/(\\d+(?:\\.\\d+){0,3})");
+    private static final String FALLBACK_CHROME_FULL_VERSION = "135.0.7049.111";
     private static final String DESKTOP_USER_AGENT =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36";
-    // Non-Chromium Firefox UA used exclusively for Google OAuth sign-in pages so Google does not reject Chromium Android WebView Client Hints
-    private static final String GOOGLE_OAUTH_DESKTOP_UA =
+    // Compatibility fallback profiles for retryGoogleSignIn when a site strictly challenges Client Hints
+    private static final String GOOGLE_OAUTH_FIREFOX_DESKTOP_UA =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:136.0) Gecko/20100101 Firefox/136.0";
-    private static final String GOOGLE_OAUTH_MOBILE_UA =
+    private static final String GOOGLE_OAUTH_FIREFOX_MOBILE_UA =
             "Mozilla/5.0 (Android 14; Mobile; rv:136.0) Gecko/136.0 Firefox/136.0";
+    private static final int AUTH_PROFILE_CLEAN_CHROME = 0;
+    private static final int AUTH_PROFILE_MOBILE_CHROME = 1;
+    private static final int AUTH_PROFILE_FIREFOX_CLEAN_CH = 2;
 
     private static final Set<String> AD_TRACKER_DOMAINS = new HashSet<>(Arrays.asList(
             "doubleclick.net",
@@ -109,18 +117,21 @@ public class BeliverBrowserPlugin extends Plugin {
         final String tabId;
         final WebView webView;
         final String defaultUserAgent;
+        final String engineChromeVersion;
         String currentUrl = "";
         String currentTitle = "";
         boolean desktopMode = true;
+        int authCompatProfile = AUTH_PROFILE_CLEAN_CHROME;
         boolean visible = false;
         int zIndex = 10;
         int blockedCount = 0;
         long lastTouchedAt = System.currentTimeMillis();
 
-        BrowserSession(String tabId, WebView webView, String defaultUserAgent) {
+        BrowserSession(String tabId, WebView webView, String defaultUserAgent, String engineChromeVersion) {
             this.tabId = tabId;
             this.webView = webView;
             this.defaultUserAgent = defaultUserAgent;
+            this.engineChromeVersion = engineChromeVersion;
         }
     }
 
@@ -148,13 +159,47 @@ public class BeliverBrowserPlugin extends Plugin {
             String host = uri.getHost();
             if (host == null) return false;
             String lower = host.toLowerCase(Locale.US);
+            String path = uri.getPath() != null ? uri.getPath().toLowerCase(Locale.US) : "";
             return lower.equals("accounts.google.com")
                     || lower.startsWith("accounts.google.")
                     || lower.equals("accounts.youtube.com")
-                    || lower.endsWith(".accounts.google.com");
+                    || lower.endsWith(".accounts.google.com")
+                    || ((lower.equals("www.youtube.com") || lower.equals("m.youtube.com") || lower.equals("youtube.com"))
+                        && path.startsWith("/signin"));
         } catch (Exception ignored) {
             return false;
         }
+    }
+
+    private static String extractChromeVersion(String rawUa) {
+        if (rawUa != null) {
+            Matcher matcher = CHROME_VERSION_PATTERN.matcher(rawUa);
+            if (matcher.find()) {
+                String found = matcher.group(1);
+                if (found != null && !found.trim().isEmpty()) {
+                    return found.trim();
+                }
+            }
+        }
+        return FALLBACK_CHROME_FULL_VERSION;
+    }
+
+    private static String extractChromeMajor(String fullVersion) {
+        if (fullVersion == null || fullVersion.trim().isEmpty()) return "135";
+        int dot = fullVersion.indexOf('.');
+        return dot > 0 ? fullVersion.substring(0, dot) : fullVersion;
+    }
+
+    private static String buildMatchedDesktopChromeUa(String fullChromeVersion) {
+        String major = extractChromeMajor(fullChromeVersion);
+        return "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/"
+                + major + ".0.0.0 Safari/537.36";
+    }
+
+    private static String buildMatchedMobileChromeUa(String fullChromeVersion) {
+        String major = extractChromeMajor(fullChromeVersion);
+        return "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/"
+                + major + ".0.0.0 Mobile Safari/537.36";
     }
 
     private static void stripRequestedWithHeader(WebSettings settings) {
@@ -168,17 +213,104 @@ public class BeliverBrowserPlugin extends Plugin {
         }
     }
 
-    private static String resolveOptimalUserAgent(String url, boolean desktopMode, String cleanMobileUa) {
-        if (isGoogleAuthUrl(url)) {
-            return desktopMode ? GOOGLE_OAUTH_DESKTOP_UA : GOOGLE_OAUTH_MOBILE_UA;
+    /**
+     * Scrubs "Android WebView" from Sec-CH-UA Client Hints so Google and modern OAuth providers
+     * receive coherent Chrome Client Hints matching the real Chromium engine version instead of
+     * an Android WebView brand or mismatched UA/Client-Hint fingerprint.
+     */
+    private static void applyScrubbedUserAgentMetadata(
+            WebSettings settings,
+            boolean desktopMode,
+            String fullChromeVersion,
+            boolean suppressBrands
+    ) {
+        if (settings == null) return;
+        try {
+            if (!WebViewFeature.isFeatureSupported(WebViewFeature.USER_AGENT_METADATA)) {
+                return;
+            }
+            String fullVer = (fullChromeVersion != null && !fullChromeVersion.trim().isEmpty())
+                    ? fullChromeVersion.trim()
+                    : FALLBACK_CHROME_FULL_VERSION;
+            String major = extractChromeMajor(fullVer);
+            List<UserAgentMetadata.BrandVersion> brands = new ArrayList<>();
+            if (!suppressBrands) {
+                brands.add(new UserAgentMetadata.BrandVersion.Builder()
+                        .setBrand("Not(A:Brand")
+                        .setMajorVersion("99")
+                        .setFullVersion("99.0.0.0")
+                        .build());
+                brands.add(new UserAgentMetadata.BrandVersion.Builder()
+                        .setBrand("Google Chrome")
+                        .setMajorVersion(major)
+                        .setFullVersion(fullVer)
+                        .build());
+                brands.add(new UserAgentMetadata.BrandVersion.Builder()
+                        .setBrand("Chromium")
+                        .setMajorVersion(major)
+                        .setFullVersion(fullVer)
+                        .build());
+            }
+            UserAgentMetadata metadata = new UserAgentMetadata.Builder()
+                    .setBrandVersionList(brands)
+                    .setFullVersion(suppressBrands ? "" : fullVer)
+                    .setPlatform(desktopMode ? "Windows" : "Android")
+                    .setPlatformVersion(desktopMode ? "15.0.0" : (Build.VERSION.RELEASE != null ? Build.VERSION.RELEASE : "14.0.0"))
+                    .setArchitecture(desktopMode ? "x86" : "arm")
+                    .setModel(desktopMode ? "" : "K")
+                    .setMobile(!desktopMode)
+                    .setBitness(64)
+                    .setWow64(false)
+                    .build();
+            WebSettingsCompat.setUserAgentMetadata(settings, metadata);
+        } catch (Throwable ignored) {
+            // Gracefully ignore on older WebView builds
         }
-        return desktopMode ? DESKTOP_USER_AGENT : cleanMobileUa;
     }
 
-    private static boolean applyOptimalUserAgentForUrl(WebView view, String url, boolean desktopMode, String cleanMobileUa) {
+    private static String resolveOptimalUserAgent(
+            String url,
+            boolean desktopMode,
+            String cleanMobileUa,
+            String fullChromeVersion,
+            int authCompatProfile
+    ) {
+        if (isGoogleAuthUrl(url)) {
+            if (authCompatProfile == AUTH_PROFILE_MOBILE_CHROME) {
+                return buildMatchedMobileChromeUa(fullChromeVersion);
+            }
+            if (authCompatProfile == AUTH_PROFILE_FIREFOX_CLEAN_CH) {
+                return desktopMode ? GOOGLE_OAUTH_FIREFOX_DESKTOP_UA : GOOGLE_OAUTH_FIREFOX_MOBILE_UA;
+            }
+            return desktopMode
+                    ? buildMatchedDesktopChromeUa(fullChromeVersion)
+                    : buildMatchedMobileChromeUa(fullChromeVersion);
+        }
+        if (desktopMode) {
+            return buildMatchedDesktopChromeUa(fullChromeVersion);
+        }
+        return cleanMobileUa != null && !cleanMobileUa.isEmpty()
+                ? cleanMobileUa
+                : buildMatchedMobileChromeUa(fullChromeVersion);
+    }
+
+    private static boolean applyOptimalUserAgentForUrl(
+            WebView view,
+            String url,
+            boolean desktopMode,
+            String cleanMobileUa,
+            String fullChromeVersion,
+            int authCompatProfile
+    ) {
         if (view == null) return false;
         WebSettings settings = view.getSettings();
-        String desired = resolveOptimalUserAgent(url, desktopMode, cleanMobileUa);
+        stripRequestedWithHeader(settings);
+        boolean isAuth = isGoogleAuthUrl(url);
+        boolean effectiveDesktop = (isAuth && authCompatProfile == AUTH_PROFILE_MOBILE_CHROME) ? false : desktopMode;
+        boolean suppressBrands = isAuth && authCompatProfile == AUTH_PROFILE_FIREFOX_CLEAN_CH;
+        applyScrubbedUserAgentMetadata(settings, effectiveDesktop, fullChromeVersion, suppressBrands);
+
+        String desired = resolveOptimalUserAgent(url, desktopMode, cleanMobileUa, fullChromeVersion, authCompatProfile);
         String current = settings.getUserAgentString();
         if (!desired.equals(current)) {
             settings.setUserAgentString(desired);
@@ -187,16 +319,19 @@ public class BeliverBrowserPlugin extends Plugin {
         return false;
     }
 
-    private static void loadUrlWithOAuthHeaders(WebView view, String url, boolean desktopMode, String cleanMobileUa) {
+    private static void loadUrlWithOAuthHeaders(
+            WebView view,
+            String url,
+            boolean desktopMode,
+            String cleanMobileUa,
+            String fullChromeVersion,
+            int authCompatProfile
+    ) {
         if (view == null || !isSafeHttpUrl(url)) return;
-        applyOptimalUserAgentForUrl(view, url, desktopMode, cleanMobileUa);
-        if (isGoogleAuthUrl(url)) {
-            Map<String, String> extraHeaders = new HashMap<>();
-            extraHeaders.put("X-Requested-With", "");
-            view.loadUrl(url, extraHeaders);
-        } else {
-            view.loadUrl(url);
-        }
+        applyOptimalUserAgentForUrl(view, url, desktopMode, cleanMobileUa, fullChromeVersion, authCompatProfile);
+        // Never pass an empty X-Requested-With header; WebSettingsCompat.setRequestedWithHeaderOriginAllowList(emptySet)
+        // completely omits the header so Google OAuth never detects an injected X-Requested-With header.
+        view.loadUrl(url);
     }
 
     private static boolean isAdOrTrackerHost(String host) {
@@ -266,7 +401,7 @@ public class BeliverBrowserPlugin extends Plugin {
         settings.setBuiltInZoomControls(true);
         settings.setDisplayZoomControls(false);
         settings.setMediaPlaybackRequiresUserGesture(false);
-        settings.setJavaScriptCanOpenWindowsAutomatically(false);
+        settings.setJavaScriptCanOpenWindowsAutomatically(true);
         settings.setSupportMultipleWindows(true);
         settings.setAllowFileAccess(false);
         settings.setAllowContentAccess(false);
@@ -290,17 +425,19 @@ public class BeliverBrowserPlugin extends Plugin {
         stripRequestedWithHeader(settings);
 
         String rawDefaultUa = settings.getUserAgentString();
+        String engineChromeVersion = extractChromeVersion(rawDefaultUa);
         // Strip "; wv" and "Version/4.0 " WebView markers so modern sites & OAuth flows work cleanly
         String cleanMobileUa = rawDefaultUa != null
                 ? rawDefaultUa
                         .replace("; wv)", ")")
                         .replace("; wv", "")
                         .replace("Version/4.0 ", "")
-                : DESKTOP_USER_AGENT;
-        BrowserSession session = new BrowserSession(tabId, webView, cleanMobileUa);
+                : buildMatchedMobileChromeUa(engineChromeVersion);
+        BrowserSession session = new BrowserSession(tabId, webView, cleanMobileUa, engineChromeVersion);
         // Desktop site mode is enabled by default for optimal study layout
         session.desktopMode = true;
-        settings.setUserAgentString(DESKTOP_USER_AGENT);
+        settings.setUserAgentString(buildMatchedDesktopChromeUa(engineChromeVersion));
+        applyScrubbedUserAgentMetadata(settings, true, engineChromeVersion, false);
 
         webView.setWebViewClient(new WebViewClient() {
             @Override
@@ -333,10 +470,19 @@ public class BeliverBrowserPlugin extends Plugin {
                             view,
                             urlStr,
                             session.desktopMode,
-                            session.defaultUserAgent
+                            session.defaultUserAgent,
+                            session.engineChromeVersion,
+                            session.authCompatProfile
                     );
                     if (isGoogleAuthUrl(urlStr) && uaSwitched) {
-                        loadUrlWithOAuthHeaders(view, urlStr, session.desktopMode, session.defaultUserAgent);
+                        loadUrlWithOAuthHeaders(
+                                view,
+                                urlStr,
+                                session.desktopMode,
+                                session.defaultUserAgent,
+                                session.engineChromeVersion,
+                                session.authCompatProfile
+                        );
                         return true;
                     }
                     return false;
@@ -359,7 +505,14 @@ public class BeliverBrowserPlugin extends Plugin {
                 session.blockedCount = 0;
                 if (isSafeHttpUrl(url)) {
                     session.currentUrl = url;
-                    applyOptimalUserAgentForUrl(view, url, session.desktopMode, session.defaultUserAgent);
+                    applyOptimalUserAgentForUrl(
+                            view,
+                            url,
+                            session.desktopMode,
+                            session.defaultUserAgent,
+                            session.engineChromeVersion,
+                            session.authCompatProfile
+                    );
                 }
                 emitBrowserState(session, true, 15, null);
             }
@@ -497,8 +650,17 @@ public class BeliverBrowserPlugin extends Plugin {
                 ps.setAllowFileAccess(false);
                 ps.setAllowContentAccess(false);
                 stripRequestedWithHeader(ps);
-                // Start OAuth / login popups with Google-compatible Firefox UA so accounts.google.com accepts the initial popup request
-                ps.setUserAgentString(session.desktopMode ? GOOGLE_OAUTH_DESKTOP_UA : GOOGLE_OAUTH_MOBILE_UA);
+                // Match popup WebView Client Hints + User-Agent cleanly with zero Android WebView markers
+                boolean popupDesktop = session.authCompatProfile == AUTH_PROFILE_MOBILE_CHROME ? false : session.desktopMode;
+                boolean popupSuppressBrands = session.authCompatProfile == AUTH_PROFILE_FIREFOX_CLEAN_CH;
+                applyScrubbedUserAgentMetadata(ps, popupDesktop, session.engineChromeVersion, popupSuppressBrands);
+                ps.setUserAgentString(resolveOptimalUserAgent(
+                        "https://accounts.google.com/",
+                        session.desktopMode,
+                        session.defaultUserAgent,
+                        session.engineChromeVersion,
+                        session.authCompatProfile
+                ));
 
                 CookieManager cm = CookieManager.getInstance();
                 cm.setAcceptCookie(true);
@@ -521,13 +683,34 @@ public class BeliverBrowserPlugin extends Plugin {
                             return true;
                         }
                         if (isGoogleAuthUrl(target)) {
-                            boolean switched = applyOptimalUserAgentForUrl(v, target, session.desktopMode, session.defaultUserAgent);
+                            boolean switched = applyOptimalUserAgentForUrl(
+                                    v,
+                                    target,
+                                    session.desktopMode,
+                                    session.defaultUserAgent,
+                                    session.engineChromeVersion,
+                                    session.authCompatProfile
+                            );
                             if (switched) {
-                                loadUrlWithOAuthHeaders(v, target, session.desktopMode, session.defaultUserAgent);
+                                loadUrlWithOAuthHeaders(
+                                        v,
+                                        target,
+                                        session.desktopMode,
+                                        session.defaultUserAgent,
+                                        session.engineChromeVersion,
+                                        session.authCompatProfile
+                                );
                                 return true;
                             }
                         } else {
-                            applyOptimalUserAgentForUrl(v, target, session.desktopMode, session.defaultUserAgent);
+                            applyOptimalUserAgentForUrl(
+                                    v,
+                                    target,
+                                    session.desktopMode,
+                                    session.defaultUserAgent,
+                                    session.engineChromeVersion,
+                                    session.authCompatProfile
+                            );
                         }
                         return false;
                     }
@@ -874,7 +1057,9 @@ public class BeliverBrowserPlugin extends Plugin {
                         session.webView,
                         session.currentUrl,
                         desktopMode,
-                        session.defaultUserAgent
+                        session.defaultUserAgent,
+                        session.engineChromeVersion,
+                        session.authCompatProfile
                 );
             }
 
@@ -882,7 +1067,14 @@ public class BeliverBrowserPlugin extends Plugin {
 
             if (isSafeHttpUrl(url) && session.currentUrl.isEmpty()) {
                 session.currentUrl = url.trim();
-                loadUrlWithOAuthHeaders(session.webView, session.currentUrl, session.desktopMode, session.defaultUserAgent);
+                loadUrlWithOAuthHeaders(
+                        session.webView,
+                        session.currentUrl,
+                        session.desktopMode,
+                        session.defaultUserAgent,
+                        session.engineChromeVersion,
+                        session.authCompatProfile
+                );
             }
 
             call.resolve();
@@ -902,7 +1094,14 @@ public class BeliverBrowserPlugin extends Plugin {
             BrowserSession session = getOrCreateSession(tabId);
             if (session != null) {
                 session.currentUrl = url.trim();
-                loadUrlWithOAuthHeaders(session.webView, session.currentUrl, session.desktopMode, session.defaultUserAgent);
+                loadUrlWithOAuthHeaders(
+                        session.webView,
+                        session.currentUrl,
+                        session.desktopMode,
+                        session.defaultUserAgent,
+                        session.engineChromeVersion,
+                        session.authCompatProfile
+                );
             }
             call.resolve();
         });
@@ -953,6 +1152,38 @@ public class BeliverBrowserPlugin extends Plugin {
     }
 
     @PluginMethod
+    public void retryGoogleSignIn(PluginCall call) {
+        final String tabId = call.getString("tabId", "");
+        final String explicitUrl = call.getString("url", "");
+        getActivity().runOnUiThread(() -> {
+            BrowserSession session = sessions.get(tabId);
+            int nextProfile = AUTH_PROFILE_CLEAN_CHROME;
+            if (session != null) {
+                session.authCompatProfile = (session.authCompatProfile + 1) % 3;
+                nextProfile = session.authCompatProfile;
+                String targetUrl = isSafeHttpUrl(explicitUrl) ? explicitUrl.trim() : session.currentUrl;
+                if (isSafeHttpUrl(targetUrl)) {
+                    session.currentUrl = targetUrl;
+                    loadUrlWithOAuthHeaders(
+                            session.webView,
+                            targetUrl,
+                            session.desktopMode,
+                            session.defaultUserAgent,
+                            session.engineChromeVersion,
+                            session.authCompatProfile
+                    );
+                } else {
+                    session.webView.reload();
+                }
+                emitBrowserState(session, true, 20, null);
+            }
+            JSObject ret = new JSObject();
+            ret.put("profile", nextProfile);
+            call.resolve(ret);
+        });
+    }
+
+    @PluginMethod
     public void stopLoading(PluginCall call) {
         final String tabId = call.getString("tabId", "");
         getActivity().runOnUiThread(() -> {
@@ -977,7 +1208,9 @@ public class BeliverBrowserPlugin extends Plugin {
                         session.webView,
                         session.currentUrl,
                         enabled,
-                        session.defaultUserAgent
+                        session.defaultUserAgent,
+                        session.engineChromeVersion,
+                        session.authCompatProfile
                 );
                 if (isSafeHttpUrl(session.currentUrl)) {
                     session.webView.reload();
@@ -1220,6 +1453,50 @@ public class BeliverBrowserPlugin extends Plugin {
             JSObject ret = new JSObject();
             ret.put("handled", handled);
             call.resolve(ret);
+        });
+    }
+
+    @PluginMethod
+    public void openCustomTab(PluginCall call) {
+        final String url = call.getString("url", "");
+        if (!isSafeHttpUrl(url)) {
+            call.reject("Valid http(s) URL is required");
+            return;
+        }
+        getActivity().runOnUiThread(() -> {
+            Uri parsed = Uri.parse(url.trim());
+            try {
+                // Launch Chrome Custom Tab (trusted system browser session for Google Sign-In, Passkeys & 2FA)
+                Intent customTabIntent = new Intent(Intent.ACTION_VIEW, parsed);
+                Bundle extras = new Bundle();
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN_MR2) {
+                    extras.putBinder("android.support.customtabs.extra.SESSION", null);
+                }
+                customTabIntent.putExtras(extras);
+                customTabIntent.putExtra("android.support.customtabs.extra.TOOLBAR_COLOR", Color.parseColor("#0F172A"));
+                customTabIntent.putExtra("android.support.customtabs.extra.TITLE_VISIBILITY", 1);
+                customTabIntent.putExtra("android.support.customtabs.extra.SHARE_MENU_ITEM", true);
+                customTabIntent.setPackage("com.android.chrome");
+                getActivity().startActivity(customTabIntent);
+                call.resolve();
+                return;
+            } catch (Exception ignored) {
+                // Fall back to default Custom Tab / system browser if Chrome package is unavailable
+            }
+            try {
+                Intent fallbackIntent = new Intent(Intent.ACTION_VIEW, parsed);
+                Bundle extras = new Bundle();
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN_MR2) {
+                    extras.putBinder("android.support.customtabs.extra.SESSION", null);
+                }
+                fallbackIntent.putExtras(extras);
+                fallbackIntent.putExtra("android.support.customtabs.extra.TOOLBAR_COLOR", Color.parseColor("#0F172A"));
+                fallbackIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                getActivity().startActivity(fallbackIntent);
+                call.resolve();
+            } catch (Exception ex) {
+                call.reject("Unable to launch Chrome Custom Tab: " + ex.getMessage());
+            }
         });
     }
 

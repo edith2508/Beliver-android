@@ -1,7 +1,8 @@
-import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import React, { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Check, ChevronRight } from 'lucide-react';
 import { computeClampedPopoverPosition } from '../../lib/richTextTools';
+import { setNativeWebViewOverlayLock } from './webDriveSessionRegistry';
 
 export type CanvasContextMenuItem =
   | {
@@ -55,6 +56,8 @@ export function CanvasContextMenu({
   ariaLabel = 'Context menu',
 }: CanvasContextMenuProps) {
   const menuRef = useRef<HTMLDivElement | null>(null);
+  const reactId = useId();
+  const overlayLockId = `canvas-context-menu-${reactId}`;
   const [armedConfirmId, setArmedConfirmId] = useState<string | null>(null);
   const [expandedSubId, setExpandedSubId] = useState<string | null>(null);
   const [pos, setPos] = useState<{ left: number; top: number; width: number; maxHeight: number }>({
@@ -63,6 +66,15 @@ export function CanvasContextMenu({
     width,
     maxHeight: 420,
   });
+
+  // Hide native Android WebViews immediately before paint whenever any CanvasContextMenu opens
+  // so pane ••• menus, divider menus, floating menus, and dock menus are never clipped under Browser windows.
+  useLayoutEffect(() => {
+    setNativeWebViewOverlayLock(overlayLockId, open);
+    return () => {
+      setNativeWebViewOverlayLock(overlayLockId, false);
+    };
+  }, [open, overlayLockId]);
 
   useEffect(() => {
     if (!open) {
@@ -254,7 +266,7 @@ export function CanvasContextMenu({
         top: `${pos.top}px`,
         width: `${pos.width}px`,
         maxHeight: `${pos.maxHeight}px`,
-        zIndex: 95,
+        zIndex: 220,
       }}
       className="rounded-xl border border-[var(--theme-border-strong)] bg-[var(--theme-bg-surface)] shadow-2xl p-1.5 overflow-y-auto space-y-0.5"
     >

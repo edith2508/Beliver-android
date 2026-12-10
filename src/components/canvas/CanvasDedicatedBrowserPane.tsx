@@ -57,6 +57,7 @@ import {
   isBrowserHomeUrl,
   isGoogleAuthUrl,
   isGoogleDriveUrl,
+  isGoogleSignInBlockedState,
   isSafeHttpUrl,
   navigateInnerBrowserTab,
   readAdBlockEnabled,
@@ -166,9 +167,11 @@ import {
   nativeBrowserHideTab,
   nativeBrowserLoadUrl,
   nativeBrowserReload,
+  nativeBrowserRetryGoogleSignIn,
   nativeBrowserSetAdBlock,
   nativeBrowserSetDesktopMode,
   nativeBrowserStop,
+  openInAndroidCustomTab,
   openInExternalAndroidBrowser,
   subscribeNativeBrowserContextLink,
   subscribeNativeBrowserDownload,
@@ -2118,16 +2121,60 @@ export function CanvasDedicatedBrowserPane({
     [activeNativeKey, isNativeAndroidBrowser]
   );
 
+  const [authBannerDismissedUrl, setAuthBannerDismissedUrl] = useState<string>('');
+  const [authRetryPending, setAuthRetryPending] = useState(false);
+
+  const googleAuthStatus = useMemo(
+    () => isGoogleSignInBlockedState(effectiveUrl, effectiveTitle),
+    [effectiveUrl, effectiveTitle]
+  );
+
+  const showGoogleAuthBar =
+    !isHomePage &&
+    googleAuthStatus.isGoogleAuth &&
+    (googleAuthStatus.isBlocked || authBannerDismissedUrl !== effectiveUrl);
+
+  const handleRetryGoogleSignIn = useCallback(async () => {
+    if (!effectiveUrl || !isSafeHttpUrl(effectiveUrl)) return;
+    if (isNativeAndroidBrowser) {
+      setAuthRetryPending(true);
+      const profile = await nativeBrowserRetryGoogleSignIn(activeNativeKey, effectiveUrl);
+      setAuthRetryPending(false);
+      const label =
+        profile === 1
+          ? 'Mobile Chrome compatibility profile'
+          : profile === 2
+            ? 'Clean Firefox compatibility profile'
+            : 'Clean Chrome compatibility profile';
+      showToast(`Retrying Google Sign-In with ${label}`, 'info');
+    } else {
+      handleReloadOrStop();
+    }
+  }, [activeNativeKey, effectiveUrl, handleReloadOrStop, isNativeAndroidBrowser, showToast]);
+
+  const handleOpenGoogleSignInCustomTab = useCallback(() => {
+    if (!effectiveUrl || !isSafeHttpUrl(effectiveUrl)) return;
+    if (isNativeAndroidBrowser) {
+      void openInAndroidCustomTab(effectiveUrl);
+      showToast('Opening Google Sign-In in Chrome Custom Tab', 'info');
+    } else {
+      handleOpenExternalUrl(effectiveUrl);
+    }
+  }, [effectiveUrl, handleOpenExternalUrl, isNativeAndroidBrowser, showToast]);
+
   const iframeBlockedOnWeb =
     !isNativeAndroidBrowser &&
     !isHomePage &&
     (Boolean(iframeFailedMap[activeInnerTab.id]) || isGoogleAuthUrl(effectiveUrl));
 
-  // Hide native Android WebView whenever a drawer, Study popover, or Tab Action Menu is open so overlays never hide behind WebView
+  // Hide native Android WebView whenever a drawer, popover, Study strip, Tab Action Menu, or Touch-and-Hold menu is open
+  // so overlays never hide behind the native Android WebView layer.
   const shouldHideWebViewport =
     drawerPanel !== 'none' ||
     studyMenuOpen ||
     Boolean(tabMenuTargetId) ||
+    (isNativeAndroidBrowser &&
+      (Boolean(bookmarkPopover) || quickLoginPopoverOpen || Boolean(contextTarget))) ||
     isHomePage ||
     !effectiveUrl ||
     iframeBlockedOnWeb;
@@ -2185,11 +2232,21 @@ export function CanvasDedicatedBrowserPane({
     isNativeAndroidBrowser,
     reloadNonceMap,
     findOpen,
+    showGoogleAuthBar,
   ]);
 
   useEffect(() => {
     notifyWebDriveSlotsLayoutMoved();
-  }, [findOpen, paneState.tabs.length, contextTarget]);
+  }, [
+    findOpen,
+    paneState.tabs.length,
+    contextTarget,
+    bookmarkPopover,
+    quickLoginPopoverOpen,
+    studyMenuOpen,
+    tabMenuTargetId,
+    showGoogleAuthBar,
+  ]);
 
   const isSecureUrl = !isHomePage && effectiveUrl.startsWith('https://');
   const zoomPercent = Math.round(activeInnerTab.zoom * 100);
@@ -3236,6 +3293,60 @@ export function CanvasDedicatedBrowserPane({
           onClipToNote={(url, title) => handleClipSpecificLinkToNote(url, title)}
           onOpenExternal={(url) => handleOpenExternalUrl(url)}
         />
+      )}
+
+      {/* Google Sign-In Assist Bar (Always sits inside browser chrome above WebView so it is never occluded) */}
+      {showGoogleAuthBar && drawerPanel === 'none' && (
+        <div
+          data-testid={`browser-google-auth-bar-${tab.id}`}
+          className={`px-2.5 py-2 border-b flex flex-wrap items-center justify-between gap-2 shrink-0 text-xs ${
+            googleAuthStatus.isBlocked
+              ? 'border-amber-500/40 bg-amber-500/12 text-amber-950 dark:text-amber-100'
+              : 'border-indigo-500/30 bg-indigo-500/10 text-[var(--theme-text-primary)]'
+          }`}
+        >
+          <div className="flex items-center gap-2 min-w-0 flex-1">
+            <Shield className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+            <span className="text-[11px] font-medium leading-snug">
+              {googleAuthStatus.isBlocked
+                ? 'Google blocked embedded sign-in on this profile. Switch compatibility engine or sign in with Chrome Custom Tab.'
+                : 'Signing in with Google? If Google asks for a trusted browser, switch profile or continue in Chrome Custom Tab.'}
+            </span>
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            {isNativeAndroidBrowser && (
+              <button
+                type="button"
+                disabled={authRetryPending}
+                data-testid={`browser-google-auth-retry-${tab.id}`}
+                onClick={() => void handleRetryGoogleSignIn()}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-[var(--theme-border-strong)] bg-[var(--theme-bg-surface)] hover:border-[var(--theme-accent)] text-[11px] font-semibold cursor-pointer disabled:opacity-50"
+              >
+                <RefreshCw className={`w-3 h-3 ${authRetryPending ? 'animate-spin' : ''}`} />
+                Switch Engine &amp; Retry
+              </button>
+            )}
+            <button
+              type="button"
+              data-testid={`browser-google-auth-chrome-${tab.id}`}
+              onClick={handleOpenGoogleSignInCustomTab}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[var(--theme-accent)] text-white hover:opacity-95 text-[11px] font-bold cursor-pointer"
+            >
+              <ExternalLink className="w-3 h-3" />
+              {isNativeAndroidBrowser ? 'Sign In via Chrome Tab' : 'Open Sign-In Tab'}
+            </button>
+            {!googleAuthStatus.isBlocked && (
+              <button
+                type="button"
+                aria-label="Dismiss Google sign-in helper"
+                onClick={() => setAuthBannerDismissedUrl(effectiveUrl)}
+                className="p-1 rounded-md text-[var(--theme-text-muted)] hover:text-[var(--theme-text-primary)] cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
+        </div>
       )}
 
       {/* Subtle loading progress bar */}

@@ -55,7 +55,10 @@ import {
 } from '../common/useCardCanvasLaunch';
 import { CanvasContextMenu, type CanvasContextMenuItem } from './CanvasContextMenu';
 import type { LaunchpadDragPayload } from './CanvasFullLaunchpad';
-import { notifyWebDriveSlotsLayoutMoved } from './webDriveSessionRegistry';
+import {
+  notifyWebDriveSlotsLayoutMoved,
+  setNativeWebViewOverlayLock,
+} from './webDriveSessionRegistry';
 import { notifyVideoSlotsLayoutMoved } from './youtubeSessionRegistry';
 
 interface CanvasFluidStageProps {
@@ -188,6 +191,14 @@ export function CanvasFluidStage({
     bounds.width,
     bounds.height,
   ]);
+
+  useEffect(() => {
+    const active = isDragOverActive || Boolean(slideToFloatPreview);
+    setNativeWebViewOverlayLock('canvas-fluid-stage-drag', active);
+    return () => {
+      setNativeWebViewOverlayLock('canvas-fluid-stage-drag', false);
+    };
+  }, [isDragOverActive, slideToFloatPreview]);
 
   useEffect(() => {
     return () => {

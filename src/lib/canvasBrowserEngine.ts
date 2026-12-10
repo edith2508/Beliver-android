@@ -196,11 +196,36 @@ export function isSafeHttpUrl(raw?: string | null): boolean {
 export function isGoogleAuthUrl(raw?: string | null): boolean {
   if (!raw || !isSafeHttpUrl(raw)) return false;
   try {
-    const host = new URL(raw).hostname.toLowerCase();
-    return host === 'accounts.google.com' || host.endsWith('.accounts.google.com');
+    const parsed = new URL(raw);
+    const host = parsed.hostname.toLowerCase();
+    const path = parsed.pathname.toLowerCase();
+    return (
+      host === 'accounts.google.com' ||
+      host.startsWith('accounts.google.') ||
+      host === 'accounts.youtube.com' ||
+      host.endsWith('.accounts.google.com') ||
+      ((host === 'www.youtube.com' || host === 'm.youtube.com' || host === 'youtube.com') &&
+        path.startsWith('/signin'))
+    );
   } catch {
     return false;
   }
+}
+
+export function isGoogleSignInBlockedState(
+  url?: string | null,
+  title?: string | null
+): { isGoogleAuth: boolean; isBlocked: boolean } {
+  const isGoogleAuth = isGoogleAuthUrl(url);
+  const lowerTitle = (title || '').trim().toLowerCase();
+  const isBlocked =
+    isGoogleAuth &&
+    (lowerTitle.includes("couldn't sign you in") ||
+      lowerTitle.includes('could not sign you in') ||
+      lowerTitle.includes('cannot sign you in') ||
+      lowerTitle.includes('not be secure') ||
+      lowerTitle.includes('sign-in blocked'));
+  return { isGoogleAuth, isBlocked };
 }
 
 export function getSearchEngineConfig(engineId?: BrowserSearchEngineId): BrowserSearchEngine {

@@ -62,6 +62,7 @@ interface BeliverBrowserPluginInterface {
   goBack(options: { tabId: string }): Promise<{ stepped: boolean }>;
   goForward(options: { tabId: string }): Promise<{ stepped: boolean }>;
   reload(options: { tabId: string }): Promise<void>;
+  retryGoogleSignIn(options: { tabId: string; url?: string }): Promise<{ profile: number }>;
   stopLoading(options: { tabId: string }): Promise<void>;
   setDesktopMode(options: { tabId: string; enabled: boolean }): Promise<void>;
   setAdBlockEnabled(options: { enabled: boolean }): Promise<void>;
@@ -76,6 +77,7 @@ interface BeliverBrowserPluginInterface {
   closeByPrefix(options: { prefix: string }): Promise<void>;
   hideAll(): Promise<void>;
   handleHardwareBack(): Promise<{ handled: boolean }>;
+  openCustomTab(options: { url: string }): Promise<void>;
   openExternalBrowser(options: { url: string }): Promise<void>;
   addListener(
     eventName: 'browserState',
@@ -158,6 +160,20 @@ export async function nativeBrowserGoForward(tabId: string): Promise<boolean> {
 export function nativeBrowserReload(tabId: string): void {
   if (!isNativeBrowserAvailable()) return;
   void BeliverBrowser.reload({ tabId }).catch(() => {});
+}
+
+export async function nativeBrowserRetryGoogleSignIn(
+  tabId: string,
+  url?: string
+): Promise<number | null> {
+  if (!isNativeBrowserAvailable()) return null;
+  try {
+    const safeUrl = url && isSafeHttpUrl(url) ? url : undefined;
+    const res = await BeliverBrowser.retryGoogleSignIn({ tabId, url: safeUrl });
+    return typeof res?.profile === 'number' ? res.profile : 0;
+  } catch {
+    return null;
+  }
 }
 
 export function nativeBrowserStop(tabId: string): void {
@@ -243,6 +259,16 @@ export async function handleNativeBrowserHardwareBack(): Promise<boolean> {
     return Boolean(res?.handled);
   } catch {
     return false;
+  }
+}
+
+export async function openInAndroidCustomTab(url: string): Promise<boolean> {
+  if (!isNativeBrowserAvailable() || !isSafeHttpUrl(url)) return false;
+  try {
+    await BeliverBrowser.openCustomTab({ url });
+    return true;
+  } catch {
+    return openInExternalAndroidBrowser(url);
   }
 }
 

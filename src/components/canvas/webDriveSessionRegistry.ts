@@ -62,3 +62,42 @@ export function registerWebDriveController(tabId: string, ctrl: WebDriveControll
 export function getWebDriveController(tabId: string): WebDriveController | null {
   return controllers.get(tabId) || null;
 }
+
+// Ref-counted native Android WebView overlay locks for menus, popovers, and hover trays.
+// Unlike full-screen modal occlusion, these ONLY hide Android native WebViews (which render above
+// Capacitor's HTML WebView) so Web iframes stay smoothly visible underneath high-z-index menus.
+const nativeOverlayLocks = new Set<string>();
+const nativeOverlayLockListeners = new Set<Listener>();
+
+export function setNativeWebViewOverlayLock(lockId: string, locked: boolean): void {
+  if (!lockId) return;
+  const hadLock = nativeOverlayLocks.has(lockId);
+  if (locked && !hadLock) {
+    nativeOverlayLocks.add(lockId);
+    nativeOverlayLockListeners.forEach((fn) => fn());
+  } else if (!locked && hadLock) {
+    nativeOverlayLocks.delete(lockId);
+    nativeOverlayLockListeners.forEach((fn) => fn());
+  }
+}
+
+export function hasActiveNativeWebViewOverlayLock(): boolean {
+  return nativeOverlayLocks.size > 0;
+}
+
+export function getActiveNativeWebViewOverlayLocks(): string[] {
+  return Array.from(nativeOverlayLocks);
+}
+
+export function subscribeNativeWebViewOverlayLocks(listener: Listener): () => void {
+  nativeOverlayLockListeners.add(listener);
+  return () => {
+    nativeOverlayLockListeners.delete(listener);
+  };
+}
+
+export function resetNativeWebViewOverlayLocks(): void {
+  if (nativeOverlayLocks.size === 0) return;
+  nativeOverlayLocks.clear();
+  nativeOverlayLockListeners.forEach((fn) => fn());
+}

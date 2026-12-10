@@ -20,7 +20,9 @@ import {
 } from '../../lib/canvasBrowserBridge';
 import {
   getRegisteredWebDriveSlot,
+  hasActiveNativeWebViewOverlayLock,
   registerWebDriveController,
+  subscribeNativeWebViewOverlayLocks,
   subscribeWebDriveSlots,
   type WebDriveSlotRegistration,
 } from './webDriveSessionRegistry';
@@ -28,10 +30,12 @@ import {
 function SinglePersistentWebDriveHost({
   tab,
   occludedByModal,
+  nativeOverlayLocked,
   dividerDragActive,
 }: {
   tab: CanvasTab;
   occludedByModal: boolean;
+  nativeOverlayLocked: boolean;
   dividerDragActive: boolean;
 }) {
   const { canvasWorkspace } = useStudy();
@@ -287,6 +291,7 @@ function SinglePersistentWebDriveHost({
       isVisible &&
       Boolean(slotRect) &&
       !occludedByModal &&
+      !nativeOverlayLocked &&
       !dividerDragActive &&
       interactive &&
       Boolean(effectiveEmbedSrc);
@@ -348,6 +353,7 @@ function SinglePersistentWebDriveHost({
     isVisible,
     slotRect,
     occludedByModal,
+    nativeOverlayLocked,
     dividerDragActive,
     interactive,
     effectiveZoom,
@@ -500,6 +506,9 @@ export function PersistentWebDriveLayer() {
 
   const [dividerDragActive, setDividerDragActive] = useState(false);
   const [externalOverlayOpen, setExternalOverlayOpen] = useState(false);
+  const [nativeMenuOverlayLocked, setNativeMenuOverlayLocked] = useState<boolean>(() =>
+    hasActiveNativeWebViewOverlayLock()
+  );
 
   const occluded =
     activeSection !== 'canvas' ||
@@ -512,6 +521,18 @@ export function PersistentWebDriveLayer() {
     canvasOverlayOpen ||
     externalOverlayOpen ||
     launchpadMode !== 'closed';
+
+  useEffect(() => {
+    const syncLocks = () => {
+      const active = hasActiveNativeWebViewOverlayLock();
+      setNativeMenuOverlayLocked(active);
+      if (active && isNativeBrowserAvailable()) {
+        nativeBrowserHideAll();
+      }
+    };
+    syncLocks();
+    return subscribeNativeWebViewOverlayLocks(syncLocks);
+  }, []);
 
   useEffect(() => {
     const onDragState = (ev: Event) => {
@@ -530,12 +551,12 @@ export function PersistentWebDriveLayer() {
     };
   }, []);
 
-  // Immediately hide all native Android WebViews whenever any BELIVER overlay/modal/drawer opens or section switches
+  // Immediately hide all native Android WebViews whenever any BELIVER overlay/modal/drawer/menu opens or section switches
   useEffect(() => {
-    if ((occluded || dividerDragActive) && isNativeBrowserAvailable()) {
+    if ((occluded || nativeMenuOverlayLocked || dividerDragActive) && isNativeBrowserAvailable()) {
       nativeBrowserHideAll();
     }
-  }, [occluded, dividerDragActive]);
+  }, [occluded, nativeMenuOverlayLocked, dividerDragActive]);
 
   const webTabs = useMemo(
     () => canvasWorkspace.tabs.filter((t) => t.kind === 'web'),
@@ -558,6 +579,7 @@ export function PersistentWebDriveLayer() {
           key={tab.id}
           tab={tab}
           occludedByModal={occluded}
+          nativeOverlayLocked={nativeMenuOverlayLocked}
           dividerDragActive={dividerDragActive}
         />
       ))}

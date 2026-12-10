@@ -1,4 +1,5 @@
-import React, { useEffect } from 'react';
+import React, { useEffect, useId, useLayoutEffect } from 'react';
+import { createPortal } from 'react-dom';
 import {
   BookmarkPlus,
   Columns2,
@@ -17,6 +18,7 @@ import {
 import { extractYouTubeVideoId } from '../../lib/urlHelpers';
 import { isGoogleDriveUrl } from '../../lib/canvasBrowserEngine';
 import { extractDomainHost } from '../../lib/browserVaultEngine';
+import { setNativeWebViewOverlayLock } from './webDriveSessionRegistry';
 
 export interface BrowserContextTarget {
   url: string;
@@ -61,6 +63,14 @@ export function CanvasBrowserContextMenu({
   const isDrive = isGoogleDriveUrl(target.url);
   const host = extractDomainHost(target.url) || target.url;
   const displayTitle = (target.title || '').trim() || host;
+  const lockId = `browser-touch-context-${useId()}`;
+
+  useLayoutEffect(() => {
+    setNativeWebViewOverlayLock(lockId, true);
+    return () => {
+      setNativeWebViewOverlayLock(lockId, false);
+    };
+  }, [lockId]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -78,11 +88,13 @@ export function CanvasBrowserContextMenu({
     fn();
   };
 
-  return (
+  if (typeof document === 'undefined') return null;
+
+  return createPortal(
     <div
       data-testid={`browser-context-menu-backdrop-${tabId}`}
       onClick={onClose}
-      className="absolute inset-0 z-50 bg-slate-950/45 backdrop-blur-[2px] flex items-end sm:items-center justify-center p-3 animate-in fade-in duration-150"
+      className="fixed inset-0 z-[230] bg-slate-950/45 backdrop-blur-[2px] flex items-end sm:items-center justify-center p-3 animate-in fade-in duration-150"
     >
       <div
         role="menu"
@@ -260,6 +272,7 @@ export function CanvasBrowserContextMenu({
           </div>
         </div>
       </div>
-    </div>
+    </div>,
+    document.body
   );
 }
