@@ -2,13 +2,19 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   BROWSER_HOME_SENTINEL,
+  addCustomBrowserShortcut,
+  computeNativeWebViewOccluders,
   computeNativeWebViewRect,
   formatBrowserTabTitle,
+  getFaviconUrlForSite,
   isBrowserHomeUrl,
   isGoogleAuthUrl,
   isSafeHttpUrl,
+  normalizeShortcutAccent,
+  pinSiteToBrowserShortcuts,
   resolveBrowserInputToUrl,
   toggleBrowserBookmarkList,
+  updateBrowserShortcut,
 } from './canvasBrowserEngine';
 
 test('resolveBrowserInputToUrl normalizes domains and direct URLs', () => {
@@ -534,3 +540,64 @@ test('ref-counted native WebView overlay locks coordinate multiple overlapping m
   unsub();
   resetNativeWebViewOverlayLocks();
 });
+
+test('computeNativeWebViewOccluders clips only higher-z overlapping surfaces (floating windows, dock arrow, side rails)', () => {
+  const splitSlot = { x: 80, y: 120, width: 640, height: 600 };
+
+  const cutouts = computeNativeWebViewOccluders(splitSlot, 14, [
+    // Lower-z element must be ignored
+    { rect: { x: 100, y: 150, width: 200, height: 200 }, zIndex: 10, radius: 12 },
+    // Same-z element must be ignored
+    { rect: { x: 120, y: 150, width: 200, height: 200 }, zIndex: 14, radius: 12 },
+    // Higher-z floating Drive window overlapping partially outside left edge -> clipped to slot
+    { rect: { x: 40, y: 200, width: 320, height: 260 }, zIndex: 40, radius: 16 },
+    // Higher-z Bottom Dock grab arrow at bottom center -> kept with radius
+    { rect: { x: 380, y: 690, width: 44, height: 28 }, zIndex: 110, radius: 14 },
+    // Non-overlapping higher-z window -> ignored
+    { rect: { x: 800, y: 200, width: 300, height: 300 }, zIndex: 50, radius: 16 },
+  ]);
+
+  assert.equal(cutouts.length, 2);
+  assert.deepEqual(cutouts[0], { x: 80, y: 200, width: 280, height: 260, radius: 16 });
+  assert.deepEqual(cutouts[1], { x: 380, y: 690, width: 44, height: 28, radius: 14 });
+});
+
+test('browser pinned shortcuts preserve custom badges, normalize legacy/hex accents, resolve favicons, and pin sites without duplicates', () => {
+  assert.equal(normalizeShortcutAccent('#059669', 'seed'), '#059669');
+  assert.equal(normalizeShortcutAccent('bg-emerald-500/12 text-emerald-600', 'seed'), '#059669');
+  assert.equal(normalizeShortcutAccent('bg-sky-500/12 text-sky-600', 'seed'), '#0284c7');
+
+  const added = addCustomBrowserShortcut([], {
+    title: 'ICAI BOS',
+    url: 'boslive.icai.org',
+    accent: 'bg-violet-500/12 text-violet-600',
+    badge: 'ca',
+  });
+  assert.ok(added.added);
+  assert.equal(added.added.badge, 'CA');
+  assert.equal(added.added.accent, '#7c3aed');
+  assert.ok(getFaviconUrlForSite(added.added.url)?.includes('boslive.icai.org'));
+
+  const edited = updateBrowserShortcut(added.shortcuts, added.added.id, {
+    badge: 'ib',
+    accent: '#dc2626',
+  });
+  assert.equal(edited.updated, true);
+  assert.equal(edited.shortcuts[0].badge, 'IB');
+  assert.equal(edited.shortcuts[0].accent, '#dc2626');
+
+  const dupPin = pinSiteToBrowserShortcuts(edited.shortcuts, {
+    title: 'ICAI BOS',
+    url: 'https://boslive.icai.org/',
+  });
+  assert.equal(dupPin.status, 'exists');
+  assert.equal(dupPin.shortcuts.length, 1);
+
+  const freshPin = pinSiteToBrowserShortcuts(edited.shortcuts, {
+    title: 'NCERT',
+    url: 'https://ncert.nic.in',
+  });
+  assert.equal(freshPin.status, 'added');
+  assert.equal(freshPin.shortcuts.length, 2);
+});
+

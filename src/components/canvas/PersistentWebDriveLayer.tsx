@@ -4,10 +4,13 @@ import type { CanvasTab } from '../../types/study';
 import { sanitizeExternalUrl, parseStudyUrl } from '../../lib/urlHelpers';
 import {
   clearBrowserPaneTabs,
+  computeNativeWebViewOccluders,
   computeNativeWebViewRect,
   isBrowserHomeUrl,
   makeNativeBrowserTabPrefix,
   readBrowserPaneTabs,
+  type NativeWebViewOccluderCandidate,
+  type NativeWebViewOccluderRect,
 } from '../../lib/canvasBrowserEngine';
 import { consumeInnerTabTransferredFlag } from '../../lib/canvasBrowserWindowBus';
 import {
@@ -27,16 +30,66 @@ import {
   type WebDriveSlotRegistration,
 } from './webDriveSessionRegistry';
 
+function collectLiveNativeOccluders(
+  slotRect: { x: number; y: number; width: number; height: number },
+  slotZIndex: number
+): NativeWebViewOccluderRect[] {
+  if (typeof document === 'undefined') return [];
+  const candidates: NativeWebViewOccluderCandidate[] = [];
+
+  const pushEl = (el: Element, zIndex: number, radius: number) => {
+    const r = el.getBoundingClientRect();
+    if (r.width < 2 || r.height < 2) return;
+    candidates.push({
+      rect: { x: r.left, y: r.top, width: r.width, height: r.height },
+      zIndex,
+      radius,
+    });
+  };
+
+  // All visible floating windows with a higher zIndex than this browser slot
+  const floatingNodes = document.querySelectorAll('[data-testid^="floating-window-"]');
+  for (let i = 0; i < floatingNodes.length; i += 1) {
+    const node = floatingNodes[i];
+    const zAttr = Number(node.getAttribute('data-floating-z'));
+    const zVal = Number.isFinite(zAttr) && zAttr > 0 ? zAttr : 40;
+    pushEl(node, zVal, 16);
+  }
+
+  // Bottom Dock tucked upper-arrow grab button & expanded tray (always above split & floating windows)
+  const dockGrab = document.querySelector('[data-testid="canvas-bottom-dock-grab"]');
+  if (dockGrab) pushEl(dockGrab, 110, 14);
+  const dockTray = document.querySelector('[data-testid="canvas-bottom-dock-tray"]');
+  if (dockTray) pushEl(dockTray, 110, 16);
+
+  // Floating edge rail, top split drop dock, and aero snap overlays
+  const edgeRail = document.querySelector('[data-testid="floating-edge-sidebar"]');
+  if (edgeRail) pushEl(edgeRail, 95, 14);
+  const splitDockBar = document.querySelector('[data-testid="floating-split-dock-bar"]');
+  if (splitDockBar) pushEl(splitDockBar, 95, 16);
+  const aeroSnaps = document.querySelectorAll('[data-testid^="floating-aero-snap-"]');
+  for (let i = 0; i < aeroSnaps.length; i += 1) {
+    pushEl(aeroSnaps[i], 85, 16);
+  }
+
+  return computeNativeWebViewOccluders(slotRect, slotZIndex, candidates);
+}
+
+function serializeOccluders(list: NativeWebViewOccluderRect[]): string {
+  if (list.length === 0) return '';
+  return list.map((o) => `${o.x},${o.y},${o.width},${o.height},${o.radius}`).join(';');
+}
+
 function SinglePersistentWebDriveHost({
   tab,
   occludedByModal,
   nativeOverlayLocked,
-  dividerDragActive,
+  layoutTransformActive,
 }: {
   tab: CanvasTab;
   occludedByModal: boolean;
   nativeOverlayLocked: boolean;
-  dividerDragActive: boolean;
+  layoutTransformActive: boolean;
 }) {
   const { canvasWorkspace } = useStudy();
   const [slotReg, setSlotReg] = useState<WebDriveSlotRegistration | null>(() =>
@@ -50,10 +103,13 @@ function SinglePersistentWebDriveHost({
     zIndex: number;
     opacity: number;
     clipPath?: string;
+    isFloatingSlot: boolean;
     stageLeft?: number;
     stageTop?: number;
     stageRight?: number;
     stageBottom?: number;
+    occluders: NativeWebViewOccluderRect[];
+    occluderSig: string;
   } | null>(null);
 
   const hostRef = useRef<HTMLDivElement | null>(null);
@@ -147,7 +203,9 @@ function SinglePersistentWebDriveHost({
     }
 
     let rafId: number | null = null;
+    let transformLoopRafId: number | null = null;
     let resizeObs: ResizeObserver | null = null;
+    const isNative = isNativeBrowserAvailable();
 
     const measure = () => {
       if (occludedByModal) {
@@ -165,6 +223,7 @@ function SinglePersistentWebDriveHost({
         setSlotRect(null);
         return;
       }
+      const isFloatingSlot = Boolean(reg.el.closest('[data-testid^="floating-window-"]'));
       const stageEl = reg.el.closest('[data-canvas-stage]');
       let clipPath: string | undefined;
       let stageLeft: number | undefined;
@@ -189,12 +248,20 @@ function SinglePersistentWebDriveHost({
           clipPath = `inset(${topClip}px ${rightClip}px ${bottomClip}px ${leftClip}px)`;
         }
       }
+
+      const l = Math.round(r.left);
+      const t = Math.round(r.top);
+      const w = Math.round(r.width);
+      const h = Math.round(r.height);
+      const op = typeof reg.opacity === 'number' && Number.isFinite(reg.opacity) ? reg.opacity : 1;
+
+      const occluders =
+        isNative && reg.useNativeWebView
+          ? collectLiveNativeOccluders({ x: l, y: t, width: w, height: h }, reg.zIndex)
+          : [];
+      const occluderSig = serializeOccluders(occluders);
+
       setSlotRect((prev) => {
-        const l = Math.round(r.left);
-        const t = Math.round(r.top);
-        const w = Math.round(r.width);
-        const h = Math.round(r.height);
-        const op = typeof reg.opacity === 'number' && Number.isFinite(reg.opacity) ? reg.opacity : 1;
         if (
           prev &&
           prev.left === l &&
@@ -204,10 +271,12 @@ function SinglePersistentWebDriveHost({
           prev.zIndex === reg.zIndex &&
           prev.opacity === op &&
           prev.clipPath === clipPath &&
+          prev.isFloatingSlot === isFloatingSlot &&
           prev.stageLeft === stageLeft &&
           prev.stageTop === stageTop &&
           prev.stageRight === stageRight &&
-          prev.stageBottom === stageBottom
+          prev.stageBottom === stageBottom &&
+          prev.occluderSig === occluderSig
         ) {
           return prev;
         }
@@ -219,10 +288,13 @@ function SinglePersistentWebDriveHost({
           zIndex: reg.zIndex,
           opacity: op,
           clipPath,
+          isFloatingSlot,
           stageLeft,
           stageTop,
           stageRight,
           stageBottom,
+          occluders,
+          occluderSig,
         };
       });
     };
@@ -258,8 +330,17 @@ function SinglePersistentWebDriveHost({
     window.addEventListener('orientationchange', onScrollOrResize);
     window.addEventListener('scroll', onScrollOrResize, { capture: true, passive: true });
 
-    // Fast 180ms layout sync while native Android browser is active so sidebar/header collapse or split swaps never lag
-    const tickMs = isNativeBrowserAvailable() ? 180 : 1200;
+    // During live window drag/resize or split-divider drag on web, track slot rect at 60fps so the iframe never lags or escapes its frame
+    if (layoutTransformActive && !isNative) {
+      const pump = () => {
+        measure();
+        transformLoopRafId = requestAnimationFrame(pump);
+      };
+      transformLoopRafId = requestAnimationFrame(pump);
+    }
+
+    // Fast 180ms layout & occluder sync while native Android browser is active so cutouts and pane transitions never lag
+    const tickMs = isNative ? 180 : 1200;
     const tickGeom = window.setInterval(() => {
       if (document.visibilityState === 'hidden') return;
       if (!getRegisteredWebDriveSlot(tab.id)) {
@@ -273,16 +354,17 @@ function SinglePersistentWebDriveHost({
       unsubSlots();
       resizeObs?.disconnect();
       if (rafId !== null) cancelAnimationFrame(rafId);
+      if (transformLoopRafId !== null) cancelAnimationFrame(transformLoopRafId);
       window.removeEventListener('resize', onScrollOrResize);
       window.removeEventListener('orientationchange', onScrollOrResize);
       window.removeEventListener('scroll', onScrollOrResize, true);
       window.clearInterval(tickGeom);
     };
-  }, [tab.id, occludedByModal]);
+  }, [tab.id, occludedByModal, layoutTransformActive]);
 
   const isVisible = Boolean(slotRect) && !showFallback && Boolean(effectiveEmbedSrc);
 
-  // Zero-leak synchronization of native Android Chromium WebView bounds (handles tab switches, split switches, inner tabs & modals)
+  // Zero-leak synchronization of native Android Chromium WebView bounds & geometric cutouts
   useEffect(() => {
     if (!isNativeBrowserAvailable()) return;
 
@@ -292,7 +374,7 @@ function SinglePersistentWebDriveHost({
       Boolean(slotRect) &&
       !occludedByModal &&
       !nativeOverlayLocked &&
-      !dividerDragActive &&
+      !layoutTransformActive &&
       interactive &&
       Boolean(effectiveEmbedSrc);
 
@@ -344,6 +426,8 @@ function SinglePersistentWebDriveHost({
       zIndex: slotRect.zIndex,
       textZoom: Math.round(effectiveZoom * 100),
       desktopMode: Boolean(slotReg?.desktopMode),
+      cornerRadius: slotRect.isFloatingSlot ? 14 : 0,
+      occluders: slotRect.occluders,
     });
   }, [
     useNativeWebView,
@@ -354,7 +438,7 @@ function SinglePersistentWebDriveHost({
     slotRect,
     occludedByModal,
     nativeOverlayLocked,
-    dividerDragActive,
+    layoutTransformActive,
     interactive,
     effectiveZoom,
     slotReg?.desktopMode,
@@ -432,9 +516,11 @@ function SinglePersistentWebDriveHost({
               zIndex: slotRect.zIndex,
               clipPath: slotRect.clipPath,
               opacity: slotRect.opacity,
+              borderBottomLeftRadius: slotRect.isFloatingSlot ? '14px' : undefined,
+              borderBottomRightRadius: slotRect.isFloatingSlot ? '14px' : undefined,
               visibility: 'visible',
-              pointerEvents: interactive && !dividerDragActive ? 'auto' : 'none',
-              touchAction: interactive && !dividerDragActive ? 'pan-x pan-y' : 'none',
+              pointerEvents: interactive && !layoutTransformActive ? 'auto' : 'none',
+              touchAction: interactive && !layoutTransformActive ? 'pan-x pan-y' : 'none',
               contain: 'layout style paint',
             }
           : {
@@ -505,10 +591,13 @@ export function PersistentWebDriveLayer() {
   } = useStudy();
 
   const [dividerDragActive, setDividerDragActive] = useState(false);
+  const [windowTransformActive, setWindowTransformActive] = useState(false);
   const [externalOverlayOpen, setExternalOverlayOpen] = useState(false);
   const [nativeMenuOverlayLocked, setNativeMenuOverlayLocked] = useState<boolean>(() =>
     hasActiveNativeWebViewOverlayLock()
   );
+
+  const layoutTransformActive = dividerDragActive || windowTransformActive;
 
   const occluded =
     activeSection !== 'canvas' ||
@@ -539,24 +628,30 @@ export function PersistentWebDriveLayer() {
       const ce = ev as CustomEvent<boolean>;
       setDividerDragActive(Boolean(ce.detail));
     };
+    const onWindowTransform = (ev: Event) => {
+      const ce = ev as CustomEvent<boolean>;
+      setWindowTransformActive(Boolean(ce.detail));
+    };
     const onOverlayChange = (ev: Event) => {
       const ce = ev as CustomEvent<boolean>;
       setExternalOverlayOpen(Boolean(ce.detail));
     };
     window.addEventListener('canvas:divider-drag', onDragState);
+    window.addEventListener('canvas:window-transform', onWindowTransform);
     window.addEventListener('canvas:overlay-change', onOverlayChange);
     return () => {
       window.removeEventListener('canvas:divider-drag', onDragState);
+      window.removeEventListener('canvas:window-transform', onWindowTransform);
       window.removeEventListener('canvas:overlay-change', onOverlayChange);
     };
   }, []);
 
-  // Immediately hide all native Android WebViews whenever any BELIVER overlay/modal/drawer/menu opens or section switches
+  // Immediately hide all native Android WebViews whenever any BELIVER overlay/modal/drawer/menu/transform opens or section switches
   useEffect(() => {
-    if ((occluded || nativeMenuOverlayLocked || dividerDragActive) && isNativeBrowserAvailable()) {
+    if ((occluded || nativeMenuOverlayLocked || layoutTransformActive) && isNativeBrowserAvailable()) {
       nativeBrowserHideAll();
     }
-  }, [occluded, nativeMenuOverlayLocked, dividerDragActive]);
+  }, [occluded, nativeMenuOverlayLocked, layoutTransformActive]);
 
   const webTabs = useMemo(
     () => canvasWorkspace.tabs.filter((t) => t.kind === 'web'),
@@ -580,9 +675,10 @@ export function PersistentWebDriveLayer() {
           tab={tab}
           occludedByModal={occluded}
           nativeOverlayLocked={nativeMenuOverlayLocked}
-          dividerDragActive={dividerDragActive}
+          layoutTransformActive={layoutTransformActive}
         />
       ))}
     </div>
   );
 }
+

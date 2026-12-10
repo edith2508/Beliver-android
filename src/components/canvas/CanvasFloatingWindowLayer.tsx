@@ -47,7 +47,10 @@ import type { CanvasFloatingWindow, CanvasTab } from '../../types/study';
 import { ErrorBoundary } from '../common/ErrorBoundary';
 import { setActiveCardDragPayload } from '../common/useCardCanvasLaunch';
 import { CanvasContextMenu, type CanvasContextMenuItem } from './CanvasContextMenu';
-import { notifyWebDriveSlotsLayoutMoved } from './webDriveSessionRegistry';
+import {
+  notifyWebDriveSlotsLayoutMoved,
+  setNativeWebViewOverlayLock,
+} from './webDriveSessionRegistry';
 import { notifyVideoSlotsLayoutMoved } from './youtubeSessionRegistry';
 
 type ResizeEdge = 'n' | 's' | 'e' | 'w' | 'nw' | 'ne' | 'sw' | 'se';
@@ -312,6 +315,44 @@ export function CanvasFloatingWindowLayer({
     [canvasWorkspace.tabs]
   );
 
+  // Synchronize live drag/resize transforms so Android native WebViews hide smoothly and Web iframes lock at 60fps
+  useEffect(() => {
+    window.dispatchEvent(new CustomEvent('canvas:window-transform', { detail: isInteracting }));
+    setNativeWebViewOverlayLock('floating-window-transform', isInteracting);
+    if (!isInteracting) {
+      const raf = window.requestAnimationFrame(() => {
+        notifyVideoSlotsLayoutMoved();
+        notifyWebDriveSlotsLayoutMoved();
+      });
+      return () => window.cancelAnimationFrame(raf);
+    }
+    return undefined;
+  }, [isInteracting]);
+
+  useEffect(() => {
+    return () => {
+      window.dispatchEvent(new CustomEvent('canvas:window-transform', { detail: false }));
+      setNativeWebViewOverlayLock('floating-window-transform', false);
+    };
+  }, []);
+
+  // Re-sync native WebView occlusion cutouts whenever floating windows appear, disappear, reorder, or change size
+  const floatingLayoutSig = useMemo(
+    () =>
+      windows
+        .map((w) => `${w.tabId}:${w.minimized ? 1 : 0}:${w.maximized ? 1 : 0}:${w.zIndex}:${Math.round(w.x)},${Math.round(w.y)},${Math.round(w.w)},${Math.round(w.h)}`)
+        .join('|'),
+    [windows]
+  );
+
+  useEffect(() => {
+    const raf = window.requestAnimationFrame(() => {
+      notifyVideoSlotsLayoutMoved();
+      notifyWebDriveSlotsLayoutMoved();
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [floatingLayoutSig]);
+
   if (windows.length === 0) return null;
 
   const visibleWindows = windows
@@ -395,8 +436,10 @@ export function CanvasFloatingWindowLayer({
       if (!fw.maximized) {
         updateFloatingWindow(fw.tabId, { ...latestRect, autoFloatedVideo: false });
       }
-      notifyVideoSlotsLayoutMoved();
-      notifyWebDriveSlotsLayoutMoved();
+      window.requestAnimationFrame(() => {
+        notifyVideoSlotsLayoutMoved();
+        notifyWebDriveSlotsLayoutMoved();
+      });
     };
 
     activePointerCleanupRef.current?.();
@@ -472,8 +515,11 @@ export function CanvasFloatingWindowLayer({
 
         if (!movedBeyondHold || fw.maximized) return;
 
-        // OnePlus Open feature: Dragging floating window to extreme left or right edge minimizes it
-        if (latestRect.x <= 24 || (latestRect.x + latestRect.w) >= bounds.width - 24 || lastClientX <= 24 || lastClientX >= bounds.width - 24) {
+        // OnePlus Open feature: Dragging floating window pointer to extreme left or right stage edge minimizes it
+        const layerRect = layerRef.current?.getBoundingClientRect();
+        const minEdgeLeft = layerRect ? layerRect.left + 20 : 20;
+        const maxEdgeRight = layerRect ? layerRect.right - 20 : bounds.width - 20;
+        if (lastClientX <= minEdgeLeft || lastClientX >= maxEdgeRight) {
           toggleMinimizeFloating(fw.tabId);
           return;
         }
@@ -519,8 +565,10 @@ export function CanvasFloatingWindowLayer({
           threshold: 16,
         });
         updateFloatingWindow(fw.tabId, { ...snapped.rect, autoFloatedVideo: false });
-        notifyVideoSlotsLayoutMoved();
-        notifyWebDriveSlotsLayoutMoved();
+        window.requestAnimationFrame(() => {
+          notifyVideoSlotsLayoutMoved();
+          notifyWebDriveSlotsLayoutMoved();
+        });
       },
     });
   };
@@ -547,8 +595,10 @@ export function CanvasFloatingWindowLayer({
     const flushResizeFrame = () => {
       resizeRafId = null;
       updateFloatingWindow(fw.tabId, { ...pendingRect, autoFloatedVideo: false });
-      notifyVideoSlotsLayoutMoved();
-      notifyWebDriveSlotsLayoutMoved();
+      window.requestAnimationFrame(() => {
+        notifyVideoSlotsLayoutMoved();
+        notifyWebDriveSlotsLayoutMoved();
+      });
     };
 
     activePointerCleanupRef.current?.();
@@ -613,8 +663,10 @@ export function CanvasFloatingWindowLayer({
         activePointerCleanupRef.current = null;
         setIsInteracting(false);
         updateFloatingWindow(fw.tabId, { ...pendingRect, autoFloatedVideo: false });
-        notifyVideoSlotsLayoutMoved();
-        notifyWebDriveSlotsLayoutMoved();
+        window.requestAnimationFrame(() => {
+          notifyVideoSlotsLayoutMoved();
+          notifyWebDriveSlotsLayoutMoved();
+        });
       },
     });
   };
@@ -933,6 +985,7 @@ export function CanvasFloatingWindowLayer({
           <section
             key={fw.tabId}
             data-testid={`floating-window-${fw.tabId}`}
+            data-floating-z={windowZ}
             aria-label={`Floating window: ${tab.title}`}
             style={rectStyle}
             onPointerDown={() => bringFloatingWindowFront(fw.tabId)}

@@ -23,6 +23,7 @@ import {
   Lock,
   LogIn,
   MoreVertical,
+  Pin,
   Plus,
   RefreshCw,
   Search,
@@ -60,11 +61,13 @@ import {
   isGoogleSignInBlockedState,
   isSafeHttpUrl,
   navigateInnerBrowserTab,
+  pinSiteToBrowserShortcuts,
   readAdBlockEnabled,
   readBrowserBookmarks,
   readBrowserDownloads,
   readBrowserHistory,
   readBrowserPaneTabs,
+  readBrowserShortcuts,
   readBrowserTabGroups,
   readOfflineArticles,
   readPreferredSearchEngine,
@@ -87,6 +90,7 @@ import {
   writeBrowserDownloads,
   writeBrowserHistory,
   writeBrowserPaneTabs,
+  writeBrowserShortcuts,
   writeBrowserTabGroups,
   writeOfflineArticles,
   writePreferredSearchEngine,
@@ -3128,6 +3132,31 @@ export function CanvasDedicatedBrowserPane({
               <Link2 className="w-3.5 h-3.5 text-amber-500" />
               Clip Link
             </button>
+            <button
+              type="button"
+              disabled={isHomePage || !effectiveUrl}
+              data-testid={`browser-pin-shortcut-btn-${tab.id}`}
+              onClick={() => {
+                const res = pinSiteToBrowserShortcuts(readBrowserShortcuts(), {
+                  title: effectiveTitle,
+                  url: effectiveUrl,
+                });
+                if (res.status === 'added') {
+                  writeBrowserShortcuts(res.shortcuts);
+                  showToast('Pinned website to Browser Home shortcuts', 'success');
+                } else if (res.status === 'exists') {
+                  showToast('Website is already pinned on Browser Home', 'info');
+                } else {
+                  showToast('Open a valid webpage first to pin it', 'info');
+                }
+                setStudyMenuOpen(false);
+              }}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-[var(--theme-border)] bg-[var(--theme-bg-surface)] hover:border-[var(--theme-accent)] disabled:opacity-40 text-xs font-semibold cursor-pointer"
+              title="Pin this website with its icon to Browser Home shortcuts"
+            >
+              <Pin className="w-3.5 h-3.5 text-violet-500" />
+              Pin Shortcut
+            </button>
             {isDrivePageOrInput && (
               <button
                 type="button"
@@ -3567,6 +3596,31 @@ export function CanvasDedicatedBrowserPane({
           data-testid={`browser-viewport-slot-${tab.id}`}
           className="flex-1 relative min-h-0 w-full overflow-hidden bg-[var(--theme-bg-surface)]"
         >
+          {/* Crisp frame-locked session surface shown smoothly while native WebView pauses during drag, resize, or menus */}
+          <div
+            aria-hidden="true"
+            className="absolute inset-0 flex flex-col items-center justify-center p-4 text-center select-none pointer-events-none"
+          >
+            <div className="w-11 h-11 rounded-2xl border border-[var(--theme-border)] bg-[var(--theme-bg-elevated)] flex items-center justify-center shadow-xs mb-2.5 overflow-hidden">
+              {getFaviconUrlForSite(effectiveUrl) ? (
+                <img
+                  src={getFaviconUrlForSite(effectiveUrl) || ''}
+                  alt=""
+                  className="w-6 h-6 object-contain"
+                  loading="lazy"
+                />
+              ) : (
+                <Globe className="w-5 h-5 text-[var(--theme-accent)]" />
+              )}
+            </div>
+            <div className="text-xs font-semibold text-[var(--theme-text-primary)] truncate max-w-[240px]">
+              {effectiveTitle || extractDomainHost(effectiveUrl) || 'Web Page'}
+            </div>
+            <div className="text-[10.5px] font-mono text-[var(--theme-text-muted)] truncate max-w-[240px] mt-0.5">
+              {extractDomainHost(effectiveUrl)}
+            </div>
+          </div>
+
           {isNativeAndroidBrowser && activeNativeMeta?.error && (
             <div className="absolute inset-x-3 top-3 z-20 rounded-xl border border-rose-500/30 bg-[var(--theme-bg-elevated)] px-3 py-2 text-xs flex items-center justify-between gap-2 shadow-sm">
               <span className="truncate text-rose-400">{activeNativeMeta.error}</span>

@@ -1323,25 +1323,38 @@ export function writeBrowserShortcuts(shortcuts: BrowserQuickSite[]): void {
   }
 }
 
+export function normalizeShortcutAccent(raw?: string, fallbackSeed = ''): string {
+  const trimmed = (raw || '').trim();
+  if (/^#[0-9a-f]{3,8}$/i.test(trimmed)) return trimmed;
+  // Gracefully map legacy Tailwind color classes from earlier builds back to clean hex accents
+  if (trimmed.includes('sky')) return '#0284c7';
+  if (trimmed.includes('emerald')) return '#059669';
+  if (trimmed.includes('violet') || trimmed.includes('purple')) return '#7c3aed';
+  if (trimmed.includes('amber') || trimmed.includes('orange')) return '#d97706';
+  if (trimmed.includes('rose') || trimmed.includes('red')) return '#dc2626';
+  if (trimmed.includes('teal') || trimmed.includes('cyan')) return '#0d9488';
+  if (trimmed.includes('pink')) return '#db2777';
+  if (trimmed.includes('indigo') || trimmed.includes('blue')) return '#2563eb';
+  return pickShortcutAccent(fallbackSeed);
+}
+
 export function addCustomBrowserShortcut(
   existing: BrowserQuickSite[],
-  input: { title?: string; url: string; accent?: string }
+  input: { title?: string; url: string; accent?: string; badge?: string }
 ): { shortcuts: BrowserQuickSite[]; added: BrowserQuickSite | null } {
   const safeUrl = normalizeShortcutUrl(input.url);
   if (!safeUrl) return { shortcuts: existing, added: null };
   const resolvedTitle =
     (input.title || '').trim().slice(0, 48) || formatBrowserTabTitle('', safeUrl);
-  const accent =
-    input.accent && /^#[0-9a-f]{3,8}$/i.test(input.accent)
-      ? input.accent
-      : pickShortcutAccent(resolvedTitle + safeUrl);
+  const accent = normalizeShortcutAccent(input.accent, resolvedTitle + safeUrl);
+  const customBadge = (input.badge || '').trim().slice(0, 2).toUpperCase();
   const added: BrowserQuickSite = {
     id: `qs-custom-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
     title: resolvedTitle,
     url: safeUrl,
     category: 'study',
     accent,
-    badge: deriveShortcutBadge(resolvedTitle, safeUrl),
+    badge: customBadge || deriveShortcutBadge(resolvedTitle, safeUrl),
   };
   return {
     shortcuts: [...existing, added].slice(0, MAX_BROWSER_SHORTCUTS),
@@ -1352,7 +1365,7 @@ export function addCustomBrowserShortcut(
 export function updateBrowserShortcut(
   existing: BrowserQuickSite[],
   id: string,
-  patch: { title?: string; url?: string; accent?: string }
+  patch: { title?: string; url?: string; accent?: string; badge?: string }
 ): { shortcuts: BrowserQuickSite[]; updated: boolean } {
   let updated = false;
   const next = existing.map((item) => {
@@ -1368,14 +1381,21 @@ export function updateBrowserShortcut(
         ? patch.title.trim().slice(0, 48) || formatBrowserTabTitle('', nextUrl)
         : item.title;
     const nextAccent =
-      patch.accent && /^#[0-9a-f]{3,8}$/i.test(patch.accent) ? patch.accent : item.accent;
+      patch.accent !== undefined
+        ? normalizeShortcutAccent(patch.accent, nextTitle + nextUrl)
+        : normalizeShortcutAccent(item.accent, nextTitle + nextUrl);
+    const customBadge =
+      patch.badge !== undefined ? patch.badge.trim().slice(0, 2).toUpperCase() : undefined;
     updated = true;
     return {
       ...item,
       title: nextTitle,
       url: nextUrl,
       accent: nextAccent,
-      badge: deriveShortcutBadge(nextTitle, nextUrl),
+      badge:
+        customBadge !== undefined
+          ? customBadge || deriveShortcutBadge(nextTitle, nextUrl)
+          : item.badge || deriveShortcutBadge(nextTitle, nextUrl),
     };
   });
   return { shortcuts: next, updated };
@@ -1402,6 +1422,84 @@ export function reorderBrowserShortcut(
   copy.splice(targetIdx, 0, moved);
   return copy;
 }
+
+export function pinSiteToBrowserShortcuts(
+  existing: BrowserQuickSite[],
+  input: { title?: string; url: string }
+): { shortcuts: BrowserQuickSite[]; status: 'added' | 'exists' | 'invalid' } {
+  const safeUrl = normalizeShortcutUrl(input.url);
+  if (!safeUrl) return { shortcuts: existing, status: 'invalid' };
+  const normKey = safeUrl.replace(/\/+$/, '').toLowerCase();
+  if (existing.some((s) => s.url.replace(/\/+$/, '').toLowerCase() === normKey)) {
+    return { shortcuts: existing, status: 'exists' };
+  }
+  const { shortcuts, added } = addCustomBrowserShortcut(existing, {
+    title: input.title,
+    url: safeUrl,
+  });
+  if (!added) return { shortcuts: existing, status: 'invalid' };
+  return { shortcuts, status: 'added' };
+}
+
+// ============================================================================
+// Native Android WebView Geometric Occlusion Cutouts (Floating Windows / Dock)
+// ============================================================================
+
+export interface NativeWebViewRectBox {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface NativeWebViewOccluderCandidate {
+  rect: NativeWebViewRectBox;
+  zIndex: number;
+  radius?: number;
+}
+
+export interface NativeWebViewOccluderRect extends NativeWebViewRectBox {
+  radius: number;
+}
+
+/**
+ * Computes clipped viewport-space cutout rectangles for higher-z HTML surfaces
+ * (floating windows, bottom dock grab arrow / tray, side rails, drag HUDs) that
+ * overlap a lower-z native Android WebView slot.
+ */
+export function computeNativeWebViewOccluders(
+  slotRect: NativeWebViewRectBox,
+  slotZIndex: number,
+  candidates: NativeWebViewOccluderCandidate[]
+): NativeWebViewOccluderRect[] {
+  if (slotRect.width < 4 || slotRect.height < 4 || candidates.length === 0) return [];
+  const sx1 = slotRect.x;
+  const sy1 = slotRect.y;
+  const sx2 = slotRect.x + slotRect.width;
+  const sy2 = slotRect.y + slotRect.height;
+
+  const result: NativeWebViewOccluderRect[] = [];
+  for (const cand of candidates) {
+    if (!cand || cand.zIndex <= slotZIndex) continue;
+    const r = cand.rect;
+    if (!r || r.width < 2 || r.height < 2) continue;
+    const ix1 = Math.max(sx1, r.x);
+    const iy1 = Math.max(sy1, r.y);
+    const ix2 = Math.min(sx2, r.x + r.width);
+    const iy2 = Math.min(sy2, r.y + r.height);
+    if (ix2 - ix1 < 2 || iy2 - iy1 < 2) continue;
+
+    result.push({
+      x: Math.floor(ix1),
+      y: Math.floor(iy1),
+      width: Math.ceil(ix2 - ix1),
+      height: Math.ceil(iy2 - iy1),
+      radius: Math.max(0, Math.round(cand.radius ?? 0)),
+    });
+  }
+  return result;
+}
+
 
 
 

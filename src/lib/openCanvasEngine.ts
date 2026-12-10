@@ -1443,3 +1443,40 @@ export function resolveFloatingSplitDropTarget(params: {
   if (params.viaExplicitDockChip) return params.candidateZone;
   return params.dwellMs >= 160 ? params.candidateZone : null;
 }
+
+/**
+ * Pure policy for automatic Launchpad opening in Canvas Study.
+ * Launchpad MUST NOT auto-open when 0 split panes are active if ANY tab exists in the
+ * top bar (whether idle, docked in bottom dock, floating, or minimized floating).
+ * It only auto-opens when the entire Canvas workspace has zero open tabs.
+ */
+export function shouldAutoOpenCanvasLaunchpad(params: {
+  splitTabCount: number;
+  totalTopBarTabCount: number;
+  prevSplitCount: number | null;
+  dismissed: boolean;
+}): boolean {
+  if (params.splitTabCount > 0) return false;
+  if (params.totalTopBarTabCount > 0) return false;
+  if (params.dismissed) return false;
+  return params.prevSplitCount === null || params.prevSplitCount > 0;
+}
+
+/**
+ * Pure policy for collapsing the Bottom Dock when the user touches/clicks anywhere
+ * outside the dock while it is not pinned.
+ */
+export function shouldCollapseBottomDockOnOutsideTouch(params: {
+  dockPinned: boolean;
+  revealed: boolean;
+  dockedCount: number;
+  insideDock: boolean;
+  insideDockMenu: boolean;
+}): boolean {
+  if (params.dockPinned) return false;
+  if (!params.revealed) return false;
+  if (params.dockedCount <= 0) return false;
+  if (params.insideDock || params.insideDockMenu) return false;
+  return true;
+}
+

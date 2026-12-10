@@ -43,7 +43,10 @@ import { BROWSER_HOME_SENTINEL } from '../../lib/canvasBrowserEngine';
 import { resolveVideoProgressKey, sortCanvasTabsWithPins } from '../../lib/canvasHelpers';
 import { groupCanvasTabsByTierPure } from '../../lib/canvasSettingsEngine';
 import type { WorkspaceBounds } from '../../lib/canvasWindowManager';
-import { deriveOpenCanvasStageState } from '../../lib/openCanvasEngine';
+import {
+  deriveOpenCanvasStageState,
+  shouldAutoOpenCanvasLaunchpad,
+} from '../../lib/openCanvasEngine';
 import { getSectionMemory, patchSectionMemory } from '../../lib/sectionMemory';
 import type { CanvasSyncRule, CanvasTab, CanvasTabKind } from '../../types/study';
 import { A4DraftingStudio } from '../a4/A4DraftingStudio';
@@ -408,7 +411,12 @@ export function CanvasStudyView() {
     [canvasWorkspace, stageBounds]
   );
 
-  // Default Launchpad on 0 split tabs (auto-opens on initial empty state or when last split tab closes)
+  const topBarStudyTabCount = useMemo(
+    () => canvasWorkspace.tabs.filter((t) => t.kind !== 'launchpad').length,
+    [canvasWorkspace.tabs]
+  );
+
+  // Auto-open Launchpad ONLY when the entire Canvas workspace has 0 tabs (never when any idle/docked/floating/minimized tab exists in top bar)
   useEffect(() => {
     const count = derived.splitTabIds.length;
     const prev = prevSplitCountRef.current;
@@ -417,10 +425,17 @@ export function CanvasStudyView() {
       autoLaunchpadDismissedRef.current = false;
       return;
     }
-    if ((prev === null || prev > 0) && !autoLaunchpadDismissedRef.current) {
+    if (
+      shouldAutoOpenCanvasLaunchpad({
+        splitTabCount: count,
+        totalTopBarTabCount: topBarStudyTabCount,
+        prevSplitCount: prev,
+        dismissed: autoLaunchpadDismissedRef.current,
+      })
+    ) {
       setLaunchpadMode('modal');
     }
-  }, [derived.splitTabIds.length, setLaunchpadMode]);
+  }, [derived.splitTabIds.length, topBarStudyTabCount, setLaunchpadMode]);
 
   const handleCloseLaunchpad = useCallback(() => {
     if (derived.splitTabIds.length === 0) {

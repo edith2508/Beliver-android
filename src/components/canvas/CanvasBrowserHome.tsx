@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  ArrowLeft,
   ArrowRight,
   Bookmark,
   Check,
@@ -21,10 +22,14 @@ import {
 } from 'lucide-react';
 import {
   BROWSER_SEARCH_ENGINES,
+  BROWSER_SHORTCUTS_CHANGED_EVENT,
   addCustomBrowserShortcut,
   deleteBrowserShortcut,
   getDefaultBrowserShortcuts,
+  getFaviconUrlForSite,
+  normalizeShortcutAccent,
   readBrowserShortcuts,
+  reorderBrowserShortcut,
   updateBrowserShortcut,
   writeBrowserShortcuts,
   type BrowserBookmark,
@@ -35,14 +40,67 @@ import type { BrowserDrawerPanel } from './CanvasBrowserDrawers';
 import type { BrowserContextTarget } from './CanvasBrowserContextMenu';
 
 const SHORTCUT_ACCENT_OPTIONS = [
-  { id: 'sky', label: 'Sky', cls: 'bg-sky-500/12 text-sky-600 dark:text-sky-300 border-sky-500/25' },
-  { id: 'indigo', label: 'Indigo', cls: 'bg-indigo-500/12 text-indigo-600 dark:text-indigo-300 border-indigo-500/25' },
-  { id: 'emerald', label: 'Emerald', cls: 'bg-emerald-500/12 text-emerald-600 dark:text-emerald-300 border-emerald-500/25' },
-  { id: 'amber', label: 'Amber', cls: 'bg-amber-500/12 text-amber-700 dark:text-amber-300 border-amber-500/25' },
-  { id: 'rose', label: 'Rose', cls: 'bg-rose-500/12 text-rose-600 dark:text-rose-300 border-rose-500/25' },
-  { id: 'violet', label: 'Violet', cls: 'bg-violet-500/12 text-violet-600 dark:text-violet-300 border-violet-500/25' },
-  { id: 'slate', label: 'Slate', cls: 'bg-slate-500/12 text-slate-600 dark:text-slate-300 border-slate-500/25' },
+  { id: 'sky', label: 'Sky', hex: '#0284c7' },
+  { id: 'indigo', label: 'Indigo', hex: '#2563eb' },
+  { id: 'emerald', label: 'Emerald', hex: '#059669' },
+  { id: 'amber', label: 'Amber', hex: '#d97706' },
+  { id: 'rose', label: 'Rose', hex: '#dc2626' },
+  { id: 'violet', label: 'Violet', hex: '#7c3aed' },
+  { id: 'slate', label: 'Slate', hex: '#475569' },
 ] as const;
+
+function ShortcutWebsiteIcon({
+  url,
+  title,
+  badge,
+  accent,
+}: {
+  url: string;
+  title: string;
+  badge: string;
+  accent: string;
+}) {
+  const faviconUrl = getFaviconUrlForSite(url);
+  const [failedUrl, setFailedUrl] = useState<string | null>(null);
+  const resolvedHex = normalizeShortcutAccent(accent, title + url);
+  const showFavicon = Boolean(faviconUrl) && failedUrl !== faviconUrl;
+
+  return (
+    <div
+      data-testid="shortcut-website-icon"
+      style={
+        showFavicon
+          ? {
+              borderColor: `${resolvedHex}38`,
+              backgroundColor: `${resolvedHex}12`,
+            }
+          : {
+              borderColor: `${resolvedHex}45`,
+              backgroundColor: `${resolvedHex}1a`,
+              color: resolvedHex,
+            }
+      }
+      className="w-9 h-9 rounded-xl border flex items-center justify-center shrink-0 overflow-hidden shadow-2xs"
+    >
+      {showFavicon ? (
+        <span className="w-7 h-7 rounded-lg bg-white/95 dark:bg-slate-900/90 flex items-center justify-center overflow-hidden shadow-2xs">
+          <img
+            src={faviconUrl || ''}
+            alt={`${title} icon`}
+            loading="lazy"
+            decoding="async"
+            onError={() => setFailedUrl(faviconUrl)}
+            className="w-5 h-5 object-contain"
+          />
+        </span>
+      ) : (
+        <span className="text-[11px] font-extrabold tracking-tight select-none">
+          {badge || title.slice(0, 2).toUpperCase()}
+        </span>
+      )}
+    </div>
+  );
+}
 
 interface CanvasBrowserHomeProps {
   tabId: string;
@@ -109,7 +167,10 @@ export function CanvasBrowserHome({
   }, [engineDropdownOpen]);
 
   useEffect(() => {
+    const syncShortcuts = () => setQuickSites(readBrowserShortcuts());
+    window.addEventListener(BROWSER_SHORTCUTS_CHANGED_EVENT, syncShortcuts);
     return () => {
+      window.removeEventListener(BROWSER_SHORTCUTS_CHANGED_EVENT, syncShortcuts);
       if (longPressRef.current) window.clearTimeout(longPressRef.current);
     };
   }, []);
@@ -130,7 +191,7 @@ export function CanvasBrowserHome({
       url: '',
       badge: '',
       category: 'study',
-      accent: SHORTCUT_ACCENT_OPTIONS[0].cls,
+      accent: SHORTCUT_ACCENT_OPTIONS[0].hex,
     });
   };
 
@@ -144,7 +205,7 @@ export function CanvasBrowserHome({
       url: site.url,
       badge: site.badge,
       category: site.category,
-      accent: site.accent,
+      accent: normalizeShortcutAccent(site.accent, site.title + site.url),
     });
   };
 
@@ -165,7 +226,12 @@ export function CanvasBrowserHome({
         title: editingShortcut.title,
         url: editingShortcut.url,
         accent: editingShortcut.accent,
+        badge: editingShortcut.badge,
       });
+      if (!updated.updated) {
+        setShortcutError('Enter a valid http(s) website URL.');
+        return;
+      }
       next = updated.shortcuts.map((s) =>
         s.id === editingShortcut.id ? { ...s, category: editingShortcut.category } : s
       );
@@ -174,6 +240,7 @@ export function CanvasBrowserHome({
         title: editingShortcut.title,
         url: editingShortcut.url,
         accent: editingShortcut.accent,
+        badge: editingShortcut.badge,
       });
       if (!added || !added.added) {
         setShortcutError('Enter a valid http(s) website URL.');
@@ -197,6 +264,12 @@ export function CanvasBrowserHome({
     if (editingShortcut?.id === id) setEditingShortcut(null);
   };
 
+  const handleMoveShortcut = (id: string, direction: 'left' | 'right') => {
+    const next = reorderBrowserShortcut(quickSites, id, direction);
+    setQuickSites(next);
+    writeBrowserShortcuts(next);
+  };
+
   const handleResetShortcuts = () => {
     const defaults = getDefaultBrowserShortcuts();
     setQuickSites(defaults);
@@ -205,7 +278,7 @@ export function CanvasBrowserHome({
     setShortcutError(null);
   };
 
-  const visibleShortcuts = shortcutsExpanded || customizeMode ? quickSites : quickSites.slice(0, 6);
+  const visibleShortcuts = shortcutsExpanded || customizeMode ? quickSites : quickSites.slice(0, 8);
 
   return (
     <div
@@ -402,7 +475,7 @@ export function CanvasBrowserHome({
               Pinned Shortcuts
             </h3>
             <div className="flex items-center gap-1.5">
-              {quickSites.length > 6 && !customizeMode && (
+              {quickSites.length > 8 && !customizeMode && (
                 <button
                   type="button"
                   onClick={() => setShortcutsExpanded((v) => !v)}
@@ -510,21 +583,33 @@ export function CanvasBrowserHome({
                     placeholder="Icon"
                     className="w-14 px-2 py-1 rounded-lg border border-[var(--theme-border)] bg-[var(--theme-bg-surface)] text-[11px] font-bold uppercase focus:outline-none focus:border-[var(--theme-accent)]"
                   />
-                  <div className="flex items-center gap-1">
-                    {SHORTCUT_ACCENT_OPTIONS.map((opt) => (
-                      <button
-                        key={opt.id}
-                        type="button"
-                        onClick={() =>
-                          setEditingShortcut((prev) => (prev ? { ...prev, accent: opt.cls } : prev))
-                        }
-                        className={`px-1.5 py-0.5 rounded text-[10px] font-semibold border cursor-pointer ${opt.cls} ${
-                          editingShortcut.accent === opt.cls ? 'ring-1 ring-[var(--theme-accent)]' : 'opacity-65'
-                        }`}
-                      >
-                        {opt.label}
-                      </button>
-                    ))}
+                  <div className="flex items-center gap-1 flex-wrap">
+                    {SHORTCUT_ACCENT_OPTIONS.map((opt) => {
+                      const active = editingShortcut.accent.toLowerCase() === opt.hex.toLowerCase();
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() =>
+                            setEditingShortcut((prev) => (prev ? { ...prev, accent: opt.hex } : prev))
+                          }
+                          style={{
+                            borderColor: `${opt.hex}60`,
+                            backgroundColor: `${opt.hex}1c`,
+                            color: opt.hex,
+                          }}
+                          className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold border cursor-pointer ${
+                            active ? 'ring-1 ring-[var(--theme-accent)] opacity-100' : 'opacity-70 hover:opacity-100'
+                          }`}
+                        >
+                          <span
+                            className="w-2 h-2 rounded-full shrink-0"
+                            style={{ backgroundColor: opt.hex }}
+                          />
+                          {opt.label}
+                        </button>
+                      );
+                    })}
                   </div>
                 </div>
 
@@ -541,8 +626,9 @@ export function CanvasBrowserHome({
             </form>
           )}
 
-          <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
-            {visibleShortcuts.map((site) => (
+          <div className="@container">
+          <div className="grid grid-cols-2 @[460px]:grid-cols-3 @[680px]:grid-cols-4 gap-2">
+            {visibleShortcuts.map((site, idx) => (
               <div
                 key={site.id}
                 onContextMenu={(e) => {
@@ -571,7 +657,7 @@ export function CanvasBrowserHome({
                     longPressRef.current = null;
                   }
                 }}
-                className="group relative flex items-center gap-2.5 p-2.5 rounded-xl border border-[var(--theme-border)] bg-[var(--theme-bg-elevated)]/65 hover:border-[var(--theme-accent)]/50 hover:bg-[var(--theme-bg-elevated)] transition-colors"
+                className="group relative flex items-center gap-2.5 p-2.5 rounded-xl border border-[var(--theme-border)] bg-[var(--theme-bg-elevated)]/75 hover:border-[var(--theme-accent)]/55 hover:bg-[var(--theme-bg-elevated)] transition-colors shadow-2xs"
               >
                 <button
                   type="button"
@@ -589,11 +675,12 @@ export function CanvasBrowserHome({
                   }}
                   className="flex-1 min-w-0 flex items-center gap-2.5 text-left cursor-pointer"
                 >
-                  <div
-                    className={`w-8 h-8 rounded-lg border flex items-center justify-center text-[11px] font-extrabold shrink-0 ${site.accent}`}
-                  >
-                    {site.badge}
-                  </div>
+                  <ShortcutWebsiteIcon
+                    url={site.url}
+                    title={site.title}
+                    badge={site.badge}
+                    accent={site.accent}
+                  />
                   <div className="min-w-0 flex-1">
                     <div className="text-xs font-semibold truncate">{site.title}</div>
                     <div className="text-[10px] font-mono text-[var(--theme-text-muted)] truncate">
@@ -604,6 +691,24 @@ export function CanvasBrowserHome({
 
                 {customizeMode ? (
                   <div className="flex items-center gap-0.5 shrink-0">
+                    <button
+                      type="button"
+                      disabled={idx === 0}
+                      aria-label={`Move shortcut ${site.title} left`}
+                      onClick={() => handleMoveShortcut(site.id, 'left')}
+                      className="p-1 rounded-md text-[var(--theme-text-muted)] hover:text-[var(--theme-accent)] disabled:opacity-30 cursor-pointer"
+                    >
+                      <ArrowLeft className="w-3 h-3" />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={idx === visibleShortcuts.length - 1}
+                      aria-label={`Move shortcut ${site.title} right`}
+                      onClick={() => handleMoveShortcut(site.id, 'right')}
+                      className="p-1 rounded-md text-[var(--theme-text-muted)] hover:text-[var(--theme-accent)] disabled:opacity-30 cursor-pointer"
+                    >
+                      <ArrowRight className="w-3 h-3" />
+                    </button>
                     <button
                       type="button"
                       aria-label={`Edit shortcut ${site.title}`}
@@ -639,6 +744,7 @@ export function CanvasBrowserHome({
                 )}
               </div>
             ))}
+          </div>
           </div>
         </section>
       </div>

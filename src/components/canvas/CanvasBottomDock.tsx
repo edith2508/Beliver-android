@@ -24,8 +24,12 @@ import {
 } from 'lucide-react';
 import { useStudy } from '../../context/StudyContext';
 import type { CanvasStudySettings, CanvasTab, CanvasTabKind } from '../../types/study';
+import { shouldCollapseBottomDockOnOutsideTouch } from '../../lib/openCanvasEngine';
 import { CanvasContextMenu, type CanvasContextMenuItem } from './CanvasContextMenu';
-import { setNativeWebViewOverlayLock } from './webDriveSessionRegistry';
+import {
+  notifyWebDriveSlotsLayoutMoved,
+  setNativeWebViewOverlayLock,
+} from './webDriveSessionRegistry';
 
 interface CanvasBottomDockProps {
   dockedTabs: CanvasTab[];
@@ -173,6 +177,42 @@ export function CanvasBottomDock({
     };
   }, [dockedTabs.length, settings.dockPinned]);
 
+  // Collapse unpinned Bottom Dock immediately when user touches/clicks ANY part of the screen outside the dock (including iframes)
+  useEffect(() => {
+    const dockOpen = revealed || Boolean(tileMenu);
+    if (settings.dockPinned || !dockOpen || dockedTabs.length === 0) return;
+    const onOutsidePointerDown = (e: PointerEvent) => {
+      const target = e.target as HTMLElement | null;
+      const insideDock = Boolean(target?.closest('[data-testid="canvas-bottom-dock"]'));
+      const insideDockMenu = Boolean(target?.closest('[data-testid="bottom-dock-context-menu"]'));
+      if (
+        shouldCollapseBottomDockOnOutsideTouch({
+          dockPinned: settings.dockPinned,
+          revealed: dockOpen,
+          dockedCount: dockedTabs.length,
+          insideDock,
+          insideDockMenu,
+        })
+      ) {
+        clearTimers();
+        setTileMenu(null);
+        setRevealed(false);
+      }
+    };
+    const onWindowBlur = () => {
+      // Clicking into a cross-origin iframe blurs the host window; collapse unpinned dock cleanly
+      clearTimers();
+      setTileMenu(null);
+      setRevealed(false);
+    };
+    document.addEventListener('pointerdown', onOutsidePointerDown, true);
+    window.addEventListener('blur', onWindowBlur);
+    return () => {
+      document.removeEventListener('pointerdown', onOutsidePointerDown, true);
+      window.removeEventListener('blur', onWindowBlur);
+    };
+  }, [clearTimers, dockedTabs.length, revealed, settings.dockPinned, tileMenu]);
+
   const contextTab = tileMenu ? dockedTabs.find((t) => t.id === tileMenu.tabId) || null : null;
 
   const menuItems: CanvasContextMenuItem[] = useMemo(() => {
@@ -232,9 +272,17 @@ export function CanvasBottomDock({
     };
   }, [isHoverExpanded]);
 
-  if (dockedTabs.length === 0) return null;
-
   const isExpanded = settings.dockPinned || !settings.dockAutoHide || revealed || Boolean(tileMenu);
+
+  // Sync native Android WebView cutouts immediately whenever the Bottom Dock grab arrow or tray appears/changes
+  useEffect(() => {
+    const raf = window.requestAnimationFrame(() => {
+      notifyWebDriveSlotsLayoutMoved();
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [dockedTabs.length, isExpanded]);
+
+  if (dockedTabs.length === 0) return null;
 
   const handleMouseEnterZone = () => {
     clearTimers();

@@ -738,32 +738,56 @@ export function CanvasFluidStage({
     if (!tab) return null;
     const badge = getTabMetaBadge(tab);
     return (
-      <button
+      <div
         key={`side-peek-${slotIndex}-${tab.id}`}
-        type="button"
-        data-testid={`open-canvas-peek-edge-${slotIndex}`}
-        onClick={onClick}
-        aria-label={`Switch Open Canvas view to ${tab.title}`}
-        title={`Tap to glide to ${tab.title}`}
-        className={`w-14 sm:w-20 h-full shrink-0 rounded-xl border border-[var(--theme-border-strong)] bg-[var(--theme-bg-elevated)]/95 hover:border-[var(--theme-accent)] hover:bg-[var(--theme-bg-surface)] flex flex-col items-center justify-center gap-2 p-2 cursor-pointer transition-colors group`}
+        data-testid={`open-canvas-peek-rail-${slotIndex}`}
+        className="w-14 sm:w-20 h-full shrink-0 rounded-xl border border-[var(--theme-border-strong)] bg-[var(--theme-bg-elevated)]/95 hover:border-[var(--theme-accent)] flex flex-col items-stretch overflow-hidden transition-colors"
       >
-        <span className="w-7 h-7 rounded-lg bg-[var(--theme-bg-surface)] border border-[var(--theme-border)] flex items-center justify-center shrink-0 group-hover:border-[var(--theme-accent)]">
-          {iconForKind(tab.kind)}
-        </span>
-        {side === 'right' ? (
-          <ArrowLeft className="w-3.5 h-3.5 text-[var(--theme-accent)] shrink-0" />
-        ) : (
-          <ArrowRight className="w-3.5 h-3.5 text-[var(--theme-accent)] shrink-0" />
-        )}
-        <span className="[writing-mode:vertical-rl] rotate-180 text-[11px] font-semibold text-[var(--theme-text-primary)] max-h-44 overflow-hidden text-ellipsis whitespace-nowrap">
-          {tab.title}
-        </span>
-        {badge && (
-          <span className="text-[9.5px] font-mono text-[var(--theme-text-muted)] truncate max-w-full">
-            {badge}
+        <button
+          type="button"
+          data-testid={`open-canvas-peek-edge-${slotIndex}`}
+          onClick={onClick}
+          aria-label={`Switch Open Canvas view to ${tab.title}`}
+          title={`Tap to glide to ${tab.title}`}
+          className="flex-1 min-h-0 w-full hover:bg-[var(--theme-bg-surface)] flex flex-col items-center justify-center gap-2 p-2 cursor-pointer transition-colors group"
+        >
+          <span className="w-7 h-7 rounded-lg bg-[var(--theme-bg-surface)] border border-[var(--theme-border)] flex items-center justify-center shrink-0 group-hover:border-[var(--theme-accent)]">
+            {iconForKind(tab.kind)}
           </span>
-        )}
-      </button>
+          {side === 'right' ? (
+            <ArrowLeft className="w-3.5 h-3.5 text-[var(--theme-accent)] shrink-0" />
+          ) : (
+            <ArrowRight className="w-3.5 h-3.5 text-[var(--theme-accent)] shrink-0" />
+          )}
+          <span className="[writing-mode:vertical-rl] rotate-180 text-[11px] font-semibold text-[var(--theme-text-primary)] max-h-44 overflow-hidden text-ellipsis whitespace-nowrap">
+            {tab.title}
+          </span>
+          {badge && (
+            <span className="text-[9.5px] font-mono text-[var(--theme-text-muted)] truncate max-w-full">
+              {badge}
+            </span>
+          )}
+        </button>
+
+        {/* Bottom compact side-switch arrow: swaps Expanded Window side with Off-Screen Peek Rail */}
+        <button
+          type="button"
+          data-testid={`open-canvas-peek-swap-side-${slotIndex}`}
+          aria-label="Switch expanded window side with off-screen rail"
+          title={
+            side === 'right'
+              ? 'Switch sides (move off-screen window to Left)'
+              : 'Switch sides (move off-screen window to Right)'
+          }
+          onClick={(e) => {
+            e.stopPropagation();
+            switchOpenCanvasSides('horizontal');
+          }}
+          className="h-8 w-full border-t border-[var(--theme-border)] bg-[var(--theme-bg-surface)]/80 hover:bg-[var(--theme-accent)]/15 text-[var(--theme-text-muted)] hover:text-[var(--theme-accent)] flex items-center justify-center shrink-0 cursor-pointer transition-colors"
+        >
+          <ArrowLeftRight className="w-3.5 h-3.5" />
+        </button>
+      </div>
     );
   };
 
@@ -1187,10 +1211,14 @@ export function CanvasFluidStage({
           </div>
           <div className="space-y-1.5 max-w-md">
             <h2 className="font-display text-base font-bold text-[var(--theme-text-primary)]">
-              Open Canvas Ready
+              {canvasWorkspace.tabs.some((t) => t.kind !== 'launchpad')
+                ? 'No Split Screen Active'
+                : 'Open Canvas Ready'}
             </h2>
             <p className="text-xs text-[var(--theme-text-muted)] leading-relaxed">
-              Open 1 item for Focus View, 2 for resizable or Expanded Virtual Split, and up to 3 with off-screen bottom gliding — plus unlimited Floating Windows.
+              {canvasWorkspace.tabs.some((t) => t.kind !== 'launchpad')
+                ? 'Your open tabs remain ready in the Top Bar, Bottom Dock, or Floating layer — tap any tab to bring it into Split View.'
+                : 'Open 1 item for Focus View, 2 for resizable or Expanded Virtual Split, and up to 3 with off-screen bottom gliding — plus unlimited Floating Windows.'}
             </p>
           </div>
           <div className="flex flex-wrap items-center justify-center gap-2">

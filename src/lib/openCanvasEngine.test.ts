@@ -21,6 +21,8 @@ import {
   setOpenCanvasSplit3FocusPure,
   setOpenCanvasSplitRatioPure,
   setOpenCanvasTopRowRatioPure,
+  shouldAutoOpenCanvasLaunchpad,
+  shouldCollapseBottomDockOnOutsideTouch,
   swapDockedTabToStagePure,
   switchSidesOpenCanvasPure,
   switchSlotMaterialPure,
@@ -492,4 +494,138 @@ test('Top-Bottom (stacked) 2-Split supports Expand Mode, free ratio dragging, an
   assert.equal(fallback.browserClipConnectionPolicy, 'auto-append-companion-note');
   assert.equal(fallback.browserBackgroundPolicy, 'keep-warm');
 });
+
+test('shouldAutoOpenCanvasLaunchpad blocks auto-open whenever any tab exists in top bar (idle, docked, floating, or minimized)', () => {
+  // Truly empty workspace (0 split, 0 top bar tabs) -> auto-opens
+  assert.equal(
+    shouldAutoOpenCanvasLaunchpad({
+      splitTabCount: 0,
+      totalTopBarTabCount: 0,
+      prevSplitCount: null,
+      dismissed: false,
+    }),
+    true
+  );
+  // Closing last tab completely (1 -> 0 split AND 0 top bar tabs) -> auto-opens
+  assert.equal(
+    shouldAutoOpenCanvasLaunchpad({
+      splitTabCount: 0,
+      totalTopBarTabCount: 0,
+      prevSplitCount: 1,
+      dismissed: false,
+    }),
+    true
+  );
+  // 0 split tabs, but idle / docked / floating / minimized floating tab exists in top bar -> MUST NOT auto-open
+  assert.equal(
+    shouldAutoOpenCanvasLaunchpad({
+      splitTabCount: 0,
+      totalTopBarTabCount: 1,
+      prevSplitCount: 1,
+      dismissed: false,
+    }),
+    false
+  );
+  assert.equal(
+    shouldAutoOpenCanvasLaunchpad({
+      splitTabCount: 0,
+      totalTopBarTabCount: 3,
+      prevSplitCount: null,
+      dismissed: false,
+    }),
+    false
+  );
+  // Dismissed stays closed
+  assert.equal(
+    shouldAutoOpenCanvasLaunchpad({
+      splitTabCount: 0,
+      totalTopBarTabCount: 0,
+      prevSplitCount: null,
+      dismissed: true,
+    }),
+    false
+  );
+});
+
+test('shouldCollapseBottomDockOnOutsideTouch collapses unpinned dock on any outside tap and respects pinned state', () => {
+  assert.equal(
+    shouldCollapseBottomDockOnOutsideTouch({
+      dockPinned: false,
+      revealed: true,
+      dockedCount: 2,
+      insideDock: false,
+      insideDockMenu: false,
+    }),
+    true
+  );
+  // Inside dock or dock menu does NOT collapse
+  assert.equal(
+    shouldCollapseBottomDockOnOutsideTouch({
+      dockPinned: false,
+      revealed: true,
+      dockedCount: 2,
+      insideDock: true,
+      insideDockMenu: false,
+    }),
+    false
+  );
+  assert.equal(
+    shouldCollapseBottomDockOnOutsideTouch({
+      dockPinned: false,
+      revealed: true,
+      dockedCount: 2,
+      insideDock: false,
+      insideDockMenu: true,
+    }),
+    false
+  );
+  // Pinned dock NEVER collapses on outside touch
+  assert.equal(
+    shouldCollapseBottomDockOnOutsideTouch({
+      dockPinned: true,
+      revealed: true,
+      dockedCount: 2,
+      insideDock: false,
+      insideDockMenu: false,
+    }),
+    false
+  );
+});
+
+test('expanded mode side-switch swaps expanded pane with off-screen peek rail while keeping active pane focused', () => {
+  const bounds = { width: 1280, height: 800 };
+  let ws = makeEmptyWorkspace();
+  ws = openMaterialInOpenCanvasPure(ws, {
+    kind: 'web',
+    entityId: 'browser-1',
+    title: 'Browser',
+    url: 'https://example.com',
+    destination: 'split',
+    bounds,
+  }).nextState;
+  ws = openMaterialInOpenCanvasPure(ws, {
+    kind: 'note',
+    entityId: 'n1',
+    title: 'Notes',
+    destination: 'split',
+    bounds,
+  }).nextState;
+  ws = toggleTwoSplitVirtualSpacePure(ws, true);
+  ws = focusOpenCanvasSlotPure(ws, 0);
+
+  let derived = deriveOpenCanvasStageState(ws, bounds);
+  assert.equal(derived.twoSplitVirtualActive, true);
+  assert.equal(derived.focusTopSlot, 0);
+  const firstId = derived.splitTabIds[0];
+  const secondId = derived.splitTabIds[1];
+
+  // Clicking the bottom side-switch arrow on the off-screen rail swaps sides cleanly
+  ws = switchSidesOpenCanvasPure(ws, 'horizontal');
+  derived = deriveOpenCanvasStageState(ws, bounds);
+  assert.equal(derived.twoSplitVirtualActive, true);
+  assert.equal(derived.splitTabIds[0], secondId);
+  assert.equal(derived.splitTabIds[1], firstId);
+  assert.equal(derived.focusTopSlot, 1);
+});
+
 

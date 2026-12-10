@@ -43,6 +43,14 @@ export interface ExtractedWebPagePayload {
   paragraphs?: string[];
 }
 
+export interface NativeSlotOccluder {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  radius?: number;
+}
+
 interface BeliverBrowserPluginInterface {
   syncSlot(options: {
     tabId: string;
@@ -57,6 +65,8 @@ interface BeliverBrowserPluginInterface {
     zIndex?: number;
     textZoom?: number;
     desktopMode?: boolean;
+    cornerRadius?: number;
+    occluders?: NativeSlotOccluder[];
   }): Promise<void>;
   loadUrl(options: { tabId: string; url: string }): Promise<void>;
   goBack(options: { tabId: string }): Promise<{ stepped: boolean }>;
@@ -116,6 +126,8 @@ export function syncNativeBrowserSlot(options: {
   zIndex?: number;
   textZoom?: number;
   desktopMode?: boolean;
+  cornerRadius?: number;
+  occluders?: NativeSlotOccluder[];
 }): void {
   if (!isNativeBrowserAvailable()) return;
   const safeUrl = options.url && isSafeHttpUrl(options.url) ? options.url : undefined;

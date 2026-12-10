@@ -5,8 +5,13 @@ import android.app.DownloadManager;
 import android.content.Context;
 import android.content.Intent;
 import android.graphics.Bitmap;
+import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.Outline;
+import android.graphics.Path;
 import android.graphics.Rect;
+import android.graphics.RectF;
+import android.graphics.Region;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -14,8 +19,10 @@ import android.os.Environment;
 import android.os.Message;
 import android.util.DisplayMetrics;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.ViewOutlineProvider;
 import android.webkit.CookieManager;
 import android.webkit.URLUtil;
 import android.webkit.WebChromeClient;
@@ -33,6 +40,7 @@ import androidx.webkit.UserAgentMetadata;
 import androidx.webkit.WebSettingsCompat;
 import androidx.webkit.WebViewFeature;
 
+import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
@@ -113,8 +121,138 @@ public class BeliverBrowserPlugin extends Plugin {
             "yieldmo.com"
     ));
 
+    /**
+     * Container that wraps each native Chromium WebView, clips rounded window corners,
+     * punches out higher-z HTML UI regions (floating windows, dock arrow/tray, side rails),
+     * and passes touch events inside those cutouts straight through to Capacitor's WebView.
+     */
+    private static final class OccludedWebViewContainer extends FrameLayout {
+        private final List<RectF> occlusionRects = new ArrayList<>();
+        private final List<Float> occlusionRadii = new ArrayList<>();
+        private final Path scratchPath = new Path();
+        private float cornerRadiusPx = 0f;
+
+        OccludedWebViewContainer(Context context) {
+            super(context);
+            setWillNotDraw(false);
+            setClipChildren(true);
+            setClipToPadding(true);
+            setBackgroundColor(Color.TRANSPARENT);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                setOutlineProvider(new ViewOutlineProvider() {
+                    @Override
+                    public void getOutline(View view, Outline outline) {
+                        int w = view.getWidth();
+                        int h = view.getHeight();
+                        if (w <= 0 || h <= 0) return;
+                        if (cornerRadiusPx > 0.5f) {
+                            // Clip bottom corners cleanly while keeping top edge flush with the browser toolbar
+                            int r = Math.round(cornerRadiusPx);
+                            outline.setRoundRect(0, -r, w, h, cornerRadiusPx);
+                        } else {
+                            outline.setRect(0, 0, w, h);
+                        }
+                    }
+                });
+            }
+        }
+
+        void setCornerRadiusPx(float radiusPx) {
+            float clamped = Math.max(0f, radiusPx);
+            if (Math.abs(this.cornerRadiusPx - clamped) < 0.5f) return;
+            this.cornerRadiusPx = clamped;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                setClipToOutline(clamped > 0.5f);
+                invalidateOutline();
+            }
+            invalidate();
+        }
+
+        void setOcclusionRects(List<RectF> rects, List<Float> radii) {
+            boolean changed = rects.size() != occlusionRects.size();
+            if (!changed) {
+                for (int i = 0; i < rects.size(); i++) {
+                    RectF a = rects.get(i);
+                    RectF b = occlusionRects.get(i);
+                    if (Math.abs(a.left - b.left) > 0.5f
+                            || Math.abs(a.top - b.top) > 0.5f
+                            || Math.abs(a.right - b.right) > 0.5f
+                            || Math.abs(a.bottom - b.bottom) > 0.5f
+                            || Math.abs(radii.get(i) - occlusionRadii.get(i)) > 0.5f) {
+                        changed = true;
+                        break;
+                    }
+                }
+            }
+            if (!changed) return;
+            occlusionRects.clear();
+            occlusionRadii.clear();
+            occlusionRects.addAll(rects);
+            occlusionRadii.addAll(radii);
+            invalidate();
+        }
+
+        private boolean isPointOccluded(float x, float y) {
+            for (int i = 0; i < occlusionRects.size(); i++) {
+                if (occlusionRects.get(i).contains(x, y)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        @Override
+        public boolean dispatchTouchEvent(MotionEvent ev) {
+            if (ev != null && !occlusionRects.isEmpty()) {
+                int action = ev.getActionMasked();
+                if (action == MotionEvent.ACTION_DOWN
+                        || action == MotionEvent.ACTION_POINTER_DOWN
+                        || action == MotionEvent.ACTION_HOVER_MOVE) {
+                    int idx = ev.getActionIndex();
+                    if (isPointOccluded(ev.getX(idx), ev.getY(idx))) {
+                        return false;
+                    }
+                }
+            }
+            return super.dispatchTouchEvent(ev);
+        }
+
+        @Override
+        protected void dispatchDraw(Canvas canvas) {
+            if (occlusionRects.isEmpty()) {
+                super.dispatchDraw(canvas);
+                return;
+            }
+            int saveCount = canvas.save();
+            for (int i = 0; i < occlusionRects.size(); i++) {
+                RectF hole = occlusionRects.get(i);
+                float radius = occlusionRadii.get(i);
+                if (radius > 0.5f) {
+                    scratchPath.reset();
+                    scratchPath.addRoundRect(hole, radius, radius, Path.Direction.CW);
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        canvas.clipOutPath(scratchPath);
+                    } else {
+                        //noinspection deprecation
+                        canvas.clipPath(scratchPath, Region.Op.DIFFERENCE);
+                    }
+                } else {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        canvas.clipOutRect(hole);
+                    } else {
+                        //noinspection deprecation
+                        canvas.clipRect(hole, Region.Op.DIFFERENCE);
+                    }
+                }
+            }
+            super.dispatchDraw(canvas);
+            canvas.restoreToCount(saveCount);
+        }
+    }
+
     private static final class BrowserSession {
         final String tabId;
+        final OccludedWebViewContainer container;
         final WebView webView;
         final String defaultUserAgent;
         final String engineChromeVersion;
@@ -127,8 +265,15 @@ public class BeliverBrowserPlugin extends Plugin {
         int blockedCount = 0;
         long lastTouchedAt = System.currentTimeMillis();
 
-        BrowserSession(String tabId, WebView webView, String defaultUserAgent, String engineChromeVersion) {
+        BrowserSession(
+                String tabId,
+                OccludedWebViewContainer container,
+                WebView webView,
+                String defaultUserAgent,
+                String engineChromeVersion
+        ) {
             this.tabId = tabId;
+            this.container = container;
             this.webView = webView;
             this.defaultUserAgent = defaultUserAgent;
             this.engineChromeVersion = engineChromeVersion;
@@ -386,9 +531,10 @@ public class BeliverBrowserPlugin extends Plugin {
         FrameLayout container = ensureOverlayContainer();
         if (activity == null || container == null) return null;
 
+        OccludedWebViewContainer slotContainer = new OccludedWebViewContainer(activity);
+        slotContainer.setVisibility(View.GONE);
         WebView webView = new WebView(activity);
         webView.setBackgroundColor(Color.WHITE);
-        webView.setVisibility(View.GONE);
         webView.setOverScrollMode(View.OVER_SCROLL_IF_CONTENT_SCROLLS);
 
         WebSettings settings = webView.getSettings();
@@ -433,7 +579,7 @@ public class BeliverBrowserPlugin extends Plugin {
                         .replace("; wv", "")
                         .replace("Version/4.0 ", "")
                 : buildMatchedMobileChromeUa(engineChromeVersion);
-        BrowserSession session = new BrowserSession(tabId, webView, cleanMobileUa, engineChromeVersion);
+        BrowserSession session = new BrowserSession(tabId, slotContainer, webView, cleanMobileUa, engineChromeVersion);
         // Desktop site mode is enabled by default for optimal study layout
         session.desktopMode = true;
         settings.setUserAgentString(buildMatchedDesktopChromeUa(engineChromeVersion));
@@ -812,9 +958,14 @@ public class BeliverBrowserPlugin extends Plugin {
             }
         });
 
+        FrameLayout.LayoutParams webLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+        );
+        slotContainer.addView(webView, webLp);
         FrameLayout.LayoutParams initLp = new FrameLayout.LayoutParams(1, 1);
         initLp.gravity = Gravity.TOP | Gravity.START;
-        container.addView(webView, initLp);
+        container.addView(slotContainer, initLp);
         sessions.put(tabId, session);
         return session;
     }
@@ -822,8 +973,8 @@ public class BeliverBrowserPlugin extends Plugin {
     private void hideSessionView(BrowserSession session) {
         if (session == null) return;
         session.visible = false;
-        if (session.webView.getVisibility() != View.GONE) {
-            session.webView.setVisibility(View.GONE);
+        if (session.container.getVisibility() != View.GONE) {
+            session.container.setVisibility(View.GONE);
             session.webView.onPause();
         }
     }
@@ -877,9 +1028,10 @@ public class BeliverBrowserPlugin extends Plugin {
         BrowserSession session = sessions.remove(tabId);
         if (session == null) return;
         try {
-            if (session.webView.getParent() instanceof ViewGroup) {
-                ((ViewGroup) session.webView.getParent()).removeView(session.webView);
+            if (session.container.getParent() instanceof ViewGroup) {
+                ((ViewGroup) session.container.getParent()).removeView(session.container);
             }
+            session.container.removeAllViews();
             session.webView.stopLoading();
             session.webView.loadUrl("about:blank");
             session.webView.clearHistory();
@@ -909,6 +1061,21 @@ public class BeliverBrowserPlugin extends Plugin {
         notifyListeners("browserState", data);
     }
 
+    private void reorderVisibleSessionsByZIndex() {
+        if (overlayContainer == null || sessions.size() <= 1) return;
+        List<BrowserSession> visibleList = new ArrayList<>();
+        for (BrowserSession s : sessions.values()) {
+            if (s.visible && s.container.getParent() == overlayContainer) {
+                visibleList.add(s);
+            }
+        }
+        if (visibleList.size() <= 1) return;
+        Collections.sort(visibleList, (a, b) -> Integer.compare(a.zIndex, b.zIndex));
+        for (BrowserSession s : visibleList) {
+            s.container.bringToFront();
+        }
+    }
+
     private void applyBounds(
             BrowserSession session,
             double xCss,
@@ -918,12 +1085,15 @@ public class BeliverBrowserPlugin extends Plugin {
             double viewportWidthCss,
             double viewportHeightCss,
             boolean visible,
-            int zIndex
+            int zIndex,
+            double cornerRadiusCss,
+            JSArray occludersArray
     ) {
         Activity activity = getActivity();
         FrameLayout container = ensureOverlayContainer();
         if (activity == null || container == null) return;
 
+        int prevZ = session.zIndex;
         session.zIndex = zIndex;
         session.lastTouchedAt = System.currentTimeMillis();
 
@@ -988,7 +1158,7 @@ public class BeliverBrowserPlugin extends Plugin {
             return;
         }
 
-        FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) session.webView.getLayoutParams();
+        FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) session.container.getLayoutParams();
         if (lp == null) {
             lp = new FrameLayout.LayoutParams(widthPx, heightPx);
         }
@@ -998,16 +1168,58 @@ public class BeliverBrowserPlugin extends Plugin {
             lp.height = heightPx;
             lp.leftMargin = leftPx;
             lp.topMargin = topPx;
-            session.webView.setLayoutParams(lp);
+            session.container.setLayoutParams(lp);
         }
-        session.webView.setClipBounds(new Rect(0, 0, widthPx, heightPx));
+
+        float avgScale = (scaleX + scaleY) * 0.5f;
+        session.container.setCornerRadiusPx((float) (Math.max(0.0, cornerRadiusCss) * avgScale));
+
+        // Convert higher-z HTML UI occluders into container-local cutout rects
+        List<RectF> localHoles = new ArrayList<>();
+        List<Float> localRadii = new ArrayList<>();
+        if (occludersArray != null && occludersArray.length() > 0) {
+            for (int i = 0; i < occludersArray.length(); i++) {
+                try {
+                    JSONObject obj = occludersArray.getJSONObject(i);
+                    if (obj == null) continue;
+                    double ox = obj.optDouble("x", 0.0);
+                    double oy = obj.optDouble("y", 0.0);
+                    double ow = obj.optDouble("width", 0.0);
+                    double oh = obj.optDouble("height", 0.0);
+                    double orad = obj.optDouble("radius", 0.0);
+                    if (ow < 2.0 || oh < 2.0) continue;
+
+                    float holeLeft = (offsetX + (float) (ox * scaleX)) - leftPx - 1f;
+                    float holeTop = (offsetY + (float) (oy * scaleY)) - topPx - 1f;
+                    float holeRight = (offsetX + (float) ((ox + ow) * scaleX)) - leftPx + 1f;
+                    float holeBottom = (offsetY + (float) ((oy + oh) * scaleY)) - topPx + 1f;
+
+                    float cl = Math.max(0f, Math.min(widthPx, holeLeft));
+                    float ct = Math.max(0f, Math.min(heightPx, holeTop));
+                    float cr = Math.max(cl, Math.min(widthPx, holeRight));
+                    float cb = Math.max(ct, Math.min(heightPx, holeBottom));
+                    if (cr - cl >= 2f && cb - ct >= 2f) {
+                        localHoles.add(new RectF(cl, ct, cr, cb));
+                        localRadii.add(Math.max(0f, (float) (orad * avgScale)));
+                    }
+                } catch (Exception ignored) {
+                    // Ignore malformed occluder entry
+                }
+            }
+        }
+        session.container.setOcclusionRects(localHoles, localRadii);
+
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-            session.webView.setElevation(Math.max(1f, Math.min(100f, zIndex)));
+            session.container.setElevation(Math.max(1f, Math.min(100f, zIndex)));
         }
+        boolean becameVisible = !session.visible;
         session.visible = true;
-        if (session.webView.getVisibility() != View.VISIBLE) {
+        if (session.container.getVisibility() != View.VISIBLE) {
             session.webView.onResume();
-            session.webView.setVisibility(View.VISIBLE);
+            session.container.setVisibility(View.VISIBLE);
+        }
+        if (becameVisible || prevZ != zIndex) {
+            reorderVisibleSessionsByZIndex();
         }
     }
 
@@ -1025,6 +1237,8 @@ public class BeliverBrowserPlugin extends Plugin {
         final int zIndex = call.getInt("zIndex", 10);
         final int textZoom = call.getInt("textZoom", 100);
         final boolean desktopMode = call.getBoolean("desktopMode", true);
+        final double cornerRadius = call.getDouble("cornerRadius", 0.0);
+        final JSArray occluders = call.getArray("occluders");
 
         if (tabId == null || tabId.trim().isEmpty()) {
             call.reject("tabId is required");
@@ -1063,7 +1277,19 @@ public class BeliverBrowserPlugin extends Plugin {
                 );
             }
 
-            applyBounds(session, x, y, width, height, viewportWidth, viewportHeight, true, zIndex);
+            applyBounds(
+                    session,
+                    x,
+                    y,
+                    width,
+                    height,
+                    viewportWidth,
+                    viewportHeight,
+                    true,
+                    zIndex,
+                    cornerRadius,
+                    occluders
+            );
 
             if (isSafeHttpUrl(url) && session.currentUrl.isEmpty()) {
                 session.currentUrl = url.trim();
@@ -1439,7 +1665,7 @@ public class BeliverBrowserPlugin extends Plugin {
             }
             BrowserSession active = null;
             for (BrowserSession session : sessions.values()) {
-                if (session.visible && session.webView.getVisibility() == View.VISIBLE && session.webView.canGoBack()) {
+                if (session.visible && session.container.getVisibility() == View.VISIBLE && session.webView.canGoBack()) {
                     if (active == null || session.zIndex >= active.zIndex) {
                         active = session;
                     }
@@ -1546,7 +1772,7 @@ public class BeliverBrowserPlugin extends Plugin {
         if (activity != null) {
             activity.runOnUiThread(() -> {
                 for (BrowserSession session : sessions.values()) {
-                    if (session.visible && session.webView.getVisibility() == View.VISIBLE) {
+                    if (session.visible && session.container.getVisibility() == View.VISIBLE) {
                         session.webView.onResume();
                     }
                 }
