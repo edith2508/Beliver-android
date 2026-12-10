@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlarmClock,
   AppWindow,
   ArrowLeftRight,
   ArrowUpDown,
@@ -19,20 +20,28 @@ import {
   Layers,
   Link2,
   ListChecks,
+  Maximize,
   Maximize2,
+  Minimize,
+  PanelBottom,
+  Pause,
   PenTool,
   Pin,
   PinOff,
+  Play,
   Plus,
   Presentation,
+  Settings,
+  Sparkles,
   Trash2,
   X,
   Youtube,
 } from 'lucide-react';
-import { useStudy } from '../../context/StudyContext';
+import { usePomodoroSecondsLeft, useStudy } from '../../context/StudyContext';
 import { createDefaultBoard, ensureWorkspaceBoards } from '../../lib/canvasBoardEngine';
 import { BROWSER_HOME_SENTINEL } from '../../lib/canvasBrowserEngine';
 import { resolveVideoProgressKey, sortCanvasTabsWithPins } from '../../lib/canvasHelpers';
+import { groupCanvasTabsByTierPure } from '../../lib/canvasSettingsEngine';
 import type { WorkspaceBounds } from '../../lib/canvasWindowManager';
 import { deriveOpenCanvasStageState } from '../../lib/openCanvasEngine';
 import { getSectionMemory, patchSectionMemory } from '../../lib/sectionMemory';
@@ -41,6 +50,7 @@ import { A4DraftingStudio } from '../a4/A4DraftingStudio';
 import { RichNoteEditor } from '../notes/RichNoteEditor';
 import { FlashcardDeckRunner } from '../practice/FlashcardDeckRunner';
 import { McqDeckRunner } from '../practice/McqDeckRunner';
+import { CanvasBottomDock } from './CanvasBottomDock';
 import { CanvasContextMenu, type CanvasContextMenuItem } from './CanvasContextMenu';
 import { CanvasDocPane } from './CanvasDocPane';
 import { CanvasFloatingWindowLayer, FloatingEdgeIconRail } from './CanvasFloatingWindowLayer';
@@ -49,6 +59,7 @@ import { CanvasFullLaunchpad, type LaunchpadDragPayload } from './CanvasFullLaun
 import { CanvasWebPane, CanvasYoutubePane } from './CanvasMediaPanes';
 import { CanvasOpenCanvasOverview } from './CanvasOpenCanvasOverview';
 import { CanvasQuestStudioModal } from './CanvasQuestStudioModal';
+import { CanvasSettingsDrawer } from './CanvasSettingsDrawer';
 import { CanvasSpatialBoard } from './CanvasSpatialBoard';
 import { CanvasStudyQuestBar } from './CanvasStudyQuestBar';
 import {
@@ -59,6 +70,178 @@ import {
 } from './CanvasStudyToolPanes';
 import { notifyWebDriveSlotsLayoutMoved } from './webDriveSessionRegistry';
 import { notifyVideoSlotsLayoutMoved } from './youtubeSessionRegistry';
+
+function formatFocusCountdown(totalSecs: number): string {
+  const m = Math.floor(Math.max(0, totalSecs) / 60);
+  const s = Math.max(0, totalSecs) % 60;
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+function CanvasFocusStripControls({ compact = false }: { compact?: boolean }) {
+  const {
+    preferences,
+    pomodoroMode,
+    pomodoroRunning,
+    pomodoroMinimized,
+    setPomodoroOverlayOpen,
+    startPomodoro,
+    pausePomodoro,
+    stopAndExitPomodoro,
+    quickStartBackgroundFocus,
+    cyclePomodoroMode,
+    aiDrawerOpen,
+    setAiDrawerOpen,
+    setSectionFocusMode,
+  } = useStudy();
+  const pomodoroSecondsLeft = usePomodoroSecondsLeft();
+
+  const totalModeSeconds = useMemo(() => {
+    const m =
+      pomodoroMode === 'work'
+        ? preferences.pomodoroSettings.workMins
+        : pomodoroMode === 'short'
+          ? preferences.pomodoroSettings.shortMins
+          : preferences.pomodoroSettings.longMins;
+    return Math.max(10, Math.round((Number(m) || 25) * 60));
+  }, [pomodoroMode, preferences.pomodoroSettings]);
+
+  const showLivePomodoroPill =
+    pomodoroRunning || pomodoroMinimized || pomodoroSecondsLeft !== totalModeSeconds;
+
+  return (
+    <div
+      data-testid={compact ? 'canvas-peek-focus-controls' : 'canvas-action-focus-controls'}
+      onClick={(e) => e.stopPropagation()}
+      className="inline-flex items-center gap-1 sm:gap-1.5 shrink-0"
+    >
+      <span aria-hidden="true" className="w-px h-4 bg-[var(--theme-border)] mx-0.5 shrink-0" />
+
+      {!showLivePomodoroPill ? (
+        <div
+          data-testid={compact ? 'canvas-peek-quick-focus' : 'canvas-focus-quick-focus'}
+          className="inline-flex items-center rounded-md border border-rose-300/80 dark:border-rose-700/70 bg-gradient-to-r from-rose-50 to-amber-50 dark:from-rose-950/40 dark:to-amber-950/30 overflow-hidden shrink-0"
+        >
+          <button
+            type="button"
+            aria-label="Quick Focus"
+            onClick={quickStartBackgroundFocus}
+            className={`inline-flex items-center gap-1 ${
+              compact ? 'px-1.5 py-0.5 text-[10px]' : 'px-2 py-0.5 text-[11px]'
+            } font-bold text-rose-700 dark:text-rose-300 hover:bg-rose-100/70 dark:hover:bg-rose-900/40 whitespace-nowrap cursor-pointer`}
+            title="Start Pomodoro sprint immediately in background"
+          >
+            <AlarmClock className="w-3 h-3 text-rose-600 dark:text-rose-400 shrink-0" />
+            <span>
+              <span className="hidden sm:inline">Quick </span>Focus
+            </span>
+          </button>
+          {!compact && (
+            <>
+              <span className="hidden sm:inline-block w-px h-3.5 bg-rose-200 dark:bg-rose-800" />
+              <button
+                type="button"
+                aria-label="Open Focus Studio"
+                onClick={() => setPomodoroOverlayOpen(true)}
+                className="hidden sm:inline-flex px-1.5 py-0.5 text-[11px] font-extrabold text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100/70 dark:hover:bg-indigo-950/60 whitespace-nowrap cursor-pointer"
+                title="Open Full Focus Mode Studio"
+              >
+                Studio
+              </button>
+            </>
+          )}
+        </div>
+      ) : (
+        <div
+          data-testid={compact ? 'canvas-peek-live-pill' : 'canvas-focus-live-pill'}
+          className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md border border-indigo-300 dark:border-indigo-700 bg-gradient-to-r from-indigo-50 via-violet-50 to-rose-50 dark:from-indigo-950/60 dark:via-violet-950/50 dark:to-rose-950/40 text-[10.5px] font-semibold shrink-0"
+        >
+          {!compact && (
+            <button
+              type="button"
+              onClick={cyclePomodoroMode}
+              className="hidden md:inline-flex px-1 py-0.25 rounded bg-gradient-to-r from-indigo-600 to-violet-600 text-white text-[9.5px] font-extrabold uppercase tracking-wide cursor-pointer"
+              title="Cycle Study / Short / Long mode"
+            >
+              {pomodoroMode}
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => setPomodoroOverlayOpen(true)}
+            className="font-mono font-extrabold text-indigo-800 dark:text-indigo-200 tabular-nums px-1 rounded hover:bg-white/70 dark:hover:bg-slate-800 cursor-pointer"
+            title="Open Focus Mode Studio"
+          >
+            {formatFocusCountdown(pomodoroSecondsLeft)}
+          </button>
+          <button
+            type="button"
+            aria-label={pomodoroRunning ? 'Pause Focus Timer' : 'Resume Focus Timer'}
+            onClick={pomodoroRunning ? pausePomodoro : startPomodoro}
+            className="p-0.5 rounded hover:bg-white/80 dark:hover:bg-slate-800 text-indigo-700 dark:text-indigo-300 cursor-pointer"
+            title={pomodoroRunning ? 'Pause' : 'Resume'}
+          >
+            {pomodoroRunning ? <Pause className="w-3 h-3" /> : <Play className="w-3 h-3" />}
+          </button>
+          {!compact && (
+            <button
+              type="button"
+              aria-label="Open Quick Focus Studio"
+              onClick={() => setPomodoroOverlayOpen(true)}
+              className="hidden sm:inline-flex p-0.5 rounded hover:bg-white/80 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 cursor-pointer"
+              title="Open Focus Mode Studio"
+            >
+              <Maximize className="w-2.5 h-2.5" />
+            </button>
+          )}
+          <button
+            type="button"
+            aria-label="Stop Focus Timer"
+            onClick={stopAndExitPomodoro}
+            className="p-0.5 rounded hover:bg-rose-100 dark:hover:bg-rose-950/60 text-rose-600 dark:text-rose-400 cursor-pointer"
+            title="Stop Timer"
+          >
+            <X className="w-3 h-3" />
+          </button>
+        </div>
+      )}
+
+      <button
+        type="button"
+        data-testid={compact ? 'canvas-peek-ai-assist' : 'focus-bar-ai-assist'}
+        aria-label="AI Assist"
+        onClick={() => setAiDrawerOpen(!aiDrawerOpen)}
+        className={`inline-flex items-center gap-1 ${
+          compact ? 'px-1.5 py-0.5 text-[10px]' : 'px-2 py-0.5 text-[11px]'
+        } rounded-md font-semibold cursor-pointer whitespace-nowrap shrink-0 transition-colors ${
+          aiDrawerOpen
+            ? 'bg-slate-900 text-white dark:bg-white dark:text-slate-900'
+            : 'bg-[var(--theme-accent)] text-white hover:opacity-95'
+        }`}
+        title="Open AI Study Assist"
+      >
+        <Sparkles className="w-3 h-3 shrink-0" />
+        <span className="hidden sm:inline">AI Assist</span>
+      </button>
+
+      <button
+        type="button"
+        data-testid={compact ? 'canvas-peek-exit-focus' : 'exit-focus-mode-btn'}
+        aria-label="Exit Focus Mode"
+        onClick={() => setSectionFocusMode(false)}
+        className={`inline-flex items-center gap-1 ${
+          compact ? 'px-1.5 py-0.5 text-[10px]' : 'px-2 py-0.5 text-[11px]'
+        } rounded-md bg-slate-900 dark:bg-slate-800 text-white font-semibold border border-slate-700 hover:bg-slate-800 cursor-pointer whitespace-nowrap shrink-0`}
+        title="Exit Focus Mode (Esc)"
+      >
+        <Minimize className="w-3 h-3 shrink-0" />
+        <span>
+          Exit<span className="hidden sm:inline"> Focus</span>
+          {!compact && <span className="hidden lg:inline"> (Esc)</span>}
+        </span>
+      </button>
+    </div>
+  );
+}
 
 export function CanvasStudyView() {
   const {
@@ -73,6 +256,7 @@ export function CanvasStudyView() {
     setCanvasLauncherOpen,
     launchpadMode,
     setLaunchpadMode,
+    sectionFocusMode,
     focusOpenCanvasSlot,
     switchOpenCanvasSides,
     toggleLiveFullView,
@@ -86,6 +270,7 @@ export function CanvasStudyView() {
     togglePinCanvasTab,
     reorderCanvasTab,
     reopenLastClosedCanvasTab,
+    closedCanvasTabsCount,
     undoCanvasLayout,
     redoCanvasLayout,
     setCanvasStageBounds,
@@ -99,6 +284,15 @@ export function CanvasStudyView() {
     unhibernateTab,
     setCanvasOverlayOpen,
     openInCanvas,
+    updateCanvasSettings,
+    resetCanvasSettings,
+    parkCanvasTabToDock,
+    swapDockedCanvasTabToStage,
+    dismissDockedCanvasTabToIdle,
+    clearAllDockedCanvasTabsToIdle,
+    setVideoAudioPolicy,
+    setAutoFloatPlayingVideo,
+    setAutoFloatPausedVideo,
     showToast,
   } = useStudy();
 
@@ -116,6 +310,7 @@ export function CanvasStudyView() {
   const [questStudioOpen, setQuestStudioOpen] = useState(initialCanvasMem.questStudioOpen);
   const [overviewOpen, setOverviewOpen] = useState(initialCanvasMem.openCanvasOverview);
   const [syncModalOpen, setSyncModalOpen] = useState(initialCanvasMem.syncModalOpen);
+  const [settingsDrawerOpen, setSettingsDrawerOpen] = useState(false);
   const [saveGroupModalOpen, setSaveGroupModalOpen] = useState(false);
   const [groupNameDraft, setGroupNameDraft] = useState('');
 
@@ -155,9 +350,24 @@ export function CanvasStudyView() {
   }, [overviewOpen, questBarOpen, questStudioOpen, syncModalOpen]);
 
   useEffect(() => {
-    setCanvasOverlayOpen(overviewOpen || questStudioOpen || syncModalOpen || saveGroupModalOpen);
+    setCanvasOverlayOpen(
+      overviewOpen ||
+        questStudioOpen ||
+        syncModalOpen ||
+        settingsDrawerOpen ||
+        saveGroupModalOpen ||
+        canvasLauncherOpen
+    );
     return () => setCanvasOverlayOpen(false);
-  }, [overviewOpen, questStudioOpen, saveGroupModalOpen, setCanvasOverlayOpen, syncModalOpen]);
+  }, [
+    canvasLauncherOpen,
+    overviewOpen,
+    questStudioOpen,
+    saveGroupModalOpen,
+    setCanvasOverlayOpen,
+    settingsDrawerOpen,
+    syncModalOpen,
+  ]);
 
   useEffect(() => {
     const onShowQuestBar = () => setQuestBarOpen(true);
@@ -300,6 +510,54 @@ export function CanvasStudyView() {
     });
     return map;
   }, [derived.splitTabIds]);
+
+  const dockedIdSet = useMemo(() => new Set(derived.dockedTabIds), [derived.dockedTabIds]);
+
+  const dockedTabs = useMemo(
+    () =>
+      derived.dockedTabIds
+        .map((id) => tabMap.get(id))
+        .filter((t): t is CanvasTab => Boolean(t)),
+    [derived.dockedTabIds, tabMap]
+  );
+
+  const playingTabIds = useMemo(() => {
+    const set = new Set<string>();
+    for (const tab of studyTabs) {
+      if (tab.kind !== 'youtube') continue;
+      const isPlaying =
+        canvasWorkspace.videoSessions?.[resolveVideoProgressKey(tab)]?.playbackState === 'playing' ||
+        canvasWorkspace.videoSessions?.[tab.id]?.playbackState === 'playing';
+      if (isPlaying) set.add(tab.id);
+    }
+    return set;
+  }, [canvasWorkspace.videoSessions, studyTabs]);
+
+  const topBarTabGroups = useMemo(
+    () =>
+      groupCanvasTabsByTierPure({
+        tabs: studyTabs,
+        splitTabIds: derived.splitTabIds,
+        dockedTabIds: derived.dockedTabIds,
+        floatingTabIds: derived.floatingWindows.map((f) => f.tabId),
+        groupByTier: derived.settings.topBarGroupDividers,
+      }),
+    [
+      derived.settings.topBarGroupDividers,
+      derived.dockedTabIds,
+      derived.floatingWindows,
+      derived.splitTabIds,
+      studyTabs,
+    ]
+  );
+
+  // Keep local top-chrome Auto/Pin state synchronized with CanvasSettings.topChromeAutoHide
+  useEffect(() => {
+    const autoHide = derived.settings.topChromeAutoHide;
+    setChromeAutoHideEnabled(autoHide);
+    setChromePinnedOpen(!autoHide);
+    if (!autoHide) setChromeRevealed(true);
+  }, [derived.settings.topChromeAutoHide]);
 
   const openSaveGroupDialog = useCallback(() => {
     const names = derived.splitTabIds
@@ -549,6 +807,10 @@ export function CanvasStudyView() {
       focusOpenCanvasSlot(splitSlot);
       return;
     }
+    if (dockedIdSet.has(tab.id)) {
+      swapDockedCanvasTabToStage(tab.id);
+      return;
+    }
     const fw = floatingByTabId.get(tab.id);
     if (fw) {
       if (fw.minimized) toggleMinimizeFloating(tab.id);
@@ -591,17 +853,27 @@ export function CanvasStudyView() {
     if (!contextTab) return [];
     const splitIdx = splitIndexByTabId.get(contextTab.id);
     const isFloating = floatingByTabId.has(contextTab.id);
+    const isDocked = dockedIdSet.has(contextTab.id);
 
     const items: CanvasContextMenuItem[] = [
       { id: 'lbl-tab', type: 'label', label: 'Window Placement' },
       {
         id: 'tab-split',
-        label: splitIdx !== undefined ? `On Split (${splitIdx + 1})` : 'Open in Split',
+        label:
+          splitIdx !== undefined
+            ? `On Split (${splitIdx + 1})`
+            : isDocked
+              ? 'Swap onto Split Stage'
+              : 'Open in Split',
         checked: splitIdx !== undefined && derived.mode !== 'focus',
         icon: <Layers className="w-3.5 h-3.5 text-emerald-500" />,
         onSelect: () => {
           unhibernateTab(contextTab.id);
-          moveTabBetweenSplitAndFloat(contextTab.id, 'split');
+          if (isDocked) {
+            swapDockedCanvasTabToStage(contextTab.id);
+          } else {
+            moveTabBetweenSplitAndFloat(contextTab.id, 'split');
+          }
         },
       },
       {
@@ -630,6 +902,20 @@ export function CanvasStudyView() {
         },
       },
     ];
+
+    items.push({
+      id: 'tab-park-dock',
+      label: isDocked ? 'Move from Dock to Idle' : 'Park in Bottom Dock',
+      checked: isDocked,
+      icon: <PanelBottom className="w-3.5 h-3.5 text-indigo-500" />,
+      onSelect: () => {
+        if (isDocked) {
+          dismissDockedCanvasTabToIdle(contextTab.id);
+        } else {
+          parkCanvasTabToDock(contextTab.id);
+        }
+      },
+    });
 
     if (splitIdx !== undefined && derived.splitTabIds.length >= 2) {
       items.push({
@@ -669,7 +955,7 @@ export function CanvasStudyView() {
         id: 'tab-hide-idle',
         label: 'Close from Screen (Keep Idle Tab)',
         icon: <Compass className="w-3.5 h-3.5 text-slate-400" />,
-        disabled: splitIdx === undefined && !isFloating,
+        disabled: splitIdx === undefined && !isFloating && !isDocked,
         onSelect: () => hideCanvasTabToIdle(contextTab.id),
       },
       { id: 'sep-tab-2', type: 'separator' },
@@ -696,11 +982,15 @@ export function CanvasStudyView() {
     contextTab,
     derived.mode,
     derived.splitTabIds.length,
+    dismissDockedCanvasTabToIdle,
+    dockedIdSet,
     floatingByTabId,
     hideCanvasTabToIdle,
     moveTabBetweenSplitAndFloat,
+    parkCanvasTabToDock,
     splitIndexByTabId,
     studyTabs.length,
+    swapDockedCanvasTabToStage,
     switchOpenCanvasSides,
     toggleMinimizeFloating,
     togglePinCanvasTab,
@@ -798,48 +1088,88 @@ export function CanvasStudyView() {
       ref={hubRootRef}
       data-testid="canvas-study-hub"
       data-canvas-chrome-visible={barsVisible ? 'true' : 'false'}
-      onPointerMove={(e) => {
-        if (!chromeAutoHideEnabled || chromePinnedOpen) return;
-        const rect = hubRootRef.current?.getBoundingClientRect();
-        if (rect && e.clientY - rect.top <= 24) {
-          triggerChromeReveal(4200);
-        }
-      }}
       className="h-full flex flex-col min-h-0 bg-[var(--theme-bg-app)] text-[var(--theme-text-primary)] overflow-hidden"
     >
-      {/* AUTO-HIDE COLLAPSED PEEK HANDLE (Appears cleanly when Top Bar & Action Strip are tucked away) */}
+      {/* AUTO-HIDE COLLAPSED PEEK HANDLE (Whole line triggers Show Bar; '+' sits beside Pin) */}
       {!barsVisible && (
         <div
+          role="button"
+          tabIndex={0}
           data-testid="canvas-chrome-peek"
-          onMouseEnter={() => triggerChromeReveal(4500)}
-          className="h-6 px-3 border-b border-[var(--theme-border)]/70 bg-[var(--theme-bg-surface)]/85 backdrop-blur-sm flex items-center justify-between gap-2 shrink-0 text-[10.5px] text-[var(--theme-text-muted)]"
+          aria-label="Expand Canvas tabs and workspace bar"
+          onClick={() => triggerChromeReveal(6000)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              triggerChromeReveal(6000);
+            }
+          }}
+          className="h-7 px-2.5 sm:px-3 border-b border-[var(--theme-border)]/70 bg-[var(--theme-bg-surface)]/90 hover:bg-[var(--theme-bg-elevated)] backdrop-blur-sm flex items-center justify-between gap-2 shrink-0 text-[10.5px] text-[var(--theme-text-muted)] cursor-pointer select-none transition-colors"
         >
-          <span className="truncate font-medium">
+          <span className={`${sectionFocusMode ? 'hidden sm:inline' : 'inline'} truncate font-medium`}>
             {derived.splitTabIds.length} active pane{derived.splitTabIds.length === 1 ? '' : 's'} · {totalOpenCount} open
           </span>
-          <div className="flex items-center gap-1.5 shrink-0">
+          <div className={`flex items-center gap-1 sm:gap-1.5 shrink-0 ${sectionFocusMode ? 'ml-auto' : ''}`}>
             <button
               type="button"
               data-testid="canvas-chrome-peek-btn"
-              onClick={() => triggerChromeReveal(6000)}
-              className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[var(--theme-bg-elevated)] border border-[var(--theme-border)] hover:border-[var(--theme-accent)] hover:text-[var(--theme-accent)] font-semibold cursor-pointer"
+              onClick={(e) => {
+                e.stopPropagation();
+                triggerChromeReveal(6000);
+              }}
+              className="inline-flex items-center gap-1 px-1.5 sm:px-2 py-0.5 rounded bg-[var(--theme-bg-elevated)] border border-[var(--theme-border)] hover:border-[var(--theme-accent)] hover:text-[var(--theme-accent)] font-semibold cursor-pointer whitespace-nowrap"
               title="Expand tabs & workspace bar"
             >
-              <ChevronDown className="w-3 h-3" /> Show Bar
+              <ChevronDown className="w-3 h-3 shrink-0" />
+              <span>Show<span className="hidden sm:inline"> Bar</span></span>
             </button>
             <button
               type="button"
               data-testid="canvas-chrome-peek-pin-btn"
-              onClick={() => {
+              onClick={(e) => {
+                e.stopPropagation();
                 setChromePinnedOpen(true);
                 setChromeAutoHideEnabled(false);
                 setChromeRevealed(true);
+                updateCanvasSettings({ topChromeAutoHide: false });
               }}
-              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded hover:text-[var(--theme-accent)] cursor-pointer"
+              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded hover:bg-[var(--theme-bg-elevated)] hover:text-[var(--theme-accent)] cursor-pointer"
               title="Keep top bars always expanded"
             >
               <Pin className="w-3 h-3" /> Pin
             </button>
+            <button
+              type="button"
+              data-testid="canvas-chrome-peek-settings-btn"
+              aria-label="Canvas Study Settings"
+              onClick={(e) => {
+                e.stopPropagation();
+                setSettingsDrawerOpen((v) => !v);
+              }}
+              className={`inline-flex items-center justify-center w-5 h-5 rounded-full border cursor-pointer shrink-0 transition-colors ${
+                settingsDrawerOpen
+                  ? 'border-[var(--theme-accent)] bg-[var(--theme-accent)]/15 text-[var(--theme-accent)]'
+                  : 'border-[var(--theme-border)] bg-[var(--theme-bg-elevated)] text-[var(--theme-text-secondary)] hover:border-[var(--theme-accent)] hover:text-[var(--theme-accent)]'
+              }`}
+              title="Canvas Study Settings & Governance"
+            >
+              <Settings className="w-3 h-3" />
+            </button>
+            <button
+              type="button"
+              data-testid="canvas-chrome-peek-add-btn"
+              aria-label="Open App Manager"
+              onClick={(e) => {
+                e.stopPropagation();
+                if (isLaunchpadOpen) handleCloseLaunchpad();
+                else setLaunchpadMode('modal');
+              }}
+              className="inline-flex items-center justify-center w-5 h-5 rounded-full border border-[var(--theme-border)] bg-[var(--theme-bg-elevated)] text-[var(--theme-text-secondary)] hover:border-[var(--theme-accent)] hover:text-[var(--theme-accent)] cursor-pointer shrink-0 transition-colors"
+              title="Open App Manager & Launchpad (Alt+L)"
+            >
+              <Plus className="w-3.5 h-3.5" />
+            </button>
+            {sectionFocusMode && <CanvasFocusStripControls compact />}
           </div>
         </div>
       )}
@@ -848,7 +1178,10 @@ export function CanvasStudyView() {
       <div
         onMouseEnter={() => setChromeHovered(true)}
         onMouseLeave={() => setChromeHovered(false)}
-        onFocusCapture={() => triggerChromeReveal(4500)}
+        onFocusCapture={(e) => {
+          if ((e.target as HTMLElement)?.closest('[data-testid="canvas-chrome-hide-now-btn"]')) return;
+          triggerChromeReveal(4500);
+        }}
         className={`shrink-0 overflow-hidden transition-[max-height,opacity] duration-200 ease-out ${
           barsVisible
             ? 'max-h-24 opacity-100'
@@ -865,122 +1198,146 @@ export function CanvasStudyView() {
           aria-label="Open workspace materials"
           className="flex-1 min-w-0 flex items-center gap-1 overflow-x-auto scrollbar-none touch-pan-x py-1"
         >
-          {studyTabs.map((tab) => {
-            const splitSlot = splitIndexByTabId.get(tab.id);
-            const fw = floatingByTabId.get(tab.id);
-            const isFloating = Boolean(fw);
-            const isIdle = splitSlot === undefined && !isFloating;
-            const isFocusedOnStage =
-              splitSlot !== undefined &&
-              (derived.mode === 'focus' || splitSlot === activeStageSlot);
-            const isPlaying =
-              tab.kind === 'youtube' &&
-              (canvasWorkspace.videoSessions?.[resolveVideoProgressKey(tab)]?.playbackState === 'playing' ||
-                canvasWorkspace.videoSessions?.[tab.id]?.playbackState === 'playing');
+          {topBarTabGroups.map((group, groupIdx) => (
+            <React.Fragment key={group.tier}>
+              {groupIdx > 0 && (
+                <span
+                  data-testid="top-bar-tier-divider"
+                  aria-hidden="true"
+                  className="w-px h-5 bg-[var(--theme-border-strong)]/80 mx-1 shrink-0"
+                />
+              )}
+              {group.tabs.map((tab) => {
+                const splitSlot = splitIndexByTabId.get(tab.id);
+                const fw = floatingByTabId.get(tab.id);
+                const isFloating = Boolean(fw);
+                const isDocked = dockedIdSet.has(tab.id);
+                const isIdle = splitSlot === undefined && !isFloating && !isDocked;
+                const isFocusedOnStage =
+                  splitSlot !== undefined &&
+                  (derived.mode === 'focus' || splitSlot === activeStageSlot);
+                const isPlaying = playingTabIds.has(tab.id);
 
-            return (
-              <div
-                key={tab.id}
-                draggable
-                data-testid={`top-tab-${tab.id}`}
-                data-tab-idle={isIdle ? 'true' : 'false'}
-                onDragStart={(e) => {
-                  clearTabLongPress();
-                  setDraggingTabId(tab.id);
-                  e.dataTransfer.effectAllowed = 'move';
-                  e.dataTransfer.setData('text/BeliverStudioTabId', tab.id);
-                  e.dataTransfer.setData('text/BeliverCanvasTab', tab.id);
-                }}
-                onDragOver={(e) => {
-                  if (draggingTabId && draggingTabId !== tab.id) e.preventDefault();
-                }}
-                onDrop={(e) => {
-                  e.preventDefault();
-                  if (draggingTabId && draggingTabId !== tab.id) {
-                    reorderCanvasTab(draggingTabId, tab.id);
-                  }
-                  setDraggingTabId(null);
-                }}
-                onDragEnd={() => setDraggingTabId(null)}
-                onPointerDown={(e) => startTabLongPress(tab.id, e)}
-                onPointerMove={moveTabLongPress}
-                onPointerUp={clearTabLongPress}
-                onPointerCancel={clearTabLongPress}
-                onContextMenu={(e) => {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  clearTabLongPress();
-                  setTabMenu({ tabId: tab.id, x: e.clientX, y: e.clientY });
-                }}
-                className={`group relative inline-flex items-center gap-1 pl-2.5 pr-1 py-1 rounded-t-xl rounded-b-lg text-xs font-medium border shrink-0 whitespace-nowrap transition-all ${
-                  isFocusedOnStage
-                    ? 'bg-[var(--theme-bg-elevated)] border-[var(--theme-accent)]/70 text-[var(--theme-text-primary)] shadow-xs'
-                    : splitSlot !== undefined
-                      ? 'bg-[var(--theme-bg-elevated)]/70 border-[var(--theme-border-strong)] text-[var(--theme-text-secondary)] hover:text-[var(--theme-text-primary)]'
-                      : isFloating
-                        ? 'bg-sky-50/60 dark:bg-sky-950/30 border-sky-400/50 text-sky-900 dark:text-sky-100'
-                        : 'bg-[var(--theme-bg-subtle)]/50 border-dashed border-[var(--theme-border)] text-[var(--theme-text-muted)] hover:bg-[var(--theme-bg-elevated)] hover:text-[var(--theme-text-primary)]'
-                }`}
-              >
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={isFocusedOnStage}
-                  onClick={() => handleSelectChromeTab(tab)}
-                  className="inline-flex items-center gap-1.5 cursor-pointer max-w-[140px] sm:max-w-[184px]"
-                  title={
-                    isIdle
-                      ? `${tab.title} (Idle) — Click to restore to Canvas stage`
-                      : `${tab.title} — Click to focus, long-press or right-click for placement`
-                  }
-                >
-                  {tab.pinned && <Pin className="w-2.5 h-2.5 text-indigo-500 shrink-0 fill-current" />}
-                  {iconForKind(tab.kind, tab.url)}
-                  <span className="truncate">{tab.title}</span>
-                  {splitSlot !== undefined && (
-                    <span className="text-[9.5px] font-bold font-mono text-[var(--theme-accent)] shrink-0 tabular-nums">
-                      S{splitSlot + 1}
-                    </span>
-                  )}
-                  {isFloating && (
-                    <span className="text-[9.5px] font-bold text-sky-600 dark:text-sky-300 shrink-0">
-                      {fw?.minimized ? 'Min' : 'Float'}
-                    </span>
-                  )}
-                  {isIdle && (
-                    <span className="text-[9.5px] font-semibold text-[var(--theme-text-muted)] shrink-0">
-                      Idle
-                    </span>
-                  )}
-                  {tab.dirty && (
-                    <span className="text-[10px] font-bold text-amber-500 shrink-0" title="Unsaved edits">
-                      *
-                    </span>
-                  )}
-                  {isPlaying && (
-                    <span className="text-[9.5px] font-bold text-rose-500 shrink-0">Live</span>
-                  )}
-                </button>
+                return (
+                  <div
+                    key={tab.id}
+                    draggable
+                    data-testid={`top-tab-${tab.id}`}
+                    data-tab-idle={isIdle ? 'true' : 'false'}
+                    data-tab-docked={isDocked ? 'true' : 'false'}
+                    onDragStart={(e) => {
+                      clearTabLongPress();
+                      setDraggingTabId(tab.id);
+                      e.dataTransfer.effectAllowed = 'move';
+                      e.dataTransfer.setData('text/BeliverStudioTabId', tab.id);
+                      e.dataTransfer.setData('text/BeliverCanvasTab', tab.id);
+                    }}
+                    onDragOver={(e) => {
+                      if (draggingTabId && draggingTabId !== tab.id) e.preventDefault();
+                    }}
+                    onDrop={(e) => {
+                      e.preventDefault();
+                      if (draggingTabId && draggingTabId !== tab.id) {
+                        reorderCanvasTab(draggingTabId, tab.id);
+                      }
+                      setDraggingTabId(null);
+                    }}
+                    onDragEnd={() => setDraggingTabId(null)}
+                    onPointerDown={(e) => startTabLongPress(tab.id, e)}
+                    onPointerMove={moveTabLongPress}
+                    onPointerUp={clearTabLongPress}
+                    onPointerCancel={clearTabLongPress}
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      clearTabLongPress();
+                      setTabMenu({ tabId: tab.id, x: e.clientX, y: e.clientY });
+                    }}
+                    className={`group relative inline-flex items-center gap-1 pl-2.5 pr-1 py-1 rounded-t-xl rounded-b-lg text-xs font-medium border shrink-0 whitespace-nowrap transition-all ${
+                      isFocusedOnStage
+                        ? 'bg-[var(--theme-bg-elevated)] border-[var(--theme-accent)]/70 text-[var(--theme-text-primary)] shadow-xs'
+                        : splitSlot !== undefined
+                          ? 'bg-[var(--theme-bg-elevated)]/70 border-[var(--theme-border-strong)] text-[var(--theme-text-secondary)] hover:text-[var(--theme-text-primary)]'
+                          : isDocked
+                            ? 'bg-indigo-50/70 dark:bg-indigo-950/35 border-indigo-400/50 text-indigo-900 dark:text-indigo-100'
+                            : isFloating
+                              ? 'bg-sky-50/60 dark:bg-sky-950/30 border-sky-400/50 text-sky-900 dark:text-sky-100'
+                              : 'bg-[var(--theme-bg-subtle)]/50 border-dashed border-[var(--theme-border)] text-[var(--theme-text-muted)] hover:bg-[var(--theme-bg-elevated)] hover:text-[var(--theme-text-primary)]'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={isFocusedOnStage}
+                      onClick={() => handleSelectChromeTab(tab)}
+                      className="inline-flex items-center gap-1.5 cursor-pointer max-w-[140px] sm:max-w-[184px]"
+                      title={
+                        isDocked
+                          ? `${tab.title} (Bottom Dock) — Click to swap onto stage`
+                          : isIdle
+                            ? `${tab.title} (Idle) — Click to restore to Canvas stage`
+                            : `${tab.title} — Click to focus, long-press or right-click for placement`
+                      }
+                    >
+                      {tab.pinned && (
+                        <Pin className="w-2.5 h-2.5 text-indigo-500 shrink-0 fill-current" />
+                      )}
+                      {iconForKind(tab.kind, tab.url)}
+                      <span className="truncate">{tab.title}</span>
+                      {splitSlot !== undefined && (
+                        <span className="text-[9.5px] font-bold font-mono text-[var(--theme-accent)] shrink-0 tabular-nums">
+                          S{splitSlot + 1}
+                        </span>
+                      )}
+                      {isDocked && (
+                        <span className="text-[9.5px] font-bold text-indigo-600 dark:text-indigo-300 shrink-0">
+                          Dock
+                        </span>
+                      )}
+                      {isFloating && (
+                        <span className="text-[9.5px] font-bold text-sky-600 dark:text-sky-300 shrink-0">
+                          {fw?.minimized ? 'Min' : 'Float'}
+                        </span>
+                      )}
+                      {isIdle && (
+                        <span className="text-[9.5px] font-semibold text-[var(--theme-text-muted)] shrink-0">
+                          Idle
+                        </span>
+                      )}
+                      {tab.dirty && (
+                        <span
+                          className="text-[10px] font-bold text-amber-500 shrink-0"
+                          title="Unsaved edits"
+                        >
+                          *
+                        </span>
+                      )}
+                      {isPlaying && (
+                        <span className="text-[9.5px] font-bold text-rose-500 shrink-0">Live</span>
+                      )}
+                    </button>
 
-                {/* COMPLETE REMOVE FROM CANVAS STUDY — Chrome Top Tab Bar ONLY */}
-                <button
-                  type="button"
-                  data-tab-close="true"
-                  data-testid={`top-tab-close-${tab.id}`}
-                  aria-label={`Remove ${tab.title} from Canvas Study`}
-                  title={`Remove ${tab.title} from Canvas Study completely`}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    clearTabLongPress();
-                    closeCanvasTab(tab.id);
-                  }}
-                  className="p-0.5 rounded-full opacity-65 group-hover:opacity-100 hover:bg-rose-500/15 hover:text-rose-500 cursor-pointer shrink-0 transition-colors"
-                >
-                  <X className="w-3 h-3" />
-                </button>
-              </div>
-            );
-          })}
+                    {/* COMPLETE REMOVE FROM CANVAS STUDY — Chrome Top Tab Bar ONLY */}
+                    <button
+                      type="button"
+                      data-tab-close="true"
+                      data-testid={`top-tab-close-${tab.id}`}
+                      aria-label={`Remove ${tab.title} from Canvas Study`}
+                      title={`Remove ${tab.title} from Canvas Study completely`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        clearTabLongPress();
+                        closeCanvasTab(tab.id);
+                      }}
+                      className="p-0.5 rounded-full opacity-65 group-hover:opacity-100 hover:bg-rose-500/15 hover:text-rose-500 cursor-pointer shrink-0 transition-colors"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  </div>
+                );
+              })}
+            </React.Fragment>
+          ))}
           {studyTabs.length === 0 && (
             <span className="px-2 text-xs text-[var(--theme-text-muted)] truncate">
               Open study resources from +
@@ -1011,15 +1368,16 @@ export function CanvasStudyView() {
       {/* SECONDARY COMPACT WORKSPACE ACTION STRIP (Controls moved off tab line cleanly, zero window overlap) */}
       <div
         data-testid="canvas-action-strip"
-        className="h-9 px-2 sm:px-3 border-b border-[var(--theme-border)] bg-[var(--theme-bg-surface)]/80 flex items-center justify-between gap-2 overflow-x-auto scrollbar-none touch-pan-x shrink-0"
+        className="h-9 px-2 sm:px-3 border-b border-[var(--theme-border)] bg-[var(--theme-bg-surface)]/80 flex items-center justify-between gap-1.5 sm:gap-2 shrink-0 overflow-hidden"
       >
+        <div className="flex-1 min-w-0 flex items-center justify-between gap-2 overflow-x-auto scrollbar-none touch-pan-x">
         <div className="flex items-center gap-1.5 shrink-0">
           <button
             type="button"
             data-testid="canvas-overview-btn"
             aria-label="Open Canvas Overview"
             onClick={() => setOverviewOpen(true)}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-[var(--theme-border)] bg-[var(--theme-bg-elevated)] hover:border-[var(--theme-accent)] text-[11px] font-semibold text-[var(--theme-text-secondary)] hover:text-[var(--theme-text-primary)] cursor-pointer whitespace-nowrap shrink-0 transition-colors"
+            className="inline-flex items-center gap-1.5 px-2 sm:px-2.5 py-1 rounded-md border border-[var(--theme-border)] bg-[var(--theme-bg-elevated)] hover:border-[var(--theme-accent)] text-[11px] font-semibold text-[var(--theme-text-secondary)] hover:text-[var(--theme-text-primary)] cursor-pointer whitespace-nowrap shrink-0 transition-colors"
             title="Workspace Overview (Alt+O)"
           >
             <Layers className="w-3.5 h-3.5 text-[var(--theme-accent)] shrink-0" />
@@ -1036,6 +1394,7 @@ export function CanvasStudyView() {
             data-testid="canvas-open-browser-btn"
             aria-label="Open Web Browser tab"
             onClick={() => {
+              if (isLaunchpadOpen) handleCloseLaunchpad();
               openInCanvas({
                 kind: 'web',
                 entityId: `browser-${Date.now()}`,
@@ -1045,7 +1404,7 @@ export function CanvasStudyView() {
                 targetPane: 'split',
               });
             }}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-[var(--theme-border)] bg-[var(--theme-bg-elevated)] hover:border-[var(--theme-accent)] text-[11px] font-semibold text-[var(--theme-text-secondary)] hover:text-[var(--theme-text-primary)] cursor-pointer whitespace-nowrap shrink-0 transition-colors"
+            className="inline-flex items-center gap-1.5 px-2 sm:px-2.5 py-1 rounded-md border border-[var(--theme-border)] bg-[var(--theme-bg-elevated)] hover:border-[var(--theme-accent)] text-[11px] font-semibold text-[var(--theme-text-secondary)] hover:text-[var(--theme-text-primary)] cursor-pointer whitespace-nowrap shrink-0 transition-colors"
             title="Open built-in Web Browser in Canvas Study"
           >
             <Globe className="w-3.5 h-3.5 text-cyan-500 shrink-0" />
@@ -1145,6 +1504,7 @@ export function CanvasStudyView() {
                   const nextPinned = !chromePinnedOpen;
                   setChromePinnedOpen(nextPinned);
                   setChromeAutoHideEnabled(!nextPinned);
+                  updateCanvasSettings({ topChromeAutoHide: !nextPinned });
                   if (!nextPinned) {
                     triggerChromeReveal(2400);
                   } else {
@@ -1185,7 +1545,26 @@ export function CanvasStudyView() {
               )}
             </>
           )}
+
+          {/* Unified Canvas Study Settings Control Center */}
+          <button
+            type="button"
+            data-testid="canvas-settings-btn"
+            aria-label="Canvas Study Settings"
+            onClick={() => setSettingsDrawerOpen((v) => !v)}
+            className={`inline-flex items-center gap-1 px-2 py-1 rounded-md border text-[11px] font-semibold cursor-pointer whitespace-nowrap transition-colors ${
+              settingsDrawerOpen
+                ? 'border-[var(--theme-accent)] bg-[var(--theme-accent)] text-white'
+                : 'border-[var(--theme-border)] bg-[var(--theme-bg-elevated)] text-[var(--theme-text-secondary)] hover:border-[var(--theme-accent)] hover:text-[var(--theme-accent)]'
+            }`}
+            title="Canvas Study Settings (Split Mode, Bottom Dock, Swap Policy & Window Rules)"
+          >
+            <Settings className="w-3.5 h-3.5 shrink-0" />
+            <span className="hidden md:inline">Settings</span>
+          </button>
         </div>
+        </div>
+        {sectionFocusMode && <CanvasFocusStripControls />}
       </div>
       </div>
 
@@ -1245,6 +1624,32 @@ export function CanvasStudyView() {
             onDragTabStart={(tabId) => setDraggingTabId(tabId)}
             onDragTabEnd={() => setDraggingTabId(null)}
           />
+
+          {/* Application Launchpad strictly scoped inside Canvas Study's internal stage area */}
+          <CanvasFullLaunchpad
+            open={isLaunchpadOpen}
+            stageBounds={stageBounds}
+            onClose={handleCloseLaunchpad}
+            onDragPayloadChange={setDragLaunchPayload}
+          />
+
+          {/* Bottom Hovering Dock (Parked/Warm screens only; closing moves to Idle in Top Bar) */}
+          <CanvasBottomDock
+            dockedTabs={dockedTabs}
+            settings={derived.settings}
+            onDragTabStart={(id) => setDraggingTabId(id)}
+            onDragTabEnd={() => setDraggingTabId(null)}
+          />
+
+          {/* Unified Canvas Study Settings Drawer (Scoped strictly inside Canvas stage) */}
+          <CanvasSettingsDrawer
+            open={settingsDrawerOpen}
+            onClose={() => setSettingsDrawerOpen(false)}
+            settings={derived.settings}
+            dockedCount={dockedTabs.length}
+            splitCount={derived.splitTabIds.length}
+            floatingCount={derived.floatingWindows.length}
+          />
         </div>
 
         {derived.edgeDockSide === 'right' && (
@@ -1255,13 +1660,6 @@ export function CanvasStudyView() {
           />
         )}
       </div>
-
-      {/* Application Launchpad Modal */}
-      <CanvasFullLaunchpad
-        open={isLaunchpadOpen}
-        onClose={handleCloseLaunchpad}
-        onDragPayloadChange={setDragLaunchPayload}
-      />
 
       {/* 4-Finger Open Canvas Spatial Overview */}
       <CanvasOpenCanvasOverview

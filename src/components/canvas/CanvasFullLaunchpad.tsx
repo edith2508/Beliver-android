@@ -16,6 +16,7 @@ import {
   GitBranch,
   Globe,
   GraduationCap,
+  GripHorizontal,
   HardDrive,
   HelpCircle,
   Layers,
@@ -42,7 +43,12 @@ import {
   type LaunchpadCategory,
 } from '../../lib/canvasHelpers';
 import { computeQuestStats, QUEST_TEMPLATES } from '../../lib/canvasQuestEngine';
-import { BUILT_IN_WORKSPACE_TEMPLATES, type WorkspaceBounds } from '../../lib/canvasWindowManager';
+import {
+  BUILT_IN_WORKSPACE_TEMPLATES,
+  clampFloatingRect,
+  computeDefaultLaunchpadFloatRect,
+  type WorkspaceBounds,
+} from '../../lib/canvasWindowManager';
 import { deriveOpenCanvasStageState } from '../../lib/openCanvasEngine';
 import {
   BROWSER_HOME_SENTINEL,
@@ -53,7 +59,7 @@ import { parseLaunchpadUrl } from '../../lib/urlHelpers';
 import { LaunchableCard, useActiveCardDragPayload } from '../common/useCardCanvasLaunch';
 import type { CanvasTabKind } from '../../types/study';
 
-export type LaunchDestination = 'split' | 'active-pane' | 'floating';
+export type LaunchDestination = 'split' | 'active-pane' | 'floating' | 'dock';
 
 export interface LaunchpadDragPayload {
   kind: CanvasTabKind;
@@ -91,10 +97,11 @@ const CATEGORIES: Array<{ id: ExtendedLaunchCategory; label: string }> = [
   { id: 'tools', label: 'Study Tools' },
 ];
 
-const DESTINATIONS: Array<{ id: LaunchDestination; label: string; hint: string }> = [
-  { id: 'split', label: 'Split', hint: 'Auto-adapts Focus -> 2-Split -> max 3-Split' },
+const BASE_DESTINATIONS: Array<{ id: LaunchDestination; label: string; hint: string }> = [
+  { id: 'split', label: 'Split', hint: 'Open onto active Split Stage' },
   { id: 'active-pane', label: 'Focus', hint: 'Open focused solo on Stage' },
   { id: 'floating', label: 'Float', hint: 'Open as desktop floating window' },
+  { id: 'dock', label: 'Dock', hint: 'Park directly in Bottom Hovering Dock' },
 ];
 
 interface CanvasFullLaunchpadProps {
@@ -109,6 +116,7 @@ interface CanvasFullLaunchpadProps {
 export function CanvasFullLaunchpad({
   open,
   onClose,
+  stageBounds,
   onDragPayloadChange,
 }: CanvasFullLaunchpadProps) {
   const {
@@ -151,6 +159,10 @@ export function CanvasFullLaunchpad({
     addResource,
     createFlashcardDeck,
     createMcqDeck,
+    deleteResource,
+    updateNote,
+    deleteFlashcardDeck,
+    deleteMcqDeck,
     toggleFavoriteLaunchItem,
     recordLaunchItemUsage,
     showToast,
@@ -190,6 +202,124 @@ export function CanvasFullLaunchpad({
 
   const inputRef = useRef<HTMLInputElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const effectiveBounds = useMemo<WorkspaceBounds>(
+    () => ({
+      width: Math.max(320, stageBounds?.width || 960),
+      height: Math.max(260, stageBounds?.height || 600),
+    }),
+    [stageBounds?.height, stageBounds?.width]
+  );
+
+  const [floatRect, setFloatRect] = useState<{ x: number; y: number; w: number; h: number }>(() =>
+    computeDefaultLaunchpadFloatRect(effectiveBounds)
+  );
+  const floatHasCustomRectRef = useRef(false);
+  const floatInteractionRef = useRef<{
+    kind: 'drag' | 'resize';
+    pointerId: number;
+    startX: number;
+    startY: number;
+    orig: { x: number; y: number; w: number; h: number };
+  } | null>(null);
+
+  useEffect(() => {
+    setFloatRect((prev) => {
+      if (!floatHasCustomRectRef.current) {
+        return computeDefaultLaunchpadFloatRect(effectiveBounds);
+      }
+      return clampFloatingRect(prev, effectiveBounds, 320, 280);
+    });
+  }, [effectiveBounds]);
+
+  useEffect(() => {
+    if (isVisible && effectiveMode === 'floating' && !floatHasCustomRectRef.current) {
+      setFloatRect(computeDefaultLaunchpadFloatRect(effectiveBounds));
+    }
+  }, [effectiveBounds, effectiveMode, isVisible]);
+
+  const clampedFloatRect = useMemo(
+    () => clampFloatingRect(floatRect, effectiveBounds, 320, 280),
+    [effectiveBounds, floatRect]
+  );
+
+  const handleFloatDragStart = (e: React.PointerEvent<HTMLElement>) => {
+    if (effectiveMode !== 'floating' || e.button !== 0) return;
+    const target = e.target as HTMLElement | null;
+    if (target?.closest('button, input, select, textarea, a, [data-no-float-drag="true"]')) {
+      return;
+    }
+    e.preventDefault();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    floatHasCustomRectRef.current = true;
+    floatInteractionRef.current = {
+      kind: 'drag',
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      orig: clampedFloatRect,
+    };
+  };
+
+  const handleFloatResizeStart = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (effectiveMode !== 'floating' || e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    floatHasCustomRectRef.current = true;
+    floatInteractionRef.current = {
+      kind: 'resize',
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      orig: clampedFloatRect,
+    };
+  };
+
+  const handleFloatPointerMove = (e: React.PointerEvent<HTMLElement>) => {
+    const active = floatInteractionRef.current;
+    if (!active || active.pointerId !== e.pointerId) return;
+    const dx = e.clientX - active.startX;
+    const dy = e.clientY - active.startY;
+    if (active.kind === 'drag') {
+      setFloatRect(
+        clampFloatingRect(
+          {
+            x: active.orig.x + dx,
+            y: active.orig.y + dy,
+            w: active.orig.w,
+            h: active.orig.h,
+          },
+          effectiveBounds,
+          320,
+          280
+        )
+      );
+    } else {
+      setFloatRect(
+        clampFloatingRect(
+          {
+            x: active.orig.x,
+            y: active.orig.y,
+            w: active.orig.w + dx,
+            h: active.orig.h + dy,
+          },
+          effectiveBounds,
+          320,
+          280
+        )
+      );
+    }
+  };
+
+  const handleFloatPointerEnd = (e: React.PointerEvent<HTMLElement>) => {
+    const active = floatInteractionRef.current;
+    if (!active || active.pointerId !== e.pointerId) return;
+    if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+    floatInteractionRef.current = null;
+  };
 
   useEffect(() => {
     if (!isVisible) return;
@@ -337,6 +467,25 @@ export function CanvasFullLaunchpad({
     () => deriveOpenCanvasStageState(canvasWorkspace, { width: 1100, height: 680 }),
     [canvasWorkspace]
   );
+
+  const destinationOptions = useMemo(() => {
+    const splitHint =
+      runningDerived.settings.splitMode === 'three-split-classic'
+        ? 'Auto-adapts Focus -> 2-Split -> 3-Split Classic'
+        : 'Auto-adapts Focus -> 2-Split + Bottom Dock';
+    return BASE_DESTINATIONS.map((d) => (d.id === 'split' ? { ...d, hint: splitHint } : d));
+  }, [runningDerived.settings.splitMode]);
+
+  useEffect(() => {
+    if (!isVisible) return;
+    const pref = runningDerived.settings.defaultLaunchTarget;
+    if (pref === 'floating') setDestination('floating');
+    else if (pref === 'dock') setDestination('dock');
+    else setDestination('split');
+  }, [
+    isVisible,
+    runningDerived.settings.defaultLaunchTarget,
+  ]);
   const runningTabs = useMemo(
     () => canvasWorkspace.tabs.filter((t) => t.kind !== 'launchpad'),
     [canvasWorkspace.tabs]
@@ -470,10 +619,21 @@ export function CanvasFullLaunchpad({
     const target = destOverride ?? destination;
     recordLaunchItemUsage(item.id);
     if (item.tabKind === 'spatial') {
-      openSpatialDeskInCanvas(
-        item.entityId,
-        target === 'floating' ? 'floating' : target === 'split' ? 'split' : 'active-pane'
-      );
+      if (target === 'dock') {
+        openMaterialInOpenCanvas({
+          kind: 'spatial',
+          entityId: item.entityId,
+          title: item.title,
+          subjectId: item.subjectId,
+          topicId: item.topicId,
+          destination: 'dock',
+        });
+      } else {
+        openSpatialDeskInCanvas(
+          item.entityId,
+          target === 'floating' ? 'floating' : target === 'split' ? 'split' : 'active-pane'
+        );
+      }
       handleClose();
       return;
     }
@@ -484,7 +644,14 @@ export function CanvasFullLaunchpad({
       url: item.url,
       subjectId: item.subjectId,
       topicId: item.topicId,
-      destination: target === 'floating' ? 'floating' : target === 'active-pane' ? 'focus' : 'split',
+      destination:
+        target === 'floating'
+          ? 'floating'
+          : target === 'active-pane'
+            ? 'focus'
+            : target === 'dock'
+              ? 'dock'
+              : 'split',
     });
     handleClose();
   };
@@ -532,20 +699,32 @@ export function CanvasFullLaunchpad({
         tags: [parsedUrl.kind, ...(parsedUrl.isInstitutional ? ['institutional'] : [])],
         pinned: false,
       });
-      openInCanvas({
+      openMaterialInOpenCanvas({
         kind: parsedUrl.kind === 'youtube' ? 'youtube' : 'web',
         entityId: created.id,
         title: created.title,
         url: parsedUrl.safeUrl,
         subjectId: created.subjectId,
         topicId: created.topicId,
-        targetPane: destination,
+        destination:
+          destination === 'floating'
+            ? 'floating'
+            : destination === 'active-pane'
+              ? 'focus'
+              : destination === 'dock'
+                ? 'dock'
+                : 'split',
       });
       showToast('Saved link to Resource Library & opened in Canvas', 'success');
     } else {
-      openCustomUrlInCanvas(parsedUrl.safeUrl, resolvedTitle, destination, {
-        temporary: wasPastedUrl,
-      });
+      openCustomUrlInCanvas(
+        parsedUrl.safeUrl,
+        resolvedTitle,
+        destination === 'dock' ? 'split' : destination,
+        {
+          temporary: wasPastedUrl,
+        }
+      );
     }
     setQuery('');
     setUrlTitle('');
@@ -592,13 +771,22 @@ export function CanvasFullLaunchpad({
         tags: [kind, 'uploaded'],
         pinned: false,
       });
-      openInCanvas({
+      openMaterialInOpenCanvas({
         kind: 'doc',
         entityId: created.id,
         title: created.title,
         subjectId: created.subjectId,
         topicId: created.topicId,
-        targetPane: opened === 0 ? destination : 'split',
+        destination:
+          opened === 0
+            ? destination === 'floating'
+              ? 'floating'
+              : destination === 'active-pane'
+                ? 'focus'
+                : destination === 'dock'
+                  ? 'dock'
+                  : 'split'
+            : 'split',
       });
       opened += 1;
     }
@@ -612,8 +800,28 @@ export function CanvasFullLaunchpad({
     e.preventDefault();
     const sub = subjectId === 'all' ? '' : subjectId;
     const title = quickTitle.trim();
+    const openDest: 'split' | 'focus' | 'floating' | 'dock' =
+      destination === 'floating'
+        ? 'floating'
+        : destination === 'active-pane'
+          ? 'focus'
+          : destination === 'dock'
+            ? 'dock'
+            : 'split';
     if (quickCreator === 'note') {
-      createAndOpenNoteInCanvas(title, sub, topicId, destination);
+      if (destination === 'dock') {
+        const created = createNote({ title: title || 'Untitled Note', subjectId: sub, topicId });
+        openMaterialInOpenCanvas({
+          kind: 'note',
+          entityId: created.id,
+          title: created.title,
+          subjectId: sub,
+          topicId,
+          destination: 'dock',
+        });
+      } else {
+        createAndOpenNoteInCanvas(title, sub, topicId, destination);
+      }
     } else if (quickCreator === 'flashcard') {
       const deck = createFlashcardDeck({
         title: title || 'New Recall Deck',
@@ -621,13 +829,13 @@ export function CanvasFullLaunchpad({
         topicId,
         cards: [],
       });
-      openInCanvas({
+      openMaterialInOpenCanvas({
         kind: 'flashcard',
         entityId: deck.id,
         title: deck.title,
         subjectId: sub,
         topicId,
-        targetPane: destination,
+        destination: openDest,
       });
     } else if (quickCreator === 'mcq') {
       const deck = createMcqDeck({
@@ -636,13 +844,13 @@ export function CanvasFullLaunchpad({
         topicId,
         questions: [],
       });
-      openInCanvas({
+      openMaterialInOpenCanvas({
         kind: 'mcq',
         entityId: deck.id,
         title: deck.title,
         subjectId: sub,
         topicId,
-        targetPane: destination,
+        destination: openDest,
       });
     }
     setQuickCreator('none');
@@ -652,49 +860,71 @@ export function CanvasFullLaunchpad({
 
   const isDocked = effectiveMode === 'docked';
   const isFloatingMode = effectiveMode === 'floating';
+  const isCompactFloat = isFloatingMode && clampedFloatRect.w < 680;
+  const stackRailTop = isDocked || isCompactFloat;
   const fadeForDrag = Boolean(activeCardDrag && !isDocked);
-
-  const containerClasses = isDocked
-    ? 'w-80 sm:w-96 h-full border-r border-[var(--theme-border-strong)] bg-[var(--theme-bg-surface)] flex flex-col overflow-hidden text-[var(--theme-text-primary)] shrink-0 z-[55]'
-    : isFloatingMode
-      ? `fixed inset-4 sm:inset-auto sm:right-6 sm:top-14 sm:w-[780px] sm:h-[80vh] z-[90] rounded-2xl border border-[var(--theme-border-strong)] bg-[var(--theme-bg-surface)] studio-elev-float flex flex-col overflow-hidden text-[var(--theme-text-primary)] transition-opacity duration-150 ${
-          fadeForDrag ? 'opacity-10 pointer-events-none' : ''
-        }`
-      : `fixed inset-0 z-[90] bg-slate-950/75 backdrop-blur-xs flex items-center justify-center p-2 sm:p-5 transition-opacity duration-150 ${
-          fadeForDrag ? 'opacity-0 pointer-events-none' : ''
-        }`;
 
   const shellContent = (
     <div
+      data-testid={isFloatingMode ? 'launchpad-float-window' : 'launchpad-modal-window'}
+      style={
+        isFloatingMode
+          ? {
+              left: `${clampedFloatRect.x}px`,
+              top: `${clampedFloatRect.y}px`,
+              width: `${clampedFloatRect.w}px`,
+              height: `${clampedFloatRect.h}px`,
+            }
+          : undefined
+      }
       className={
-        isDocked || isFloatingMode
+        isDocked
           ? 'w-full h-full flex flex-col overflow-hidden'
-          : 'w-full max-w-6xl h-[94vh] sm:h-[90vh] rounded-2xl border border-[var(--theme-border-strong)] bg-[var(--theme-bg-surface)] studio-elev-float flex flex-col overflow-hidden text-[var(--theme-text-primary)]'
+          : isFloatingMode
+            ? `absolute pointer-events-auto rounded-2xl border border-[var(--theme-border-strong)] bg-[var(--theme-bg-surface)] shadow-2xl studio-elev-float flex flex-col overflow-hidden text-[var(--theme-text-primary)] transition-opacity duration-150 ${
+                fadeForDrag ? 'opacity-10 pointer-events-none' : ''
+              }`
+            : 'w-full max-w-6xl h-full max-h-full rounded-2xl border border-[var(--theme-border-strong)] bg-[var(--theme-bg-surface)] studio-elev-float flex flex-col overflow-hidden text-[var(--theme-text-primary)]'
       }
     >
       {/* Unified Search + URL Omni-Bar Header */}
       <header
+        data-testid="launchpad-header"
+        onPointerDown={handleFloatDragStart}
+        onPointerMove={handleFloatPointerMove}
+        onPointerUp={handleFloatPointerEnd}
+        onPointerCancel={handleFloatPointerEnd}
         className={`${
-          isDocked ? 'px-3 py-2.5 gap-2' : 'px-4 py-3 gap-3'
-        } border-b border-[var(--theme-border)] bg-[var(--theme-bg-elevated)] flex flex-wrap items-center justify-between shrink-0`}
+          isDocked || isCompactFloat ? 'px-3 py-2 gap-2' : 'px-4 py-2.5 gap-3'
+        } border-b border-[var(--theme-border)] bg-[var(--theme-bg-elevated)] flex flex-wrap items-center justify-between shrink-0 ${
+          isFloatingMode ? 'cursor-grab active:cursor-grabbing select-none touch-none' : ''
+        }`}
       >
-        <div className="flex items-center gap-2.5">
-          <div className="w-8 h-8 rounded-xl bg-[var(--theme-accent)]/12 border border-[var(--theme-accent)]/25 flex items-center justify-center shrink-0">
+        <div className="flex items-center gap-2">
+          {isFloatingMode && (
+            <GripHorizontal
+              className="w-4 h-4 text-[var(--theme-text-muted)] shrink-0"
+              aria-hidden="true"
+            />
+          )}
+          <div className="w-7 h-7 sm:w-8 sm:h-8 rounded-xl bg-[var(--theme-accent)]/12 border border-[var(--theme-accent)]/25 flex items-center justify-center shrink-0">
             <Compass className="w-4 h-4 text-[var(--theme-accent)]" />
           </div>
-          <div>
-            <h2 className="font-display text-sm font-bold leading-tight">
+          <div className="min-w-0">
+            <h2 className="font-display text-sm font-bold leading-tight truncate">
               App Manager &amp; Launchpad
             </h2>
-            {!isDocked && (
-              <p className="text-[11px] text-[var(--theme-text-muted)]">
-                Manage running windows, save Study Groups, upload PDFs, or paste YouTube / Drive URLs
+            {!isDocked && !isCompactFloat && (
+              <p className="text-[11px] text-[var(--theme-text-muted)] truncate">
+                {isFloatingMode
+                  ? 'Drag header to move · Drag corner to resize · Click outside to interact with stage'
+                  : 'Manage running windows, save Study Groups, upload PDFs, or paste YouTube / Drive URLs'}
               </p>
             )}
           </div>
         </div>
 
-        <div className={`flex items-center gap-2 flex-1 min-w-0 ${isDocked ? 'w-full flex-wrap' : 'max-w-2xl min-w-[240px]'}`}>
+        <div className={`flex items-center gap-2 flex-1 min-w-0 ${stackRailTop ? 'w-full flex-wrap' : 'max-w-2xl min-w-[220px]'}`}>
           <div className="relative flex-1 min-w-0">
             <Search className="w-4 h-4 text-[var(--theme-text-muted)] absolute left-3 top-1/2 -translate-y-1/2" />
             <input
@@ -814,7 +1044,7 @@ export function CanvasFullLaunchpad({
             data-testid="launchpad-open-temp-url-btn"
             className="px-3 py-1.5 rounded-lg bg-[var(--theme-accent)] text-white text-xs font-semibold cursor-pointer whitespace-nowrap"
           >
-            Open in {DESTINATIONS.find((d) => d.id === destination)?.label || 'Canvas'}
+            Open in {destinationOptions.find((d) => d.id === destination)?.label || 'Canvas'}
           </button>
           <button
             type="button"
@@ -845,13 +1075,20 @@ export function CanvasFullLaunchpad({
             onClick={() => {
               const resolved = resolveBrowserInputToUrl(query.trim(), readPreferredSearchEngine());
               if (!resolved) return;
-              openInCanvas({
+              openMaterialInOpenCanvas({
                 kind: 'web',
                 entityId: `browser-${Date.now()}`,
                 title: resolved.displayLabel,
                 url: resolved.url,
                 temporary: true,
-                targetPane: destination,
+                destination:
+                  destination === 'floating'
+                    ? 'floating'
+                    : destination === 'active-pane'
+                      ? 'focus'
+                      : destination === 'dock'
+                        ? 'dock'
+                        : 'split',
               });
               setQuery('');
               handleClose();
@@ -893,13 +1130,20 @@ export function CanvasFullLaunchpad({
             type="button"
             data-testid="launchpad-open-browser-btn"
             onClick={() => {
-              openInCanvas({
+              openMaterialInOpenCanvas({
                 kind: 'web',
                 entityId: `browser-${Date.now()}`,
                 title: 'Web Browser',
                 url: BROWSER_HOME_SENTINEL,
                 temporary: true,
-                targetPane: destination,
+                destination:
+                  destination === 'floating'
+                    ? 'floating'
+                    : destination === 'active-pane'
+                      ? 'focus'
+                      : destination === 'dock'
+                        ? 'dock'
+                        : 'split',
               });
               handleClose();
             }}
@@ -919,13 +1163,20 @@ export function CanvasFullLaunchpad({
             onClick={() => {
               const sub = subjectId === 'all' ? '' : subjectId;
               const n = createNote({ title: 'A4 Drafting Sheet', subjectId: sub, topicId });
-              openInCanvas({
+              openMaterialInOpenCanvas({
                 kind: 'a4',
                 entityId: n.id,
                 title: `${n.title || 'A4 Sheet'} — A4`,
                 subjectId: sub,
                 topicId,
-                targetPane: destination,
+                destination:
+                  destination === 'floating'
+                    ? 'floating'
+                    : destination === 'active-pane'
+                      ? 'focus'
+                      : destination === 'dock'
+                        ? 'dock'
+                        : 'split',
               });
               handleClose();
             }}
@@ -969,7 +1220,7 @@ export function CanvasFullLaunchpad({
         <div className="flex items-center gap-1.5 max-w-full min-w-0">
           <span className="text-[11px] font-semibold text-[var(--theme-text-muted)] shrink-0">Open into:</span>
           <div className="inline-flex items-center p-0.5 rounded-xl border border-[var(--theme-border)] bg-[var(--theme-bg-elevated)] overflow-x-auto scrollbar-none max-w-full">
-            {DESTINATIONS.map((d) => (
+            {destinationOptions.map((d) => (
               <button
                 key={d.id}
                 type="button"
@@ -1012,16 +1263,16 @@ export function CanvasFullLaunchpad({
       )}
 
       {/* Responsive 3-Zone Workspace Browser */}
-      <div className={`flex-1 min-h-0 flex ${isDocked ? 'flex-col' : 'flex-col lg:flex-row'} overflow-hidden`}>
+      <div className={`flex-1 min-h-0 flex ${stackRailTop ? 'flex-col' : 'flex-col lg:flex-row'} overflow-hidden`}>
         {/* Left/Top Filter & Category Rail */}
         <aside
           className={`${
-            isDocked
+            stackRailTop
               ? 'border-b p-2.5 gap-2'
               : 'lg:w-56 border-b lg:border-b-0 lg:border-r p-3 gap-3 overflow-y-auto'
           } border-[var(--theme-border)] bg-[var(--theme-bg-elevated)]/50 flex flex-col shrink-0`}
         >
-          <div className={isDocked ? 'grid grid-cols-2 gap-1.5' : 'space-y-1.5'}>
+          <div className={stackRailTop ? 'grid grid-cols-2 gap-1.5' : 'space-y-1.5'}>
             <select
               aria-label="Filter by subject"
               value={subjectId}
@@ -1060,7 +1311,7 @@ export function CanvasFullLaunchpad({
                   openTopicAllResourcesInCanvas(topicId);
                   handleClose();
                 }}
-                className={`${isDocked ? 'col-span-2' : ''} w-full inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[var(--theme-accent)] text-white text-xs font-semibold cursor-pointer`}
+                className={`${stackRailTop ? 'col-span-2' : ''} w-full inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[var(--theme-accent)] text-white text-xs font-semibold cursor-pointer`}
               >
                 <Sparkles className="w-3.5 h-3.5" /> Open Topic Bundle
               </button>
@@ -1069,7 +1320,7 @@ export function CanvasFullLaunchpad({
 
           <nav
             className={`flex gap-1 overflow-x-auto scrollbar-none ${
-              isDocked ? 'flex-row' : 'lg:flex-col lg:overflow-x-visible'
+              stackRailTop ? 'flex-row' : 'lg:flex-col lg:overflow-x-visible'
             }`}
           >
             {CATEGORIES.map((cat) => (
@@ -1703,6 +1954,29 @@ export function CanvasFullLaunchpad({
                   const isPreview = previewItem?.id === item.id;
                   const isRecentCard = item.id.startsWith('recent:');
                   const isSpatialCard = item.tabKind === 'spatial' && !isRecentCard;
+                  const isDeletableMaterial =
+                    !isRecentCard &&
+                    !isSpatialCard &&
+                    (item.id.startsWith('res:') ||
+                      item.id.startsWith('note:') ||
+                      item.id.startsWith('a4:') ||
+                      item.id.startsWith('fc:') ||
+                      item.id.startsWith('mcq:'));
+
+                  const handleDeleteMaterial = () => {
+                    if (item.id.startsWith('res:')) {
+                      deleteResource(item.id.slice(4));
+                    } else if (item.id.startsWith('note:') || item.id.startsWith('a4:')) {
+                      updateNote(item.entityId, { trashed: true });
+                      showToast(`Moved "${item.title}" to Recycle Bin`, 'info');
+                    } else if (item.id.startsWith('fc:')) {
+                      deleteFlashcardDeck(item.entityId);
+                    } else if (item.id.startsWith('mcq:')) {
+                      deleteMcqDeck(item.entityId);
+                    }
+                    setSelectedIds((prev) => prev.filter((x) => x !== item.id));
+                    if (previewItem?.id === item.id) setPreviewItem(null);
+                  };
 
                   return (
                     <LaunchableCard
@@ -1770,6 +2044,21 @@ export function CanvasFullLaunchpad({
                             }}
                             className="p-1.5 rounded-lg text-[var(--theme-text-muted)] hover:text-rose-500 hover:bg-rose-500/10 cursor-pointer"
                             title="Delete Spatial Desk permanently"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                        {isDeletableMaterial && (
+                          <button
+                            type="button"
+                            aria-label={`Delete ${item.title}`}
+                            data-testid={`launchpad-delete-item-${item.id}`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleDeleteMaterial();
+                            }}
+                            className="p-1.5 rounded-lg text-[var(--theme-text-muted)] hover:text-rose-500 hover:bg-rose-500/10 cursor-pointer"
+                            title="Move to Recycle Bin"
                           >
                             <Trash2 className="w-3.5 h-3.5" />
                           </button>
@@ -1879,16 +2168,74 @@ export function CanvasFullLaunchpad({
           </aside>
         )}
       </div>
+
+      {/* Bottom-Right Resize Grip (Floating Mode Only) */}
+      {isFloatingMode && (
+        <div
+          role="presentation"
+          data-testid="launchpad-float-resize"
+          title="Drag to resize Launchpad window"
+          onPointerDown={handleFloatResizeStart}
+          onPointerMove={handleFloatPointerMove}
+          onPointerUp={handleFloatPointerEnd}
+          onPointerCancel={handleFloatPointerEnd}
+          className="absolute right-0 bottom-0 w-5 h-5 cursor-nwse-resize touch-none flex items-end justify-end p-1 text-[var(--theme-text-muted)] hover:text-[var(--theme-accent)]"
+        >
+          <svg viewBox="0 0 12 12" className="w-3 h-3" aria-hidden="true">
+            <path
+              d="M11 1L1 11M11 5L5 11M11 9L9 11"
+              stroke="currentColor"
+              strokeWidth="1.5"
+              strokeLinecap="round"
+            />
+          </svg>
+        </div>
+      )}
     </div>
   );
 
+  if (isDocked) {
+    return (
+      <div
+        role="region"
+        aria-label="Canvas Application Launchpad"
+        data-testid="canvas-full-launchpad"
+        data-launchpad-mode="docked"
+        className="w-80 sm:w-96 h-full border-r border-[var(--theme-border-strong)] bg-[var(--theme-bg-surface)] flex flex-col overflow-hidden text-[var(--theme-text-primary)] shrink-0 z-[55]"
+      >
+        {shellContent}
+      </div>
+    );
+  }
+
+  if (isFloatingMode) {
+    return (
+      <div
+        role="dialog"
+        aria-modal="false"
+        aria-label="Canvas Floating Application Launchpad"
+        data-testid="canvas-full-launchpad"
+        data-launchpad-mode="floating"
+        className="absolute inset-0 z-[75] pointer-events-none overflow-hidden"
+      >
+        {shellContent}
+      </div>
+    );
+  }
+
   return (
     <div
-      role={isDocked ? 'region' : 'dialog'}
-      aria-modal={isDocked ? undefined : 'true'}
+      role="dialog"
+      aria-modal="true"
       aria-label="Canvas Application Launchpad"
       data-testid="canvas-full-launchpad"
-      className={containerClasses}
+      data-launchpad-mode="modal"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) handleClose();
+      }}
+      className={`absolute inset-0 z-[75] bg-slate-950/55 backdrop-blur-[2px] flex items-center justify-center p-2 sm:p-4 transition-opacity duration-150 ${
+        fadeForDrag ? 'opacity-0 pointer-events-none' : ''
+      }`}
     >
       {shellContent}
     </div>

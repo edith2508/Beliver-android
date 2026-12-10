@@ -23,7 +23,10 @@ export interface BrowserBookmark {
   id: string;
   title: string;
   url: string;
+  groupId?: string;
+  notes?: string;
   createdAt: number;
+  updatedAt?: number;
 }
 
 export interface ResolvedBrowserNavigation {
@@ -768,6 +771,10 @@ export interface BrowserDownloadRecord {
   url: string;
   mimeType: string;
   sizeBytes?: number;
+  savedToLibrary?: boolean;
+  libraryResourceId?: string;
+  deviceSavedTarget?: 'gallery' | 'files';
+  deviceSavedAt?: number;
   downloadedAt: number;
 }
 
@@ -1018,24 +1025,42 @@ export function getStableNativeBrowserKey(innerTabId: string): string {
   return innerTabId;
 }
 
+const FAVICON_FALLBACK_ONLY_HOSTS = new Set(['nptel.ac.in', 'www.nptel.ac.in', 'localhost', '127.0.0.1']);
+
 export function getFaviconUrlForSite(rawUrl?: string | null): string | null {
   if (!rawUrl || isBrowserHomeUrl(rawUrl) || !isSafeHttpUrl(rawUrl)) return null;
   try {
     const host = new URL(rawUrl).hostname.toLowerCase();
-    if (!host || host === 'localhost') return null;
+    if (!host || FAVICON_FALLBACK_ONLY_HOSTS.has(host) || /^\d{1,3}(\.\d{1,3}){3}$/.test(host)) {
+      return null;
+    }
     return `https://www.google.com/s2/favicons?domain=${encodeURIComponent(host)}&sz=64`;
   } catch {
     return null;
   }
 }
 
+export function isGoogleDriveUrl(rawUrl?: string): boolean {
+  if (!rawUrl || isBrowserHomeUrl(rawUrl)) return false;
+  const trimmed = rawUrl.trim();
+  const withProto = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+  try {
+    const parsed = new URL(withProto);
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
+    return host === 'drive.google.com' || host === 'docs.google.com' || host.endsWith('.drive.google.com');
+  } catch {
+    return false;
+  }
+}
+
 export function isDedicatedBrowserCanvasTab(tab: { kind: string; entityId?: string; url?: string }): boolean {
   if (tab.kind !== 'web') return false;
   if (tab.entityId && tab.entityId.startsWith('browser-')) return true;
+  if (tab.entityId && tab.entityId.startsWith('drive-')) return false;
   const raw = (tab.url || '').trim().toLowerCase();
   if (!raw || raw === BROWSER_HOME_SENTINEL) return true;
   // Keep dedicated Google Drive viewer tabs distinct from BELIVER Web Browser windows
-  if (raw.includes('drive.google.com/file/') || raw.includes('docs.google.com/document/') || raw.includes('docs.google.com/spreadsheets/') || raw.includes('docs.google.com/presentation/')) {
+  if (isGoogleDriveUrl(raw)) {
     return false;
   }
   return true;
@@ -1155,5 +1180,203 @@ export function receiveInnerBrowserTab(
     activeTabId: incomingTab.id,
   };
 }
+
+// ============================================================================
+// Customizable Quick Study & Web Shortcuts (Persisted & Synced Across Windows)
+// ============================================================================
+
+const SHORTCUTS_STORAGE_KEY = 'beliver_canvas_browser_shortcuts_v1';
+export const BROWSER_SHORTCUTS_CHANGED_EVENT = 'beliver:browser-shortcuts-changed';
+export const MAX_BROWSER_SHORTCUTS = 24;
+
+export const SHORTCUT_ACCENT_PALETTE = [
+  '#2563eb',
+  '#0284c7',
+  '#059669',
+  '#7c3aed',
+  '#d97706',
+  '#dc2626',
+  '#0d9488',
+  '#475569',
+  '#db2777',
+  '#1e293b',
+] as const;
+
+export function normalizeShortcutUrl(raw: string): string | null {
+  const trimmed = (raw || '').trim();
+  if (!trimmed || UNSAFE_SCHEME_RE.test(trimmed)) return null;
+  if (/^https?:\/\//i.test(trimmed)) {
+    const safe = sanitizeExternalUrl(trimmed);
+    return safe && isSafeHttpUrl(safe) ? safe : null;
+  }
+  const hasSpaces = /\s/.test(trimmed);
+  const looksLikeDomain =
+    !hasSpaces &&
+    (/^[a-z0-9-]+(\.[a-z0-9-]+)+([/?#:].*)?$/i.test(trimmed) ||
+      /^localhost(:\d+)?([/?#].*)?$/i.test(trimmed));
+  if (!looksLikeDomain) return null;
+  const candidate = /^localhost/i.test(trimmed) ? `http://${trimmed}` : `https://${trimmed}`;
+  const safe = sanitizeExternalUrl(candidate);
+  return safe && isSafeHttpUrl(safe) ? safe : null;
+}
+
+export function deriveShortcutBadge(title: string, url: string): string {
+  const cleaned = (title || '').trim();
+  const words = cleaned.split(/\s+/).filter(Boolean);
+  if (words.length >= 2) {
+    return `${words[0][0]}${words[1][0]}`.toUpperCase();
+  }
+  if (words.length === 1 && words[0].length >= 1) {
+    return words[0].slice(0, 2).toUpperCase();
+  }
+  try {
+    const host = new URL(url).hostname.replace(/^www\./, '');
+    return (host.slice(0, 2) || 'W').toUpperCase();
+  } catch {
+    return 'W';
+  }
+}
+
+export function pickShortcutAccent(seed: string): string {
+  let hash = 0;
+  for (let i = 0; i < seed.length; i += 1) {
+    hash = (hash * 31 + seed.charCodeAt(i)) >>> 0;
+  }
+  return SHORTCUT_ACCENT_PALETTE[hash % SHORTCUT_ACCENT_PALETTE.length];
+}
+
+export function getDefaultBrowserShortcuts(): BrowserQuickSite[] {
+  return BROWSER_QUICK_SITES.map((s) => ({ ...s }));
+}
+
+export function readBrowserShortcuts(): BrowserQuickSite[] {
+  try {
+    const raw = window.localStorage.getItem(SHORTCUTS_STORAGE_KEY);
+    if (raw === null) return getDefaultBrowserShortcuts();
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return getDefaultBrowserShortcuts();
+    return parsed
+      .filter((item): item is BrowserQuickSite => {
+        if (!item || typeof item !== 'object') return false;
+        const candidate = item as Partial<BrowserQuickSite>;
+        return (
+          typeof candidate.id === 'string' &&
+          typeof candidate.title === 'string' &&
+          typeof candidate.url === 'string' &&
+          isSafeHttpUrl(candidate.url)
+        );
+      })
+      .slice(0, MAX_BROWSER_SHORTCUTS)
+      .map((item) => ({
+        id: item.id,
+        title: item.title.trim().slice(0, 48) || formatBrowserTabTitle('', item.url),
+        url: sanitizeExternalUrl(item.url) || item.url,
+        category: item.category || 'study',
+        accent:
+          typeof item.accent === 'string' && /^#[0-9a-f]{3,8}$/i.test(item.accent)
+            ? item.accent
+            : pickShortcutAccent(item.title || item.url),
+        badge:
+          typeof item.badge === 'string' && item.badge.trim()
+            ? item.badge.trim().slice(0, 2).toUpperCase()
+            : deriveShortcutBadge(item.title, item.url),
+      }));
+  } catch {
+    return getDefaultBrowserShortcuts();
+  }
+}
+
+export function writeBrowserShortcuts(shortcuts: BrowserQuickSite[]): void {
+  try {
+    window.localStorage.setItem(
+      SHORTCUTS_STORAGE_KEY,
+      JSON.stringify(shortcuts.slice(0, MAX_BROWSER_SHORTCUTS))
+    );
+    window.dispatchEvent(new CustomEvent(BROWSER_SHORTCUTS_CHANGED_EVENT));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export function addCustomBrowserShortcut(
+  existing: BrowserQuickSite[],
+  input: { title?: string; url: string; accent?: string }
+): { shortcuts: BrowserQuickSite[]; added: BrowserQuickSite | null } {
+  const safeUrl = normalizeShortcutUrl(input.url);
+  if (!safeUrl) return { shortcuts: existing, added: null };
+  const resolvedTitle =
+    (input.title || '').trim().slice(0, 48) || formatBrowserTabTitle('', safeUrl);
+  const accent =
+    input.accent && /^#[0-9a-f]{3,8}$/i.test(input.accent)
+      ? input.accent
+      : pickShortcutAccent(resolvedTitle + safeUrl);
+  const added: BrowserQuickSite = {
+    id: `qs-custom-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    title: resolvedTitle,
+    url: safeUrl,
+    category: 'study',
+    accent,
+    badge: deriveShortcutBadge(resolvedTitle, safeUrl),
+  };
+  return {
+    shortcuts: [...existing, added].slice(0, MAX_BROWSER_SHORTCUTS),
+    added,
+  };
+}
+
+export function updateBrowserShortcut(
+  existing: BrowserQuickSite[],
+  id: string,
+  patch: { title?: string; url?: string; accent?: string }
+): { shortcuts: BrowserQuickSite[]; updated: boolean } {
+  let updated = false;
+  const next = existing.map((item) => {
+    if (item.id !== id) return item;
+    let nextUrl = item.url;
+    if (patch.url !== undefined) {
+      const normalized = normalizeShortcutUrl(patch.url);
+      if (!normalized) return item;
+      nextUrl = normalized;
+    }
+    const nextTitle =
+      patch.title !== undefined
+        ? patch.title.trim().slice(0, 48) || formatBrowserTabTitle('', nextUrl)
+        : item.title;
+    const nextAccent =
+      patch.accent && /^#[0-9a-f]{3,8}$/i.test(patch.accent) ? patch.accent : item.accent;
+    updated = true;
+    return {
+      ...item,
+      title: nextTitle,
+      url: nextUrl,
+      accent: nextAccent,
+      badge: deriveShortcutBadge(nextTitle, nextUrl),
+    };
+  });
+  return { shortcuts: next, updated };
+}
+
+export function deleteBrowserShortcut(
+  existing: BrowserQuickSite[],
+  id: string
+): BrowserQuickSite[] {
+  return existing.filter((item) => item.id !== id);
+}
+
+export function reorderBrowserShortcut(
+  existing: BrowserQuickSite[],
+  id: string,
+  direction: 'left' | 'right'
+): BrowserQuickSite[] {
+  const idx = existing.findIndex((item) => item.id === id);
+  if (idx < 0) return existing;
+  const targetIdx = direction === 'left' ? idx - 1 : idx + 1;
+  if (targetIdx < 0 || targetIdx >= existing.length) return existing;
+  const copy = [...existing];
+  const [moved] = copy.splice(idx, 1);
+  copy.splice(targetIdx, 0, moved);
+  return copy;
+}
+
 
 

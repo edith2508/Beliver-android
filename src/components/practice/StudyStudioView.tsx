@@ -172,8 +172,11 @@ export function StudyStudioView() {
     canvasWorkspace,
     preferences,
     addResource,
+    deleteResource,
     createFlashcardDeck,
+    deleteFlashcardDeck,
     createMcqDeck,
+    deleteMcqDeck,
     openInCanvas,
     addArtifactToActiveQuest,
     setActiveSection,
@@ -1196,6 +1199,24 @@ export function StudyStudioView() {
                               title="Add to active Canvas Study Quest sequence"
                             >
                               <Compass className="w-3.5 h-3.5 text-indigo-500" /> + Quest
+                            </button>
+                            <button
+                              type="button"
+                              aria-label={`Delete ${item.title}`}
+                              data-testid={`studio-delete-artifact-${item.id}`}
+                              onClick={() => {
+                                if (item.id.startsWith('legacy-fc-')) {
+                                  deleteFlashcardDeck(item.linkedEntityId || item.id.replace('legacy-fc-', ''));
+                                } else if (item.id.startsWith('legacy-mcq-')) {
+                                  deleteMcqDeck(item.linkedEntityId || item.id.replace('legacy-mcq-', ''));
+                                } else {
+                                  deleteResource(item.id);
+                                }
+                              }}
+                              className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg border border-[var(--theme-border)] bg-[var(--theme-bg-surface)] text-[11px] font-semibold text-[var(--theme-text-muted)] hover:text-rose-500 hover:border-rose-400/60 hover:bg-rose-500/10 cursor-pointer"
+                              title="Delete generated study output (moves to Recycle Bin)"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
                             </button>
                           </div>
                         </LaunchableCard>

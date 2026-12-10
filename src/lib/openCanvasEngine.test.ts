@@ -1,9 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  applyCanvasSettingsToWorkspacePure,
+  clearAllDockedTabsToIdlePure,
   closeTabOpenCanvasPure,
   computeOpenCanvasTrackGeometry,
   deriveOpenCanvasStageState,
+  dismissDockedTabToIdlePure,
   enterSoloFullScreenPure,
   exitSoloFullScreenPure,
   focusOpenCanvasSlotPure,
@@ -11,20 +14,28 @@ import {
   MAX_OPEN_CANVAS_SPLITS,
   moveTabBetweenSplitAndFloatPure,
   openMaterialInOpenCanvasPure,
+  parkTabToBottomDockPure,
   reorderSplitSlotsOpenCanvasPure,
   resolveFloatingSplitDropTarget,
   resolveSplitDividerDragPure,
   setOpenCanvasSplit3FocusPure,
   setOpenCanvasSplitRatioPure,
   setOpenCanvasTopRowRatioPure,
+  swapDockedTabToStagePure,
   switchSidesOpenCanvasPure,
   switchSlotMaterialPure,
   toggleLiveFullViewPure,
   toggleTwoSplitVirtualSpacePure,
 } from './openCanvasEngine';
-import type { CanvasWorkspaceState } from '../types/study';
+import {
+  DEFAULT_CANVAS_STUDY_SETTINGS,
+  groupCanvasTabsByTierPure,
+  sanitizeCanvasStudySettings,
+} from './canvasSettingsEngine';
+import { getFaviconUrlForSite } from './canvasBrowserEngine';
+import type { CanvasStudySettings, CanvasWorkspaceState } from '../types/study';
 
-function makeEmptyWorkspace(): CanvasWorkspaceState {
+function makeEmptyWorkspace(settingsPatch?: Partial<CanvasStudySettings>): CanvasWorkspaceState {
   return {
     tabs: [],
     paneTabIds: [null, null, null, null],
@@ -34,8 +45,10 @@ function makeEmptyWorkspace(): CanvasWorkspaceState {
     splitTree: { id: 'leaf-0', type: 'leaf', tabId: null },
     activeSplitLeafId: 'leaf-0',
     floatingWindows: [],
+    dockedTabIds: [],
     supportingTabIds: [],
     extendedWindows: [],
+    canvasSettings: settingsPatch ? { ...DEFAULT_CANVAS_STUDY_SETTINGS, ...settingsPatch } : undefined,
     openCanvasVirtual2: false,
     openCanvasFocusSlot: 0,
     openCanvasTopRowRatio: 60,
@@ -45,9 +58,15 @@ function makeEmptyWorkspace(): CanvasWorkspaceState {
   };
 }
 
-test('Open Canvas auto-adapts 0 -> 1 Focus -> 2 Split -> 3 Split (default top-pair + off-screen bottom), 4th -> Float', () => {
+function makeClassic3SplitWorkspace(): CanvasWorkspaceState {
+  return makeEmptyWorkspace({
+    splitMode: 'three-split-classic',
+  });
+}
+
+test('3-Split Classic fallback auto-adapts 0 -> 1 Focus -> 2 Split -> 3 Split (default top-pair + off-screen bottom), 4th -> Float', () => {
   const bounds = { width: 1280, height: 760 };
-  let ws = makeEmptyWorkspace();
+  let ws = makeClassic3SplitWorkspace();
 
   assert.equal(deriveOpenCanvasStageState(ws, bounds).mode, 'empty');
 
@@ -87,7 +106,7 @@ test('Open Canvas auto-adapts 0 -> 1 Focus -> 2 Split -> 3 Split (default top-pa
   assert.equal(derived.splitTabIds.length, MAX_OPEN_CANVAS_SPLITS);
   assert.equal(derived.split3Focus, 'top-pair');
 
-  // 4th opens as Floating Window
+  // 4th opens as Floating Window in 3-Split Classic mode
   const fourth = openMaterialInOpenCanvasPure(ws, {
     kind: 'flashcard',
     entityId: 'f1',
@@ -156,9 +175,9 @@ test('2-Split supports free ratio dragging, remembers ratio across Expand/Shrink
   assert.equal(g1.trackX, -(g1.paneW + g1.gap));
 });
 
-test('3-Split 2D Off-Screen Peek (top-pair <-> bottom <-> expand-N), Option A Solo Full Screen, Live Full-View & Switch Item', () => {
+test('3-Split Classic 2D Off-Screen Peek (top-pair <-> bottom <-> expand-N), Option A Solo Full Screen, Live Full-View & Switch Item', () => {
   const bounds = { width: 1200, height: 740 };
-  let ws = makeEmptyWorkspace();
+  let ws = makeClassic3SplitWorkspace();
   const r1 = openMaterialInOpenCanvasPure(ws, { kind: 'note', entityId: 'n1', title: 'Top 1', destination: 'split', bounds });
   ws = r1.nextState;
   const r2 = openMaterialInOpenCanvasPure(ws, { kind: 'doc', entityId: 'd1', title: 'Top 2', destination: 'split', bounds });
@@ -216,9 +235,9 @@ test('3-Split 2D Off-Screen Peek (top-pair <-> bottom <-> expand-N), Option A So
   assert.deepEqual(deriveOpenCanvasStageState(ws, bounds).splitTabIds, [r3.tab.id, r2.tab.id, extra.tab.id]);
 });
 
-test('Split <-> Floating switching and Chrome tab Close cascade stage cleanly without losing state', () => {
+test('3-Split Classic Split <-> Floating switching and Chrome tab Close cascade stage cleanly without losing state', () => {
   const bounds = { width: 1200, height: 700 };
-  let ws = makeEmptyWorkspace();
+  let ws = makeClassic3SplitWorkspace();
   const a = openMaterialInOpenCanvasPure(ws, { kind: 'note', entityId: 'n1', title: 'Note', destination: 'split', bounds });
   ws = a.nextState;
   const b = openMaterialInOpenCanvasPure(ws, { kind: 'doc', entityId: 'd1', title: 'PDF', destination: 'split', bounds });
@@ -292,3 +311,185 @@ test('Close from Screen keeps Idle tab in Chrome bar and restores onto Stage; Fl
     'slot-2'
   );
 });
+
+test('Canvas Study v2 default 2-Split + Bottom Dock parks overflow screens, preserves 1-tap swap memory, and dismiss-to-Idle never closes tab', () => {
+  const bounds = { width: 1280, height: 760 };
+  let ws = makeEmptyWorkspace();
+
+  const s1 = openMaterialInOpenCanvasPure(ws, { kind: 'note', entityId: 'n1', title: 'Notes S1', destination: 'split', bounds });
+  ws = s1.nextState;
+  const s2 = openMaterialInOpenCanvasPure(ws, { kind: 'doc', entityId: 'd1', title: 'PDF S2', destination: 'split', bounds });
+  ws = s2.nextState;
+
+  let derived = deriveOpenCanvasStageState(ws, bounds);
+  assert.equal(derived.mode, 'split-2');
+  assert.equal(derived.maxSplitSlots, 2);
+  assert.deepEqual(derived.splitTabIds, [s1.tab.id, s2.tab.id]);
+  assert.deepEqual(derived.dockedTabIds, []);
+
+  // Opening 3rd tab in 2-Split + Dock parks 3rd screen directly in Bottom Dock while S1 & S2 remain on stage
+  const s3 = openMaterialInOpenCanvasPure(ws, { kind: 'web', entityId: 'b1', title: 'Browser 3', destination: 'split', bounds });
+  ws = s3.nextState;
+  assert.equal(s3.overflowedToDock, true);
+  derived = deriveOpenCanvasStageState(ws, bounds);
+  assert.equal(derived.mode, 'split-2');
+  assert.deepEqual(derived.splitTabIds, [s1.tab.id, s2.tab.id]);
+  assert.deepEqual(derived.dockedTabIds, [s3.tab.id]);
+
+  // 1-tap swap from Bottom Dock (default LRU policy keeps active S2 and swaps S1, or explicit targetSlot=1 swaps S2)
+  const swapRes = swapDockedTabToStagePure(ws, s3.tab.id, { targetSlot: 1 });
+  ws = swapRes.nextState;
+  assert.equal(swapRes.displacedToDockTitle, 'PDF S2');
+  derived = deriveOpenCanvasStageState(ws, bounds);
+  assert.deepEqual(derived.splitTabIds, [s1.tab.id, s3.tab.id]);
+  assert.deepEqual(derived.dockedTabIds, [s2.tab.id]);
+
+  // Dismissing a tile from Bottom Dock MUST move it to Idle in Top Bar — NEVER close/delete the tab
+  ws = dismissDockedTabToIdlePure(ws, s2.tab.id);
+  derived = deriveOpenCanvasStageState(ws, bounds);
+  assert.deepEqual(derived.dockedTabIds, []);
+  assert.equal(ws.tabs.some((t) => t.id === s2.tab.id), true);
+  assert.equal((ws.hibernatedTabIds || []).includes(s2.tab.id), true);
+
+  // Parking S1 directly to Bottom Dock + Clear All Docked to Idle
+  ws = parkTabToBottomDockPure(ws, s1.tab.id).nextState;
+  assert.deepEqual(deriveOpenCanvasStageState(ws, bounds).dockedTabIds, [s1.tab.id]);
+  ws = clearAllDockedTabsToIdlePure(ws);
+  assert.deepEqual(deriveOpenCanvasStageState(ws, bounds).dockedTabIds, []);
+  assert.equal(ws.tabs.some((t) => t.id === s1.tab.id), true);
+});
+
+test('Canvas Study v2 Swap Policies (lru, active-slot, secondary-slot) and Mode Switching (3-Split Classic -> 2-Split + Dock)', () => {
+  const bounds = { width: 1280, height: 760 };
+
+  let ws = makeEmptyWorkspace({ dockSwapPolicy: 'lru' });
+  const a1 = openMaterialInOpenCanvasPure(ws, { kind: 'note', entityId: 'n1', title: 'S1', destination: 'split', bounds });
+  ws = a1.nextState;
+  const a2 = openMaterialInOpenCanvasPure(ws, { kind: 'doc', entityId: 'd1', title: 'S2', destination: 'split', bounds });
+  ws = a2.nextState;
+  const a3 = openMaterialInOpenCanvasPure(ws, { kind: 'web', entityId: 'w1', title: 'Docked', destination: 'dock', bounds });
+  ws = a3.nextState;
+
+  // Focus S1 explicitly -> LRU swaps non-active slot S2
+  ws = focusOpenCanvasSlotPure(ws, 0);
+  ws = swapDockedTabToStagePure(ws, a3.tab.id).nextState;
+  assert.deepEqual(deriveOpenCanvasStageState(ws, bounds).splitTabIds, [a1.tab.id, a3.tab.id]);
+  assert.deepEqual(deriveOpenCanvasStageState(ws, bounds).dockedTabIds, [a2.tab.id]);
+
+  // Mode Switch: 3-Split Classic with 3 active panes -> 2-Split + Dock smoothly parks S3 into Bottom Dock
+  let ws3 = makeClassic3SplitWorkspace();
+  const c1 = openMaterialInOpenCanvasPure(ws3, { kind: 'note', entityId: 'n1', title: 'C1', destination: 'split', bounds });
+  ws3 = c1.nextState;
+  const c2 = openMaterialInOpenCanvasPure(ws3, { kind: 'doc', entityId: 'd1', title: 'C2', destination: 'split', bounds });
+  ws3 = c2.nextState;
+  const c3 = openMaterialInOpenCanvasPure(ws3, { kind: 'web', entityId: 'w1', title: 'C3', destination: 'split', bounds });
+  ws3 = c3.nextState;
+  assert.equal(deriveOpenCanvasStageState(ws3, bounds).splitTabIds.length, 3);
+
+  const switched = applyCanvasSettingsToWorkspacePure(ws3, { splitMode: 'two-split-dock' });
+  ws3 = switched.nextState;
+  assert.equal(switched.parkedThirdTitle, 'C3');
+  const d = deriveOpenCanvasStageState(ws3, bounds);
+  assert.equal(d.mode, 'split-2');
+  assert.deepEqual(d.splitTabIds, [c1.tab.id, c2.tab.id]);
+  assert.deepEqual(d.dockedTabIds, [c3.tab.id]);
+});
+
+test('Top Bar Tier Grouping, CanvasSettings sanitization, and Favicon 404 Guard', () => {
+  const tabs = [
+    { id: 't-idle', kind: 'note' as const, entityId: 'n4', title: 'Idle Tab' },
+    { id: 't-s1', kind: 'note' as const, entityId: 'n1', title: 'Active S1' },
+    { id: 't-float', kind: 'youtube' as const, entityId: 'y1', title: 'Float Video' },
+    { id: 't-dock', kind: 'doc' as const, entityId: 'd1', title: 'Docked PDF' },
+    { id: 't-s2', kind: 'web' as const, entityId: 'w1', title: 'Active S2' },
+  ];
+
+  const grouped = groupCanvasTabsByTierPure({
+    tabs,
+    splitTabIds: ['t-s1', 't-s2'],
+    dockedTabIds: ['t-dock'],
+    floatingTabIds: ['t-float'],
+    groupByTier: true,
+  });
+  assert.deepEqual(
+    grouped.map((g) => ({ tier: g.tier, ids: g.tabs.map((t) => t.id) })),
+    [
+      { tier: 'active', ids: ['t-s1', 't-s2'] },
+      { tier: 'dock', ids: ['t-dock'] },
+      { tier: 'floating', ids: ['t-float'] },
+      { tier: 'idle', ids: ['t-idle'] },
+    ]
+  );
+
+  // Settings sanitizer falls back cleanly on unknown values
+  const sanitized = sanitizeCanvasStudySettings({
+    splitMode: 'invalid' as never,
+    dockHoverRevealMs: 9999 as never,
+    dockMaxParked: 99 as never,
+  });
+  assert.equal(sanitized.splitMode, 'two-split-dock');
+  assert.equal(sanitized.dockHoverRevealMs, 350);
+  assert.equal(sanitized.dockMaxParked, 8);
+
+  // Favicon guard suppresses known 404 domains (nptel.ac.in, localhost) while preserving valid sites
+  assert.equal(getFaviconUrlForSite('https://nptel.ac.in/courses'), null);
+  assert.equal(getFaviconUrlForSite('http://localhost:3000'), null);
+  assert.ok(getFaviconUrlForSite('https://en.wikipedia.org/wiki/Physics')?.includes('google.com/s2/favicons'));
+});
+
+test('Top-Bottom (stacked) 2-Split supports Expand Mode, free ratio dragging, and Browser Policy settings normalization', () => {
+  const bounds = { width: 1200, height: 800 };
+  let ws = makeEmptyWorkspace({
+    narrowSplitOrientation: 'stacked',
+    browserYoutubePolicy: 'auto-send-to-player',
+    browserLinkOpenPolicy: 'split-stage',
+    browserClipConnectionPolicy: 'auto-append-companion-note',
+    browserBackgroundPolicy: 'keep-warm',
+  });
+
+  const t1 = openMaterialInOpenCanvasPure(ws, { kind: 'note', entityId: 'n1', title: 'Top Note', destination: 'split', bounds });
+  ws = t1.nextState;
+  const t2 = openMaterialInOpenCanvasPure(ws, { kind: 'doc', entityId: 'd1', title: 'Bottom PDF', destination: 'split', bounds });
+  ws = t2.nextState;
+
+  let derived = deriveOpenCanvasStageState(ws, bounds);
+  assert.equal(derived.mode, 'split-2');
+  assert.equal(derived.settings.narrowSplitOrientation, 'stacked');
+  assert.equal(derived.narrowStackedSplit, true);
+  assert.equal(derived.twoSplitVirtualActive, false);
+
+  // Toggling Expand Mode in stacked Top-Bottom view activates twoSplitVirtualActive
+  ws = toggleTwoSplitVirtualSpacePure(ws, true);
+  derived = deriveOpenCanvasStageState(ws, bounds);
+  assert.equal(derived.twoSplitVirtualActive, true);
+
+  // Focusing Top (0) vs Bottom (1) updates focusTopSlot for horizontal peek strip
+  ws = focusOpenCanvasSlotPure(ws, 0);
+  assert.equal(deriveOpenCanvasStageState(ws, bounds).focusTopSlot, 0);
+  ws = focusOpenCanvasSlotPure(ws, 1);
+  assert.equal(deriveOpenCanvasStageState(ws, bounds).focusTopSlot, 1);
+
+  // Browser policy sanitizer preserves valid policies and resets invalid values
+  const sanitized = sanitizeCanvasStudySettings({
+    browserYoutubePolicy: 'auto-send-to-player',
+    browserLinkOpenPolicy: 'bottom-dock',
+    browserClipConnectionPolicy: 'prompt-target',
+    browserBackgroundPolicy: 'pause-background',
+  });
+  assert.equal(sanitized.browserYoutubePolicy, 'auto-send-to-player');
+  assert.equal(sanitized.browserLinkOpenPolicy, 'bottom-dock');
+  assert.equal(sanitized.browserClipConnectionPolicy, 'prompt-target');
+  assert.equal(sanitized.browserBackgroundPolicy, 'pause-background');
+
+  const fallback = sanitizeCanvasStudySettings({
+    browserYoutubePolicy: 'invalid' as never,
+    browserLinkOpenPolicy: 'invalid' as never,
+    browserClipConnectionPolicy: 'invalid' as never,
+    browserBackgroundPolicy: 'invalid' as never,
+  });
+  assert.equal(fallback.browserYoutubePolicy, 'show-player-button');
+  assert.equal(fallback.browserLinkOpenPolicy, 'same-tab');
+  assert.equal(fallback.browserClipConnectionPolicy, 'auto-append-companion-note');
+  assert.equal(fallback.browserBackgroundPolicy, 'keep-warm');
+});
+

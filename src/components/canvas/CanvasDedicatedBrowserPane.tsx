@@ -4,6 +4,7 @@ import {
   ArrowRight,
   ArrowRightLeft,
   BookOpen,
+  Check,
   ChevronDown,
   ChevronUp,
   CloudOff,
@@ -12,25 +13,35 @@ import {
   Download,
   ExternalLink,
   FilePlus2,
+  FolderPlus,
   Globe,
+  HardDrive,
   Home,
+  KeyRound,
   Link2,
   Loader2,
   Lock,
+  LogIn,
   MoreVertical,
   Plus,
   RefreshCw,
   Search,
+  Share2,
+  Shield,
+  ShieldOff,
   Sparkles,
   Star,
+  UserCheck,
   X,
+  Youtube,
 } from 'lucide-react';
 import { useStudy } from '../../context/StudyContext';
 import type { CanvasTab } from '../../types/study';
 import { resolveApiUrl } from '../../lib/apiConfig';
 import { getSectionMemory, patchSectionMemory } from '../../lib/sectionMemory';
 import { addStudioSource } from '../../lib/studyStudioEngine';
-import { sanitizeExternalUrl } from '../../lib/urlHelpers';
+import { resolveCanvasStudySettings } from '../../lib/canvasSettingsEngine';
+import { extractYouTubeVideoId, sanitizeExternalUrl } from '../../lib/urlHelpers';
 import {
   addInnerBrowserTab,
   BROWSER_HOME_SENTINEL,
@@ -45,6 +56,7 @@ import {
   getStableNativeBrowserKey,
   isBrowserHomeUrl,
   isGoogleAuthUrl,
+  isGoogleDriveUrl,
   isSafeHttpUrl,
   navigateInnerBrowserTab,
   readAdBlockEnabled,
@@ -86,6 +98,56 @@ import {
   type OfflineWebArticle,
 } from '../../lib/canvasBrowserEngine';
 import {
+  addConnectedSiteToAccount,
+  addShieldCustomBlockedHost,
+  applyShieldModePreset,
+  batchDeleteBookmarks,
+  batchMoveBookmarksToGroup,
+  BOOKMARK_GROUP_COLORS,
+  classifyBrowserDownload,
+  createBookmarkGroup,
+  decryptPasswordEntries,
+  deleteAccountRecord,
+  deleteBookmarkGroup,
+  deletePasswordEntry,
+  encryptPasswordEntries,
+  exportBookmarksPayload,
+  extractDomainHost,
+  isShieldEffectiveForSite,
+  markPasswordUsed,
+  matchAccountsForUrl,
+  matchPasswordsForUrl,
+  normalizeUrlKey,
+  readAccountRecords,
+  readBookmarkGroups,
+  readPasswordVaultStorage,
+  readShieldConfig,
+  removeConnectedSiteFromAccount,
+  removeShieldCustomBlockedHost,
+  SHIELD_MODE_PRESETS,
+  toggleShieldHostAllowlist,
+  updateBookmarkGroup,
+  upsertAccountRecord,
+  upsertBookmarkWithGroup,
+  upsertPasswordEntry,
+  writeAccountRecords,
+  writeBookmarkGroups,
+  writePasswordVaultStorage,
+  writeShieldConfig,
+  type AccountAuthMethod,
+  type AccountProviderId,
+  type AccountStatus,
+  type BookmarkGroupColor,
+  type BrowserAccountRecord,
+  type BrowserBookmarkGroup,
+  type BrowserSavedPassword,
+  type BrowserShieldCategories,
+  type BrowserShieldConfig,
+  type BrowserShieldMode,
+  type PasswordEntryCategory,
+  type PasswordVaultStorageState,
+} from '../../lib/browserVaultEngine';
+import {
   consumeSpawnedBrowserWindowTab,
   dispatchMoveTabToBrowserWindow,
   queueSpawnedBrowserWindowTab,
@@ -124,6 +186,10 @@ import {
   type ActiveReaderArticle,
   type BrowserDrawerPanel,
 } from './CanvasBrowserDrawers';
+import {
+  CanvasBrowserContextMenu,
+  type BrowserContextTarget,
+} from './CanvasBrowserContextMenu';
 
 function escapeHtml(raw: string): string {
   return raw
@@ -185,6 +251,8 @@ export function CanvasDedicatedBrowserPane({
     showToast,
   } = useStudy();
 
+  const canvasSettings = useMemo(() => resolveCanvasStudySettings(canvasWorkspace), [canvasWorkspace]);
+
   const isNativeAndroidBrowser = isNativeBrowserAvailable();
 
   const [paneState, setPaneState] = useState<InnerBrowserPaneState>(() => {
@@ -199,7 +267,11 @@ export function CanvasDedicatedBrowserPane({
     readPreferredSearchEngine()
   );
   const [adBlockEnabled, setAdBlockEnabled] = useState<boolean>(() => readAdBlockEnabled());
+  const [shieldConfig, setShieldConfig] = useState<BrowserShieldConfig>(() => readShieldConfig());
   const [bookmarks, setBookmarks] = useState<BrowserBookmark[]>(() => readBrowserBookmarks());
+  const [bookmarkGroups, setBookmarkGroups] = useState<BrowserBookmarkGroup[]>(() =>
+    readBookmarkGroups()
+  );
   const [historyItems, setHistoryItems] = useState<BrowserHistoryEntry[]>(() =>
     readBrowserHistory()
   );
@@ -211,10 +283,41 @@ export function CanvasDedicatedBrowserPane({
   );
   const [tabGroups, setTabGroups] = useState<BrowserTabGroup[]>(() => readBrowserTabGroups());
 
+  // Password Manager & Account Manager state
+  const [vaultStorage, setVaultStorage] = useState<PasswordVaultStorageState>(() =>
+    readPasswordVaultStorage()
+  );
+  const [unlockedPasswords, setUnlockedPasswords] = useState<BrowserSavedPassword[]>(() => {
+    const st = readPasswordVaultStorage();
+    return st.locked ? [] : st.entries || [];
+  });
+  const activePasscodeRef = useRef<string | null>(null);
+  const [accounts, setAccounts] = useState<BrowserAccountRecord[]>(() => readAccountRecords());
+
   const [drawerPanel, setDrawerPanel] = useState<BrowserDrawerPanel>('none');
   const [studyMenuOpen, setStudyMenuOpen] = useState(false);
   const [tabMenuTargetId, setTabMenuTargetId] = useState<string | null>(null);
-  const [contextLinkUrl, setContextLinkUrl] = useState<string | null>(null);
+  const [contextTarget, setContextTarget] = useState<BrowserContextTarget | null>(null);
+
+  // Interactive Bookmark & Group Popover
+  const [bookmarkPopover, setBookmarkPopover] = useState<{
+    id?: string;
+    title: string;
+    url: string;
+    groupId: string;
+    notes: string;
+    creatingGroup: boolean;
+    newGroupName: string;
+    newGroupColor: BookmarkGroupColor;
+  } | null>(null);
+
+  // Omnibar Quick Login Popover
+  const [quickLoginPopoverOpen, setQuickLoginPopoverOpen] = useState(false);
+  const [quickSaveDraft, setQuickSaveDraft] = useState<{
+    open: boolean;
+    username: string;
+    password: string;
+  }>({ open: false, username: '', password: '' });
 
   const [readerLoading, setReaderLoading] = useState(false);
   const [readerArticle, setReaderArticle] = useState<ActiveReaderArticle | null>(null);
@@ -255,9 +358,9 @@ export function CanvasDedicatedBrowserPane({
   // Sync optional Ad Blocker preference to native Android engine on mount/change
   useEffect(() => {
     if (isNativeAndroidBrowser) {
-      nativeBrowserSetAdBlock(adBlockEnabled);
+      nativeBrowserSetAdBlock(adBlockEnabled && shieldConfig.mode !== 'off');
     }
-  }, [adBlockEnabled, isNativeAndroidBrowser]);
+  }, [adBlockEnabled, shieldConfig.mode, isNativeAndroidBrowser]);
 
   // Persist inner tabs cleanly per Canvas browser pane
   useEffect(() => {
@@ -407,7 +510,11 @@ export function CanvasDedicatedBrowserPane({
     const unsubContextLink = subscribeNativeBrowserContextLink((ev) => {
       if (!ownedTabIdsRef.current.has(ev.tabId)) return;
       if (ev.url && isSafeHttpUrl(ev.url)) {
-        setContextLinkUrl(ev.url);
+        setContextTarget({
+          url: ev.url,
+          title: formatBrowserTabTitle('', ev.url),
+          source: 'link',
+        });
       }
     });
 
@@ -428,6 +535,106 @@ export function CanvasDedicatedBrowserPane({
     });
   }, []);
 
+  const resolveTargetPaneFromBrowserPolicy = useCallback((): 'split' | 'dock' | 'floating' => {
+    if (canvasSettings.browserLinkOpenPolicy === 'bottom-dock') return 'dock';
+    if (canvasSettings.browserLinkOpenPolicy === 'floating') return 'floating';
+    return 'split';
+  }, [canvasSettings.browserLinkOpenPolicy]);
+
+  const detectedYoutubeVideoId = useMemo(() => {
+    return extractYouTubeVideoId(effectiveUrl) || extractYouTubeVideoId(omniValue);
+  }, [effectiveUrl, omniValue]);
+
+  const isYoutubePageOrInput = useMemo(() => {
+    if (detectedYoutubeVideoId) return true;
+    const candidate = (effectiveUrl || omniValue || '').toLowerCase();
+    return candidate.includes('youtube.com') || candidate.includes('youtu.be');
+  }, [detectedYoutubeVideoId, effectiveUrl, omniValue]);
+
+  const isDrivePageOrInput = useMemo(() => {
+    return isGoogleDriveUrl(effectiveUrl) || isGoogleDriveUrl(omniValue);
+  }, [effectiveUrl, omniValue]);
+
+  const handleOpenInCanvasDrive = useCallback(
+    (overrideUrl?: string, overrideTitle?: string) => {
+      setStudyMenuOpen(false);
+      setTabMenuTargetId(null);
+      const candidate = (overrideUrl || effectiveUrl || omniValue || '').trim();
+      const safe = sanitizeExternalUrl(candidate);
+      if (!safe || !isGoogleDriveUrl(safe)) {
+        showToast('Open a Google Drive, Docs, Sheets, or Slides link first.', 'info');
+        return;
+      }
+      const rawTitle = overrideTitle || effectiveTitle;
+      const cleanTitle =
+        rawTitle && rawTitle !== 'New Tab' && rawTitle !== 'Web Browser'
+          ? formatBrowserTabTitle(rawTitle, safe)
+          : 'Google Drive';
+
+      openInCanvas({
+        kind: 'web',
+        entityId: `drive-viewer-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        title: cleanTitle,
+        url: safe,
+        subjectId: tab.subjectId,
+        topicId: tab.topicId,
+        targetPane: resolveTargetPaneFromBrowserPolicy(),
+      });
+      showToast(`Opened "${cleanTitle}" in Canvas Drive Viewer`, 'success');
+    },
+    [
+      effectiveTitle,
+      effectiveUrl,
+      omniValue,
+      openInCanvas,
+      resolveTargetPaneFromBrowserPolicy,
+      showToast,
+      tab.subjectId,
+      tab.topicId,
+    ]
+  );
+
+  const handleSendYoutubeToPlayer = useCallback(
+    (overrideUrl?: string, overrideTitle?: string) => {
+      setStudyMenuOpen(false);
+      setTabMenuTargetId(null);
+      const rawCandidate = overrideUrl || effectiveUrl || omniValue;
+      const ytId = extractYouTubeVideoId(rawCandidate);
+      const targetUrl = ytId
+        ? `https://www.youtube.com/watch?v=${ytId}`
+        : rawCandidate && (rawCandidate.includes('youtube.com') || rawCandidate.includes('youtu.be'))
+          ? rawCandidate
+          : 'https://www.youtube.com/watch?v=8mAITcNt710';
+      const resolvedId = ytId || extractYouTubeVideoId(targetUrl) || `yt-${Date.now()}`;
+      const rawTitle = overrideTitle || effectiveTitle;
+      const cleanTitle =
+        rawTitle && rawTitle !== 'New Tab' && rawTitle !== 'Web Browser'
+          ? formatBrowserTabTitle(rawTitle, targetUrl)
+          : `YouTube Lecture (${resolvedId})`;
+
+      openInCanvas({
+        kind: 'youtube',
+        entityId: `yt-browser-${resolvedId}`,
+        title: cleanTitle,
+        url: targetUrl,
+        subjectId: tab.subjectId,
+        topicId: tab.topicId,
+        targetPane: resolveTargetPaneFromBrowserPolicy(),
+      });
+      showToast(`Sent "${cleanTitle}" directly to Canvas YouTube Player`, 'success');
+    },
+    [
+      effectiveTitle,
+      effectiveUrl,
+      omniValue,
+      openInCanvas,
+      resolveTargetPaneFromBrowserPolicy,
+      showToast,
+      tab.subjectId,
+      tab.topicId,
+    ]
+  );
+
   const navigateActiveTabToInput = useCallback(
     (rawInput: string) => {
       const resolved = resolveBrowserInputToUrl(rawInput, searchEngine);
@@ -438,6 +645,14 @@ export function CanvasDedicatedBrowserPane({
       setDrawerPanel('none');
       setStudyMenuOpen(false);
       setTabMenuTargetId(null);
+
+      // Honor Browser YouTube Policy: auto-route YouTube video links directly to YouTube Player when configured
+      const autoYtId = extractYouTubeVideoId(resolved.url);
+      if (autoYtId && canvasSettings.browserYoutubePolicy === 'auto-send-to-player') {
+        handleSendYoutubeToPlayer(resolved.url, resolved.displayLabel);
+        return;
+      }
+
       setIframeFailedMap((prev) => ({ ...prev, [activeInnerTab.id]: false }));
       setPaneState((prev) =>
         navigateInnerBrowserTab(prev, activeInnerTab.id, resolved.url, resolved.displayLabel)
@@ -453,6 +668,8 @@ export function CanvasDedicatedBrowserPane({
     [
       activeInnerTab.id,
       activeNativeKey,
+      canvasSettings.browserYoutubePolicy,
+      handleSendYoutubeToPlayer,
       isNativeAndroidBrowser,
       recordHistoryVisit,
       searchEngine,
@@ -726,17 +943,98 @@ export function CanvasDedicatedBrowserPane({
   ]);
 
   const handleToggleAdBlock = useCallback(() => {
-    const next = !adBlockEnabled;
-    setAdBlockEnabled(next);
-    writeAdBlockEnabled(next);
+    const nextEnabled = !adBlockEnabled;
+    const nextMode: BrowserShieldMode = nextEnabled
+      ? shieldConfig.mode === 'off'
+        ? 'standard'
+        : shieldConfig.mode
+      : 'off';
+    const nextShield = applyShieldModePreset(shieldConfig, nextMode);
+    setAdBlockEnabled(nextEnabled);
+    writeAdBlockEnabled(nextEnabled);
+    setShieldConfig(nextShield);
+    writeShieldConfig(nextShield);
     if (isNativeAndroidBrowser) {
-      nativeBrowserSetAdBlock(next);
+      nativeBrowserSetAdBlock(nextEnabled);
     }
     showToast(
-      next ? 'Ad & tracker blocker enabled' : 'Ad & tracker blocker paused (optional)',
+      nextEnabled
+        ? `Ad & Tracker Shield enabled (${SHIELD_MODE_PRESETS[nextMode].label})`
+        : 'Ad & Tracker Shield paused',
       'info'
     );
-  }, [adBlockEnabled, isNativeAndroidBrowser, showToast]);
+  }, [adBlockEnabled, shieldConfig, isNativeAndroidBrowser, showToast]);
+
+  const handleChangeShieldMode = useCallback(
+    (mode: BrowserShieldMode) => {
+      const next = applyShieldModePreset(shieldConfig, mode);
+      const enabled = mode !== 'off';
+      setShieldConfig(next);
+      writeShieldConfig(next);
+      setAdBlockEnabled(enabled);
+      writeAdBlockEnabled(enabled);
+      if (isNativeAndroidBrowser) {
+        nativeBrowserSetAdBlock(enabled);
+      }
+      showToast(`Shield mode: ${SHIELD_MODE_PRESETS[mode].label}`, 'info');
+    },
+    [shieldConfig, isNativeAndroidBrowser, showToast]
+  );
+
+  const handleToggleShieldCategory = useCallback(
+    (category: keyof BrowserShieldCategories) => {
+      const nextCats: BrowserShieldCategories = {
+        ...shieldConfig.categories,
+        [category]: !shieldConfig.categories[category],
+      };
+      const anyOn = Object.values(nextCats).some(Boolean);
+      const next: BrowserShieldConfig = {
+        ...shieldConfig,
+        mode: anyOn ? (shieldConfig.mode === 'off' ? 'standard' : shieldConfig.mode) : 'off',
+        categories: nextCats,
+      };
+      setShieldConfig(next);
+      writeShieldConfig(next);
+      setAdBlockEnabled(anyOn);
+      writeAdBlockEnabled(anyOn);
+      if (isNativeAndroidBrowser) nativeBrowserSetAdBlock(anyOn);
+    },
+    [shieldConfig, isNativeAndroidBrowser]
+  );
+
+  const handleToggleShieldAllowlistHost = useCallback(
+    (hostOrUrl: string) => {
+      const next = toggleShieldHostAllowlist(shieldConfig, hostOrUrl);
+      setShieldConfig(next);
+      writeShieldConfig(next);
+      const host = extractDomainHost(hostOrUrl);
+      const isNowAllowed = next.allowlistedHosts.includes(host);
+      showToast(
+        isNowAllowed ? `Shield paused on ${host}` : `Shield active again on ${host}`,
+        'info'
+      );
+    },
+    [shieldConfig, showToast]
+  );
+
+  const handleAddShieldCustomBlockHost = useCallback(
+    (hostOrUrl: string) => {
+      const next = addShieldCustomBlockedHost(shieldConfig, hostOrUrl);
+      setShieldConfig(next);
+      writeShieldConfig(next);
+      showToast(`Added ${extractDomainHost(hostOrUrl)} to custom blocklist`, 'success');
+    },
+    [shieldConfig, showToast]
+  );
+
+  const handleRemoveShieldCustomBlockHost = useCallback(
+    (host: string) => {
+      const next = removeShieldCustomBlockedHost(shieldConfig, host);
+      setShieldConfig(next);
+      writeShieldConfig(next);
+    },
+    [shieldConfig]
+  );
 
   const handleAdjustZoom = useCallback(
     (delta: number) => {
@@ -1010,25 +1308,213 @@ export function CanvasDedicatedBrowserPane({
     showToast,
   ]);
 
-  const isBookmarked = useMemo(() => {
-    if (!effectiveUrl || isHomePage) return false;
-    const norm = effectiveUrl.replace(/\/+$/, '');
-    return bookmarks.some((b) => b.url.replace(/\/+$/, '') === norm);
+  const existingBookmarkForCurrent = useMemo(() => {
+    if (!effectiveUrl || isHomePage) return undefined;
+    const norm = normalizeUrlKey(effectiveUrl);
+    return bookmarks.find((b) => normalizeUrlKey(b.url) === norm);
   }, [bookmarks, effectiveUrl, isHomePage]);
+
+  const isBookmarked = Boolean(existingBookmarkForCurrent);
+
+  const openBookmarkPopoverFor = useCallback(
+    (targetUrl: string, targetTitle?: string) => {
+      const norm = normalizeUrlKey(targetUrl);
+      const existing = bookmarks.find((b) => normalizeUrlKey(b.url) === norm);
+      setQuickLoginPopoverOpen(false);
+      setStudyMenuOpen(false);
+      setTabMenuTargetId(null);
+      setBookmarkPopover({
+        id: existing?.id,
+        title: existing?.title || formatBrowserTabTitle(targetTitle || '', targetUrl),
+        url: existing?.url || targetUrl,
+        groupId: existing?.groupId || '',
+        notes: existing?.notes || '',
+        creatingGroup: false,
+        newGroupName: '',
+        newGroupColor: 'indigo',
+      });
+    },
+    [bookmarks]
+  );
 
   const handleToggleBookmark = useCallback(() => {
     if (!effectiveUrl || isHomePage) {
       showToast('Open a webpage first to bookmark it.', 'info');
       return;
     }
-    const res = toggleBrowserBookmarkList(bookmarks, {
-      url: effectiveUrl,
-      title: effectiveTitle,
-    });
-    setBookmarks(res.bookmarks);
-    writeBrowserBookmarks(res.bookmarks);
-    showToast(res.added ? 'Page bookmarked' : 'Bookmark removed', 'success');
-  }, [bookmarks, effectiveTitle, effectiveUrl, isHomePage, showToast]);
+    if (bookmarkPopover) {
+      setBookmarkPopover(null);
+      return;
+    }
+    openBookmarkPopoverFor(effectiveUrl, effectiveTitle);
+  }, [bookmarkPopover, effectiveTitle, effectiveUrl, isHomePage, openBookmarkPopoverFor, showToast]);
+
+  const handleUpsertBookmark = useCallback(
+    (entry: { id?: string; url: string; title: string; groupId?: string; notes?: string }) => {
+      setBookmarks((prev) => {
+        const next = upsertBookmarkWithGroup(prev, entry);
+        writeBrowserBookmarks(next);
+        return next;
+      });
+      showToast('Bookmark saved', 'success');
+    },
+    [showToast]
+  );
+
+  const handleCreateBookmarkGroup = useCallback(
+    (name: string, color: BookmarkGroupColor): BrowserBookmarkGroup | null => {
+      const res = createBookmarkGroup(bookmarkGroups, name, color);
+      if (!res.created) return null;
+      setBookmarkGroups(res.groups);
+      writeBookmarkGroups(res.groups);
+      showToast(`Created bookmark group "${res.created.name}"`, 'success');
+      return res.created;
+    },
+    [bookmarkGroups, showToast]
+  );
+
+  const handleUpdateBookmarkGroup = useCallback(
+    (groupId: string, patch: { name?: string; color?: BookmarkGroupColor }) => {
+      setBookmarkGroups((prev) => {
+        const next = updateBookmarkGroup(prev, groupId, patch);
+        writeBookmarkGroups(next);
+        return next;
+      });
+      showToast('Bookmark group updated', 'success');
+    },
+    [showToast]
+  );
+
+  const handleDeleteBookmarkGroup = useCallback(
+    (groupId: string, deleteContained: boolean) => {
+      const res = deleteBookmarkGroup(bookmarkGroups, bookmarks, groupId, deleteContained);
+      setBookmarkGroups(res.groups);
+      writeBookmarkGroups(res.groups);
+      setBookmarks(res.bookmarks);
+      writeBrowserBookmarks(res.bookmarks);
+      showToast('Bookmark group removed', 'info');
+    },
+    [bookmarkGroups, bookmarks, showToast]
+  );
+
+  const handleBatchMoveBookmarks = useCallback(
+    (bookmarkIds: string[], groupId?: string) => {
+      setBookmarks((prev) => {
+        const next = batchMoveBookmarksToGroup(prev, bookmarkIds, groupId);
+        writeBrowserBookmarks(next);
+        return next;
+      });
+      showToast(`Moved ${bookmarkIds.length} bookmark${bookmarkIds.length === 1 ? '' : 's'}`, 'success');
+    },
+    [showToast]
+  );
+
+  const handleBatchDeleteBookmarks = useCallback(
+    (bookmarkIds: string[]) => {
+      setBookmarks((prev) => {
+        const next = batchDeleteBookmarks(prev, bookmarkIds);
+        writeBrowserBookmarks(next);
+        return next;
+      });
+      showToast(`Deleted ${bookmarkIds.length} bookmark${bookmarkIds.length === 1 ? '' : 's'}`, 'info');
+    },
+    [showToast]
+  );
+
+  const handleBatchOpenBookmarksInTabs = useCallback(
+    (items: BrowserBookmark[]) => {
+      if (items.length === 0) return;
+      setDrawerPanel('none');
+      setPaneState((prev) => {
+        let next = prev;
+        for (const bm of items.slice(0, 8)) {
+          next = addInnerBrowserTab(next, bm.url, bm.title);
+        }
+        return next;
+      });
+      showToast(`Opened ${Math.min(items.length, 8)} bookmarks in tabs`, 'success');
+    },
+    [showToast]
+  );
+
+  const handleBatchOpenBookmarksInSplit = useCallback(
+    (items: BrowserBookmark[]) => {
+      if (items.length === 0) return;
+      setDrawerPanel('none');
+      const first = items[0];
+      openInCanvas({
+        kind: 'web',
+        entityId: `browser-bm-split-${Date.now()}`,
+        title: first.title,
+        url: first.url,
+        subjectId: tab.subjectId,
+        topicId: tab.topicId,
+        targetPane: 'split',
+      });
+      showToast(`Opened "${first.title}" in Split Window`, 'success');
+    },
+    [openInCanvas, showToast, tab.subjectId, tab.topicId]
+  );
+
+  const handleBatchClipBookmarksToNote = useCallback(
+    (items: BrowserBookmark[]) => {
+      if (items.length === 0) return;
+      const listHtml = `<ul>${items
+        .map(
+          (b) =>
+            `<li><a href="${escapeHtml(b.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(
+              b.title
+            )}</a></li>`
+        )
+        .join('')}</ul>`;
+      const openNoteTab = canvasWorkspace.tabs.find((t) => t.kind === 'note' && t.entityId);
+      const targetNote = openNoteTab ? notes.find((n) => n.id === openNoteTab.entityId) : null;
+      if (targetNote) {
+        updateNote(targetNote.id, {
+          contentHtml: `${targetNote.contentHtml || ''}${listHtml}`,
+        });
+        showToast(`Clipped ${items.length} bookmarks to "${targetNote.title}"`, 'success');
+        return;
+      }
+      const created = createNote({
+        title: `Bookmarked Links (${items.length})`,
+        contentHtml: `<h2>Saved Bookmarks</h2>${listHtml}`,
+        subjectId: tab.subjectId,
+        topicId: tab.topicId,
+      });
+      openInCanvas({
+        kind: 'note',
+        entityId: created.id,
+        title: created.title,
+        subjectId: created.subjectId,
+        topicId: created.topicId,
+        targetPane: 'split',
+      });
+      showToast(`Created note with ${items.length} bookmarks`, 'success');
+    },
+    [canvasWorkspace.tabs, createNote, notes, openInCanvas, showToast, tab.subjectId, tab.topicId, updateNote]
+  );
+
+  const handleBatchExportBookmarks = useCallback(
+    (bookmarkIds: string[]) => {
+      const json = exportBookmarksPayload(bookmarks, bookmarkGroups, bookmarkIds);
+      try {
+        const blob = new Blob([json], { type: 'application/json' });
+        const blobUrl = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = blobUrl;
+        a.download = `beliver-bookmarks-${new Date().toISOString().slice(0, 10)}.json`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        window.setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
+        showToast(`Exported ${bookmarkIds.length} bookmarks to JSON`, 'success');
+      } catch {
+        showToast('Could not export bookmarks file', 'error');
+      }
+    },
+    [bookmarkGroups, bookmarks, showToast]
+  );
 
   const handleRemoveBookmark = useCallback(
     (url: string) => {
@@ -1037,6 +1523,284 @@ export function CanvasDedicatedBrowserPane({
       writeBrowserBookmarks(res.bookmarks);
     },
     [bookmarks]
+  );
+
+  // Password Manager & Account Manager Handlers
+  const persistPasswords = useCallback(
+    async (nextEntries: BrowserSavedPassword[], nextStoragePatch?: Partial<PasswordVaultStorageState>) => {
+      setUnlockedPasswords(nextEntries);
+      const base: PasswordVaultStorageState = {
+        ...vaultStorage,
+        ...nextStoragePatch,
+      };
+      if (activePasscodeRef.current && base.encryptedBlob) {
+        try {
+          const encryptedBlob = await encryptPasswordEntries(nextEntries, activePasscodeRef.current);
+          const nextState: PasswordVaultStorageState = {
+            ...base,
+            locked: true,
+            encryptedBlob,
+            entries: [],
+          };
+          setVaultStorage(nextState);
+          writePasswordVaultStorage(nextState);
+          return;
+        } catch {
+          // fall back to unlocked storage if subtle crypto unavailable
+        }
+      }
+      const nextState: PasswordVaultStorageState = {
+        ...base,
+        locked: false,
+        entries: nextEntries,
+      };
+      setVaultStorage(nextState);
+      writePasswordVaultStorage(nextState);
+    },
+    [vaultStorage]
+  );
+
+  const handleSavePasswordEntry = useCallback(
+    (draft: {
+      id?: string;
+      siteName: string;
+      url: string;
+      username: string;
+      password: string;
+      category: PasswordEntryCategory;
+      linkedAccountId?: string;
+      notes?: string;
+    }) => {
+      const next = upsertPasswordEntry(unlockedPasswords, draft);
+      void persistPasswords(next);
+      showToast(`Saved login for ${draft.siteName || extractDomainHost(draft.url)}`, 'success');
+    },
+    [persistPasswords, showToast, unlockedPasswords]
+  );
+
+  const handleDeletePasswordEntry = useCallback(
+    (id: string) => {
+      const next = deletePasswordEntry(unlockedPasswords, id);
+      void persistPasswords(next);
+      showToast('Saved password deleted', 'info');
+    },
+    [persistPasswords, showToast, unlockedPasswords]
+  );
+
+  const handleCopySecret = useCallback(
+    (value: string, label: string) => {
+      if (!value) return;
+      void navigator.clipboard
+        ?.writeText(value)
+        .then(() => showToast(`${label} copied to clipboard`, 'success'))
+        .catch(() => showToast(`Could not copy ${label.toLowerCase()}`, 'error'));
+    },
+    [showToast]
+  );
+
+  const handleQuickLoginPassword = useCallback(
+    (entry: BrowserSavedPassword) => {
+      const next = markPasswordUsed(unlockedPasswords, entry.id);
+      void persistPasswords(next);
+      setQuickLoginPopoverOpen(false);
+      if (entry.url && isSafeHttpUrl(entry.url) && extractDomainHost(effectiveUrl) !== entry.domain) {
+        navigateActiveTabToInput(entry.url);
+      } else {
+        setDrawerPanel('none');
+      }
+      void navigator.clipboard
+        ?.writeText(entry.password)
+        .then(() => {
+          showToast(
+            `Quick Login ready for ${entry.siteName} — password copied (user: ${entry.username})`,
+            'success'
+          );
+        })
+        .catch(() => {
+          showToast(`Quick Login opened ${entry.siteName} (${entry.username})`, 'info');
+        });
+    },
+    [effectiveUrl, navigateActiveTabToInput, persistPasswords, showToast, unlockedPasswords]
+  );
+
+  const handleSetVaultPasscode = useCallback(
+    async (passcode: string): Promise<boolean> => {
+      try {
+        const encryptedBlob = await encryptPasswordEntries(unlockedPasswords, passcode);
+        activePasscodeRef.current = passcode;
+        const nextState: PasswordVaultStorageState = {
+          ...vaultStorage,
+          locked: true,
+          encryptedBlob,
+          entries: [],
+        };
+        setVaultStorage(nextState);
+        writePasswordVaultStorage(nextState);
+        showToast('Master Passcode enabled (AES-GCM encrypted)', 'success');
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    [showToast, unlockedPasswords, vaultStorage]
+  );
+
+  const handleLockPasswordVault = useCallback(async () => {
+    if (activePasscodeRef.current) {
+      try {
+        const encryptedBlob = await encryptPasswordEntries(
+          unlockedPasswords,
+          activePasscodeRef.current
+        );
+        const nextState: PasswordVaultStorageState = {
+          ...vaultStorage,
+          locked: true,
+          encryptedBlob,
+          entries: [],
+        };
+        setVaultStorage(nextState);
+        writePasswordVaultStorage(nextState);
+      } catch {
+        // keep previous encrypted blob
+      }
+    }
+    activePasscodeRef.current = null;
+    setUnlockedPasswords([]);
+    showToast('Password Vault locked', 'info');
+  }, [showToast, unlockedPasswords, vaultStorage]);
+
+  const handleUnlockPasswordVault = useCallback(
+    async (passcode: string): Promise<boolean> => {
+      if (!vaultStorage.encryptedBlob) return false;
+      try {
+        const entries = await decryptPasswordEntries(vaultStorage.encryptedBlob, passcode);
+        activePasscodeRef.current = passcode;
+        setUnlockedPasswords(entries);
+        showToast('Password Vault unlocked', 'success');
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    [showToast, vaultStorage.encryptedBlob]
+  );
+
+  const handleRemoveVaultPasscode = useCallback(() => {
+    activePasscodeRef.current = null;
+    const nextState: PasswordVaultStorageState = {
+      ...vaultStorage,
+      locked: false,
+      encryptedBlob: undefined,
+      entries: unlockedPasswords,
+    };
+    setVaultStorage(nextState);
+    writePasswordVaultStorage(nextState);
+    showToast('Master Passcode removed', 'info');
+  }, [showToast, unlockedPasswords, vaultStorage]);
+
+  const handleToggleAskToSavePasswords = useCallback(() => {
+    void persistPasswords(unlockedPasswords, { askToSave: !vaultStorage.askToSave });
+  }, [persistPasswords, unlockedPasswords, vaultStorage.askToSave]);
+
+  const handleRemoveNeverSaveDomain = useCallback(
+    (domain: string) => {
+      void persistPasswords(unlockedPasswords, {
+        neverSaveDomains: vaultStorage.neverSaveDomains.filter((d) => d !== domain),
+      });
+    },
+    [persistPasswords, unlockedPasswords, vaultStorage.neverSaveDomains]
+  );
+
+  const handleSaveAccountRecord = useCallback(
+    (draft: {
+      id?: string;
+      provider: AccountProviderId;
+      customProviderName?: string;
+      displayName: string;
+      emailOrHandle: string;
+      roleLabel?: string;
+      status: AccountStatus;
+      twoFactorEnabled: boolean;
+      portalUrl?: string;
+      recoveryHint?: string;
+      notes?: string;
+    }) => {
+      setAccounts((prev) => {
+        const next = upsertAccountRecord(prev, draft);
+        writeAccountRecords(next);
+        return next;
+      });
+      showToast(`Saved account "${draft.displayName}"`, 'success');
+    },
+    [showToast]
+  );
+
+  const handleDeleteAccountRecord = useCallback(
+    (id: string) => {
+      setAccounts((prev) => {
+        const next = deleteAccountRecord(prev, id);
+        writeAccountRecords(next);
+        return next;
+      });
+      showToast('Account removed', 'info');
+    },
+    [showToast]
+  );
+
+  const handleToggleAccountStatus = useCallback((id: string) => {
+    setAccounts((prev) => {
+      const next = prev.map((a) =>
+        a.id === id
+          ? {
+              ...a,
+              status: (a.status === 'active' ? 'signed-out' : 'active') as AccountStatus,
+              updatedAt: Date.now(),
+            }
+          : a
+      );
+      writeAccountRecords(next);
+      return next;
+    });
+  }, []);
+
+  const handleAddConnectedSite = useCallback(
+    (accountId: string, site: { siteName?: string; url: string; authMethod: AccountAuthMethod }) => {
+      setAccounts((prev) => {
+        const next = addConnectedSiteToAccount(prev, accountId, site);
+        writeAccountRecords(next);
+        return next;
+      });
+      showToast('Connected website added to account', 'success');
+    },
+    [showToast]
+  );
+
+  const handleRemoveConnectedSite = useCallback((accountId: string, siteId: string) => {
+    setAccounts((prev) => {
+      const next = removeConnectedSiteFromAccount(prev, accountId, siteId);
+      writeAccountRecords(next);
+      return next;
+    });
+  }, []);
+
+  const isVaultCurrentlyLocked = Boolean(
+    vaultStorage.locked && vaultStorage.encryptedBlob && !activePasscodeRef.current
+  );
+  const hasVaultPasscode = Boolean(vaultStorage.encryptedBlob);
+
+  const matchingPasswordsForSite = useMemo(() => {
+    if (isHomePage || !effectiveUrl || isVaultCurrentlyLocked) return [];
+    return matchPasswordsForUrl(unlockedPasswords, effectiveUrl);
+  }, [effectiveUrl, isHomePage, isVaultCurrentlyLocked, unlockedPasswords]);
+
+  const matchingAccountsForSite = useMemo(() => {
+    if (isHomePage || !effectiveUrl) return [];
+    return matchAccountsForUrl(accounts, effectiveUrl);
+  }, [accounts, effectiveUrl, isHomePage]);
+
+  const shieldEffectiveForCurrentSite = useMemo(
+    () => isShieldEffectiveForSite(shieldConfig, isHomePage ? '' : effectiveUrl),
+    [shieldConfig, isHomePage, effectiveUrl]
   );
 
   const handleDeleteHistoryItem = useCallback((id: string) => {
@@ -1100,7 +1864,10 @@ export function CanvasDedicatedBrowserPane({
     const safeHref = escapeHtml(effectiveUrl);
     const safeLabel = escapeHtml(cleanTitle);
     const clipHtml = `<p><a href="${safeHref}" target="_blank" rel="noopener noreferrer">${safeLabel}</a></p>`;
-    const openNoteTab = canvasWorkspace.tabs.find((t) => t.kind === 'note' && t.entityId);
+    const openNoteTab =
+      canvasSettings.browserClipConnectionPolicy === 'auto-append-companion-note'
+        ? canvasWorkspace.tabs.find((t) => t.kind === 'note' && t.entityId)
+        : undefined;
     const targetNote = openNoteTab ? notes.find((n) => n.id === openNoteTab.entityId) : null;
     if (targetNote) {
       updateNote(targetNote.id, {
@@ -1121,10 +1888,11 @@ export function CanvasDedicatedBrowserPane({
       title: created.title,
       subjectId: created.subjectId,
       topicId: created.topicId,
-      targetPane: 'split',
+      targetPane: resolveTargetPaneFromBrowserPolicy(),
     });
     showToast('Clipped link to a new Canvas Note', 'success');
   }, [
+    canvasSettings.browserClipConnectionPolicy,
     createNote,
     canvasWorkspace.tabs,
     effectiveTitle,
@@ -1132,6 +1900,7 @@ export function CanvasDedicatedBrowserPane({
     isHomePage,
     notes,
     openInCanvas,
+    resolveTargetPaneFromBrowserPolicy,
     showToast,
     tab.subjectId,
     tab.topicId,
@@ -1146,11 +1915,154 @@ export function CanvasDedicatedBrowserPane({
         entityId: `download-${rec.id}`,
         title: rec.filename,
         url: rec.url,
-        targetPane: 'split',
+        targetPane: resolveTargetPaneFromBrowserPolicy(),
       });
       showToast(`Opened ${rec.filename} in Canvas Study`, 'success');
     },
-    [openInCanvas, showToast]
+    [openInCanvas, resolveTargetPaneFromBrowserPolicy, showToast]
+  );
+
+  const handleSendDownloadToLibrary = useCallback(
+    (rec: BrowserDownloadRecord) => {
+      if (rec.savedToLibrary) {
+        showToast(`"${rec.filename}" is already in Application Library`, 'info');
+        return;
+      }
+      const info = classifyBrowserDownload(rec);
+      const created = addResource({
+        title: rec.filename,
+        kind: info.libraryKind,
+        url: rec.url,
+        mimeType: rec.mimeType || undefined,
+        fileSizeBytes: rec.sizeBytes,
+        subjectId: tab.subjectId || '',
+        topicId: tab.topicId || '',
+        tags: ['browser-download', info.extension],
+        pinned: false,
+      });
+      setDownloads((prev) => {
+        const next = prev.map((d) =>
+          d.id === rec.id ? { ...d, savedToLibrary: true, libraryResourceId: created.id } : d
+        );
+        writeBrowserDownloads(next);
+        return next;
+      });
+      showToast(`Sent "${rec.filename}" to Application Library`, 'success');
+    },
+    [addResource, showToast, tab.subjectId, tab.topicId]
+  );
+
+  const handleSendAllDownloadsToLibrary = useCallback(() => {
+    const unsaved = downloads.filter((d) => !d.savedToLibrary);
+    if (unsaved.length === 0) return;
+    const idMap = new Map<string, string>();
+    for (const rec of unsaved) {
+      const info = classifyBrowserDownload(rec);
+      const created = addResource({
+        title: rec.filename,
+        kind: info.libraryKind,
+        url: rec.url,
+        mimeType: rec.mimeType || undefined,
+        fileSizeBytes: rec.sizeBytes,
+        subjectId: tab.subjectId || '',
+        topicId: tab.topicId || '',
+        tags: ['browser-download', info.extension],
+        pinned: false,
+      });
+      idMap.set(rec.id, created.id);
+    }
+    setDownloads((prev) => {
+      const next = prev.map((d) =>
+        idMap.has(d.id) ? { ...d, savedToLibrary: true, libraryResourceId: idMap.get(d.id) } : d
+      );
+      writeBrowserDownloads(next);
+      return next;
+    });
+    showToast(`Sent ${unsaved.length} files to Application Library`, 'success');
+  }, [addResource, downloads, showToast, tab.subjectId, tab.topicId]);
+
+  const handleSaveDownloadToDevice = useCallback(
+    async (rec: BrowserDownloadRecord) => {
+      if (!rec.url || !isSafeHttpUrl(rec.url)) return;
+      const info = classifyBrowserDownload(rec);
+      const targetLabel = info.deviceTarget === 'gallery' ? 'Gallery' : 'Files app';
+      if (isNativeAndroidBrowser) {
+        void openInExternalAndroidBrowser(rec.url);
+      } else {
+        try {
+          const a = document.createElement('a');
+          a.href = rec.url;
+          a.download = rec.filename || `download.${info.extension}`;
+          a.target = '_blank';
+          a.rel = 'noopener noreferrer';
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+        } catch {
+          // fallback ignored
+        }
+      }
+      setDownloads((prev) => {
+        const next = prev.map((d) =>
+          d.id === rec.id
+            ? { ...d, deviceSavedTarget: info.deviceTarget, deviceSavedAt: Date.now() }
+            : d
+        );
+        writeBrowserDownloads(next);
+        return next;
+      });
+      showToast(`Saving "${rec.filename}" to device ${targetLabel}`, 'success');
+    },
+    [isNativeAndroidBrowser, showToast]
+  );
+
+  const handleOpenBackgroundInnerTab = useCallback(
+    (rawUrl: string, title?: string) => {
+      if (!rawUrl || !isSafeHttpUrl(rawUrl)) return;
+      setPaneState((prev) => {
+        const prevActive = prev.activeTabId;
+        const added = addInnerBrowserTab(prev, rawUrl, title);
+        return { ...added, activeTabId: prevActive };
+      });
+      recordHistoryVisit(rawUrl, title);
+      showToast('Opened link in background tab', 'info');
+    },
+    [recordHistoryVisit, showToast]
+  );
+
+  const handleClipSpecificLinkToNote = useCallback(
+    (url: string, title?: string) => {
+      if (!url || !isSafeHttpUrl(url)) return;
+      const cleanTitle = formatBrowserTabTitle(title || '', url);
+      const clipHtml = `<p><a href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(
+        cleanTitle
+      )}</a></p>`;
+      const openNoteTab = canvasWorkspace.tabs.find((t) => t.kind === 'note' && t.entityId);
+      const targetNote = openNoteTab ? notes.find((n) => n.id === openNoteTab.entityId) : null;
+      if (targetNote) {
+        updateNote(targetNote.id, {
+          contentHtml: `${targetNote.contentHtml || ''}${clipHtml}`,
+        });
+        showToast(`Clipped link to "${targetNote.title}"`, 'success');
+        return;
+      }
+      const created = createNote({
+        title: `Web Clip: ${cleanTitle}`,
+        contentHtml: `<h2>${escapeHtml(cleanTitle)}</h2>${clipHtml}`,
+        subjectId: tab.subjectId,
+        topicId: tab.topicId,
+      });
+      openInCanvas({
+        kind: 'note',
+        entityId: created.id,
+        title: created.title,
+        subjectId: created.subjectId,
+        topicId: created.topicId,
+        targetPane: 'split',
+      });
+      showToast('Clipped link to new note', 'success');
+    },
+    [canvasWorkspace.tabs, createNote, notes, openInCanvas, showToast, tab.subjectId, tab.topicId, updateNote]
   );
 
   const handleSaveCurrentTabGroup = useCallback(
@@ -1277,7 +2189,7 @@ export function CanvasDedicatedBrowserPane({
 
   useEffect(() => {
     notifyWebDriveSlotsLayoutMoved();
-  }, [findOpen, paneState.tabs.length, contextLinkUrl]);
+  }, [findOpen, paneState.tabs.length, contextTarget]);
 
   const isSecureUrl = !isHomePage && effectiveUrl.startsWith('https://');
   const zoomPercent = Math.round(activeInnerTab.zoom * 100);
@@ -1551,8 +2463,41 @@ export function CanvasDedicatedBrowserPane({
             e.preventDefault();
             navigateActiveTabToInput(omniValue);
           }}
-          className="flex-1 min-w-0 flex items-center gap-1.5 px-2.5 py-1 rounded-xl border border-[var(--theme-border-strong)] bg-[var(--theme-bg-elevated)] focus-within:border-[var(--theme-accent)] transition-colors"
+          onContextMenu={(e) => {
+            if (isHomePage || !effectiveUrl) return;
+            e.preventDefault();
+            setContextTarget({ url: effectiveUrl, title: effectiveTitle, source: 'page' });
+          }}
+          className="flex-1 min-w-0 flex items-center gap-1 px-2 py-1 rounded-xl border border-[var(--theme-border-strong)] bg-[var(--theme-bg-elevated)] focus-within:border-[var(--theme-accent)] transition-colors"
         >
+          {/* Shield Quick Status Button */}
+          <button
+            type="button"
+            data-testid={`browser-omni-shield-btn-${tab.id}`}
+            onClick={() => {
+              setBookmarkPopover(null);
+              setQuickLoginPopoverOpen(false);
+              setDrawerPanel((prev) => (prev === 'shield' ? 'none' : 'shield'));
+            }}
+            title={`Ad & Tracker Shield: ${
+              shieldEffectiveForCurrentSite
+                ? SHIELD_MODE_PRESETS[shieldConfig.mode].label
+                : 'Paused'
+            }`}
+            aria-label="Open Ad and Tracker Shield"
+            className={`p-1 rounded-md cursor-pointer shrink-0 ${
+              shieldEffectiveForCurrentSite
+                ? 'text-emerald-500 hover:bg-emerald-500/10'
+                : 'text-[var(--theme-text-muted)] hover:bg-[var(--theme-bg-surface)]'
+            }`}
+          >
+            {shieldEffectiveForCurrentSite ? (
+              <Shield className="w-3.5 h-3.5" />
+            ) : (
+              <ShieldOff className="w-3.5 h-3.5" />
+            )}
+          </button>
+
           {isSecureUrl ? (
             <Lock className="w-3 h-3 text-emerald-500 shrink-0" aria-label="HTTPS secure" />
           ) : (
@@ -1591,6 +2536,37 @@ export function CanvasDedicatedBrowserPane({
             </button>
           )}
 
+          {/* Quick Login & Password Key Trigger */}
+          {!isHomePage && (
+            <button
+              type="button"
+              data-testid={`browser-quick-login-btn-${tab.id}`}
+              onClick={() => {
+                setBookmarkPopover(null);
+                setStudyMenuOpen(false);
+                setQuickLoginPopoverOpen((v) => !v);
+              }}
+              title={
+                matchingPasswordsForSite.length > 0
+                  ? `${matchingPasswordsForSite.length} saved login(s) ready for Quick Login`
+                  : 'Quick Login & Save Password'
+              }
+              aria-label="Quick Login and Password Manager"
+              className={`inline-flex items-center gap-0.5 px-1 py-0.5 rounded-md cursor-pointer shrink-0 ${
+                matchingPasswordsForSite.length > 0 || quickLoginPopoverOpen
+                  ? 'bg-indigo-500/15 text-indigo-600 dark:text-indigo-300'
+                  : 'text-[var(--theme-text-muted)] hover:text-indigo-500'
+              }`}
+            >
+              <KeyRound className="w-3.5 h-3.5" />
+              {matchingPasswordsForSite.length > 0 && (
+                <span className="text-[10px] font-mono font-bold">
+                  {matchingPasswordsForSite.length}
+                </span>
+              )}
+            </button>
+          )}
+
           {!isHomePage && (
             <button
               type="button"
@@ -1612,12 +2588,12 @@ export function CanvasDedicatedBrowserPane({
             type="button"
             onClick={handleToggleBookmark}
             disabled={isHomePage}
-            title={isBookmarked ? 'Remove bookmark' : 'Bookmark this page'}
-            aria-label={isBookmarked ? 'Remove bookmark' : 'Bookmark this page'}
+            title={isBookmarked ? 'Edit bookmark & group' : 'Bookmark page to group'}
+            aria-label={isBookmarked ? 'Edit bookmark and group' : 'Bookmark page to group'}
             data-testid={`browser-bookmark-star-${tab.id}`}
             className={`p-1 rounded-md cursor-pointer disabled:opacity-35 shrink-0 ${
-              isBookmarked
-                ? 'text-amber-500'
+              isBookmarked || bookmarkPopover
+                ? 'text-amber-500 bg-amber-500/10'
                 : 'text-[var(--theme-text-muted)] hover:text-amber-500'
             }`}
           >
@@ -1625,17 +2601,48 @@ export function CanvasDedicatedBrowserPane({
           </button>
         </form>
 
-        {/* Only 2 Clean Right-Side Buttons: Study Actions + Browser Menu & Settings */}
+        {/* Right-Side Action Buttons: YouTube Player Share / Open in Canvas Drive / Study / Menu */}
         <div className="flex items-center gap-1 shrink-0">
+          {isYoutubePageOrInput && (
+            <button
+              type="button"
+              onClick={() => handleSendYoutubeToPlayer()}
+              data-testid="browser-send-to-youtube-player-btn"
+              title="Send YouTube video link from Browser directly to Canvas YouTube Player"
+              aria-label="Send YouTube link to YouTube Player"
+              className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg border border-rose-500/40 bg-rose-500/15 hover:bg-rose-500 text-rose-500 hover:text-white text-[11px] font-bold cursor-pointer transition-colors"
+            >
+              <Youtube className="w-3.5 h-3.5 shrink-0" />
+              <Share2 className="w-3 h-3 shrink-0" />
+              <span className="hidden md:inline">To Player</span>
+            </button>
+          )}
+
+          {isDrivePageOrInput && (
+            <button
+              type="button"
+              onClick={() => handleOpenInCanvasDrive()}
+              data-testid="browser-open-in-canvas-drive-btn"
+              title="Open this Google Drive / Docs file in Dedicated Canvas Drive Viewer"
+              aria-label="Open in Canvas Drive"
+              className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg border border-sky-500/40 bg-sky-500/15 hover:bg-sky-600 text-sky-600 dark:text-sky-300 hover:text-white text-[11px] font-bold cursor-pointer transition-colors"
+            >
+              <HardDrive className="w-3.5 h-3.5 shrink-0" />
+              <span className="hidden md:inline">Canvas Drive</span>
+            </button>
+          )}
+
           <button
             type="button"
             onClick={() => {
               setTabMenuTargetId(null);
+              setBookmarkPopover(null);
+              setQuickLoginPopoverOpen(false);
               if (drawerPanel !== 'none') setDrawerPanel('none');
               setStudyMenuOpen((v) => !v);
             }}
             data-testid={`browser-study-menu-btn-${tab.id}`}
-            title="Study Tools (Reader, Save Offline, Notes, Study Studio)"
+            title="Study Tools (YouTube Player Share, Canvas Drive, Reader, Offline, Notes)"
             aria-label="Browser study tools"
             className={`inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-[11px] font-semibold cursor-pointer transition-colors ${
               studyMenuOpen
@@ -1652,6 +2659,8 @@ export function CanvasDedicatedBrowserPane({
             onClick={() => {
               setStudyMenuOpen(false);
               setTabMenuTargetId(null);
+              setBookmarkPopover(null);
+              setQuickLoginPopoverOpen(false);
               setDrawerPanel((prev) => (prev === 'menu' ? 'none' : 'menu'));
             }}
             data-testid={`browser-menu-btn-${tab.id}`}
@@ -1667,6 +2676,357 @@ export function CanvasDedicatedBrowserPane({
           </button>
         </div>
       </div>
+
+      {/* Interactive Save / Edit Bookmark & Create Group Inline Popover */}
+      {bookmarkPopover && (
+        <div
+          data-testid={`browser-bookmark-popover-${tab.id}`}
+          className="px-3 py-3 border-b border-amber-500/35 bg-[var(--theme-bg-elevated)] shadow-md z-30 shrink-0"
+        >
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              let chosenGroupId = bookmarkPopover.groupId;
+              if (bookmarkPopover.creatingGroup && bookmarkPopover.newGroupName.trim()) {
+                const created = handleCreateBookmarkGroup(
+                  bookmarkPopover.newGroupName.trim(),
+                  bookmarkPopover.newGroupColor
+                );
+                if (created) chosenGroupId = created.id;
+              }
+              handleUpsertBookmark({
+                id: bookmarkPopover.id,
+                title: bookmarkPopover.title.trim() || extractDomainHost(bookmarkPopover.url),
+                url: bookmarkPopover.url.trim(),
+                groupId: chosenGroupId || undefined,
+                notes: bookmarkPopover.notes,
+              });
+              setBookmarkPopover(null);
+            }}
+            className="max-w-xl mx-auto space-y-2.5"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-bold inline-flex items-center gap-1.5 text-amber-600 dark:text-amber-400">
+                <Star className="w-3.5 h-3.5 fill-current" />
+                {bookmarkPopover.id ? 'Edit Bookmark & Group' : 'Save Bookmark to Group'}
+              </span>
+              <button
+                type="button"
+                onClick={() => setBookmarkPopover(null)}
+                aria-label="Close bookmark editor"
+                className="p-1 text-[var(--theme-text-muted)] cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              <input
+                type="text"
+                data-testid={`bm-popover-title-${tab.id}`}
+                value={bookmarkPopover.title}
+                onChange={(e) =>
+                  setBookmarkPopover((prev) => (prev ? { ...prev, title: e.target.value } : prev))
+                }
+                placeholder="Bookmark title"
+                className="px-2.5 py-1.5 rounded-lg border border-[var(--theme-border)] bg-[var(--theme-bg-surface)] text-xs focus:outline-none focus:border-amber-500"
+              />
+              <div className="flex items-center gap-1.5">
+                <select
+                  data-testid={`bm-popover-group-select-${tab.id}`}
+                  value={bookmarkPopover.groupId}
+                  onChange={(e) =>
+                    setBookmarkPopover((prev) =>
+                      prev ? { ...prev, groupId: e.target.value } : prev
+                    )
+                  }
+                  aria-label="Choose bookmark group"
+                  className="flex-1 px-2.5 py-1.5 rounded-lg border border-[var(--theme-border)] bg-[var(--theme-bg-surface)] text-xs focus:outline-none"
+                >
+                  <option value="">Ungrouped</option>
+                  {bookmarkGroups.map((g) => (
+                    <option key={g.id} value={g.id}>
+                      Group: {g.name}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  data-testid={`bm-popover-new-group-btn-${tab.id}`}
+                  onClick={() =>
+                    setBookmarkPopover((prev) =>
+                      prev ? { ...prev, creatingGroup: !prev.creatingGroup } : prev
+                    )
+                  }
+                  className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 text-amber-600 dark:text-amber-300 text-[11px] font-bold cursor-pointer shrink-0"
+                  title="Create a new group right here"
+                >
+                  <FolderPlus className="w-3.5 h-3.5" /> New
+                </button>
+              </div>
+            </div>
+
+            {bookmarkPopover.creatingGroup && (
+              <div
+                data-testid={`bm-popover-inline-group-${tab.id}`}
+                className="p-2.5 rounded-lg border border-amber-500/35 bg-[var(--theme-bg-surface)] space-y-2"
+              >
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="text"
+                    autoFocus
+                    data-testid={`bm-popover-new-group-name-${tab.id}`}
+                    value={bookmarkPopover.newGroupName}
+                    onChange={(e) =>
+                      setBookmarkPopover((prev) =>
+                        prev ? { ...prev, newGroupName: e.target.value } : prev
+                      )
+                    }
+                    placeholder="New group name (e.g. CA Final Notes)"
+                    className="flex-1 px-2.5 py-1 rounded-md border border-[var(--theme-border)] bg-[var(--theme-bg-elevated)] text-xs focus:outline-none focus:border-amber-500"
+                  />
+                  <button
+                    type="button"
+                    data-testid={`bm-popover-create-group-apply-${tab.id}`}
+                    onClick={() => {
+                      if (!bookmarkPopover.newGroupName.trim()) return;
+                      const created = handleCreateBookmarkGroup(
+                        bookmarkPopover.newGroupName.trim(),
+                        bookmarkPopover.newGroupColor
+                      );
+                      if (created) {
+                        setBookmarkPopover((prev) =>
+                          prev
+                            ? {
+                                ...prev,
+                                groupId: created.id,
+                                creatingGroup: false,
+                                newGroupName: '',
+                              }
+                            : prev
+                        );
+                      }
+                    }}
+                    className="px-2.5 py-1 rounded-md bg-amber-600 text-white text-[11px] font-bold cursor-pointer"
+                  >
+                    Create
+                  </button>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  {BOOKMARK_GROUP_COLORS.map((c) => (
+                    <button
+                      key={c.id}
+                      type="button"
+                      onClick={() =>
+                        setBookmarkPopover((prev) =>
+                          prev ? { ...prev, newGroupColor: c.id } : prev
+                        )
+                      }
+                      aria-label={c.label}
+                      className={`w-4 h-4 rounded-full ${c.swatchClass} cursor-pointer ${
+                        bookmarkPopover.newGroupColor === c.id
+                          ? 'ring-2 ring-offset-1 ring-[var(--theme-accent)]'
+                          : 'opacity-70'
+                      }`}
+                    />
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5">
+                {bookmarkPopover.id && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      handleRemoveBookmark(bookmarkPopover.url);
+                      setBookmarkPopover(null);
+                    }}
+                    className="px-2.5 py-1 rounded-lg border border-rose-500/35 text-rose-500 text-xs font-semibold hover:bg-rose-500/10 cursor-pointer"
+                  >
+                    Remove
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setBookmarkPopover(null);
+                    setDrawerPanel('bookmarks');
+                  }}
+                  className="px-2.5 py-1 rounded-lg border border-[var(--theme-border)] text-xs font-medium hover:bg-[var(--theme-bg-surface)] cursor-pointer"
+                >
+                  Manage All Bookmarks
+                </button>
+              </div>
+              <button
+                type="submit"
+                data-testid={`bm-popover-save-btn-${tab.id}`}
+                className="inline-flex items-center gap-1 px-3.5 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold cursor-pointer"
+              >
+                <Check className="w-3.5 h-3.5" /> Save Bookmark
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Quick Login & Save Password Popover */}
+      {quickLoginPopoverOpen && !isHomePage && (
+        <div
+          data-testid={`browser-quick-login-popover-${tab.id}`}
+          className="px-3 py-3 border-b border-indigo-500/35 bg-[var(--theme-bg-elevated)] shadow-md z-30 shrink-0"
+        >
+          <div className="max-w-xl mx-auto space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-bold inline-flex items-center gap-1.5 text-indigo-600 dark:text-indigo-300">
+                <KeyRound className="w-3.5 h-3.5" />
+                Quick Login · {extractDomainHost(effectiveUrl)}
+              </span>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setQuickLoginPopoverOpen(false);
+                    setDrawerPanel('passwords');
+                  }}
+                  className="px-2 py-0.5 rounded-md border border-[var(--theme-border)] bg-[var(--theme-bg-surface)] text-[11px] font-semibold cursor-pointer"
+                >
+                  Open Vault
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setQuickLoginPopoverOpen(false)}
+                  aria-label="Close Quick Login"
+                  className="p-1 text-[var(--theme-text-muted)] cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+
+            {isVaultCurrentlyLocked ? (
+              <div className="flex items-center justify-between gap-2 p-2.5 rounded-lg border border-[var(--theme-border)] bg-[var(--theme-bg-surface)] text-xs">
+                <span className="text-[var(--theme-text-muted)]">
+                  Password Vault is locked. Unlock to use Quick Login.
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setQuickLoginPopoverOpen(false);
+                    setDrawerPanel('passwords');
+                  }}
+                  className="px-2.5 py-1 rounded-lg bg-indigo-600 text-white text-xs font-semibold cursor-pointer"
+                >
+                  Unlock
+                </button>
+              </div>
+            ) : (
+              <>
+                {matchingPasswordsForSite.length > 0 && (
+                  <div className="space-y-1.5">
+                    {matchingPasswordsForSite.map((entry) => (
+                      <div
+                        key={entry.id}
+                        className="flex items-center justify-between gap-2 p-2 rounded-lg border border-[var(--theme-border)] bg-[var(--theme-bg-surface)]"
+                      >
+                        <div className="min-w-0">
+                          <div className="text-xs font-bold truncate">{entry.siteName}</div>
+                          <div className="text-[11px] font-mono text-[var(--theme-text-muted)] truncate">
+                            {entry.username}
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => handleQuickLoginPassword(entry)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-indigo-600 text-white text-[11px] font-semibold cursor-pointer"
+                          >
+                            <LogIn className="w-3 h-3" /> Quick Login
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleCopySecret(entry.username, 'Username')}
+                            className="px-2 py-1 rounded-lg border border-[var(--theme-border)] text-[11px] font-medium cursor-pointer"
+                          >
+                            User
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {matchingAccountsForSite.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                    <span className="text-[var(--theme-text-muted)] font-semibold">Connected Accounts:</span>
+                    {matchingAccountsForSite.map((acc) => (
+                      <span
+                        key={acc.id}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-sky-500/30 bg-sky-500/10 text-sky-600 dark:text-sky-300 font-semibold"
+                      >
+                        <UserCheck className="w-3 h-3" /> {acc.displayName} ({acc.emailOrHandle})
+                      </span>
+                    ))}
+                  </div>
+                )}
+
+                {!quickSaveDraft.open ? (
+                  <button
+                    type="button"
+                    data-testid={`quick-login-save-site-btn-${tab.id}`}
+                    onClick={() => setQuickSaveDraft({ open: true, username: '', password: '' })}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-indigo-500/35 bg-indigo-500/10 text-indigo-600 dark:text-indigo-300 text-xs font-semibold cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" /> Save Login for {extractDomainHost(effectiveUrl)}
+                  </button>
+                ) : (
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      if (!quickSaveDraft.username.trim() || !quickSaveDraft.password) return;
+                      handleSavePasswordEntry({
+                        siteName: formatBrowserTabTitle(effectiveTitle, effectiveUrl),
+                        url: effectiveUrl,
+                        username: quickSaveDraft.username.trim(),
+                        password: quickSaveDraft.password,
+                        category: 'study',
+                      });
+                      setQuickSaveDraft({ open: false, username: '', password: '' });
+                    }}
+                    className="flex flex-wrap items-center gap-1.5"
+                  >
+                    <input
+                      type="text"
+                      value={quickSaveDraft.username}
+                      onChange={(e) =>
+                        setQuickSaveDraft((prev) => ({ ...prev, username: e.target.value }))
+                      }
+                      placeholder="Username / Email"
+                      className="flex-1 min-w-[120px] px-2 py-1 rounded-lg border border-[var(--theme-border)] bg-[var(--theme-bg-surface)] text-xs"
+                    />
+                    <input
+                      type="password"
+                      value={quickSaveDraft.password}
+                      onChange={(e) =>
+                        setQuickSaveDraft((prev) => ({ ...prev, password: e.target.value }))
+                      }
+                      placeholder="Password"
+                      className="flex-1 min-w-[120px] px-2 py-1 rounded-lg border border-[var(--theme-border)] bg-[var(--theme-bg-surface)] text-xs"
+                    />
+                    <button
+                      type="submit"
+                      className="px-3 py-1 rounded-lg bg-indigo-600 text-white text-xs font-semibold cursor-pointer"
+                    >
+                      Save
+                    </button>
+                  </form>
+                )}
+              </>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Quick Study Actions Strip (Revealed on Study Button Tap) */}
       {studyMenuOpen && (
@@ -1711,6 +3071,47 @@ export function CanvasDedicatedBrowserPane({
               <Link2 className="w-3.5 h-3.5 text-amber-500" />
               Clip Link
             </button>
+            {isDrivePageOrInput && (
+              <button
+                type="button"
+                data-testid="browser-study-open-canvas-drive-btn"
+                onClick={() => handleOpenInCanvasDrive()}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-sky-500/40 bg-sky-500/12 hover:bg-sky-600 text-sky-600 dark:text-sky-300 hover:text-white text-xs font-semibold cursor-pointer transition-colors"
+                title="Open Google Drive link in Dedicated Canvas Drive Viewer"
+              >
+                <HardDrive className="w-3.5 h-3.5" />
+                Open in Canvas Drive
+              </button>
+            )}
+            <button
+              type="button"
+              data-testid="browser-study-send-to-youtube-player-btn"
+              onClick={() => handleSendYoutubeToPlayer()}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-rose-500/40 bg-rose-500/12 hover:bg-rose-500 text-rose-500 hover:text-white text-xs font-semibold cursor-pointer transition-colors"
+              title="Send current YouTube link from Browser directly to Canvas YouTube Player"
+            >
+              <Youtube className="w-3.5 h-3.5" />
+              <Share2 className="w-3 h-3" />
+              Send to YouTube Player
+            </button>
+            {!isHomePage && effectiveUrl && (
+              <button
+                type="button"
+                data-testid={`browser-page-context-trigger-${tab.id}`}
+                onClick={() => {
+                  setStudyMenuOpen(false);
+                  setContextTarget({
+                    url: effectiveUrl,
+                    title: effectiveTitle,
+                    source: 'page',
+                  });
+                }}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-[var(--theme-border)] bg-[var(--theme-bg-surface)] hover:border-[var(--theme-accent)] text-xs font-semibold cursor-pointer"
+              >
+                <MoreVertical className="w-3.5 h-3.5" />
+                Page Actions
+              </button>
+            )}
             <button
               type="button"
               disabled={isHomePage}
@@ -1789,64 +3190,52 @@ export function CanvasDedicatedBrowserPane({
         </div>
       )}
 
-      {/* Long-Press Link Context Action Bar (Native Android) */}
-      {contextLinkUrl && (
-        <div
-          data-testid={`browser-context-link-bar-${tab.id}`}
-          className="px-3 py-2 border-b border-[var(--theme-border)] bg-[var(--theme-bg-elevated)] flex flex-wrap items-center justify-between gap-2 shrink-0"
-        >
-          <span className="text-[11px] font-mono text-[var(--theme-text-muted)] truncate max-w-[240px]">
-            {contextLinkUrl}
-          </span>
-          <div className="flex items-center gap-1.5">
-            <button
-              type="button"
-              onClick={() => {
-                const target = contextLinkUrl;
-                setContextLinkUrl(null);
-                openUrlInNewInnerTab(target);
-              }}
-              className="px-2.5 py-1 rounded-lg bg-[var(--theme-accent)] text-white text-[11px] font-semibold cursor-pointer"
-            >
-              Open in New Tab
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                const target = contextLinkUrl;
-                setContextLinkUrl(null);
-                void handleCopyUrl(target);
-              }}
-              className="px-2.5 py-1 rounded-lg border border-[var(--theme-border)] bg-[var(--theme-bg-surface)] text-[11px] font-semibold cursor-pointer"
-            >
-              Copy Link
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                const target = contextLinkUrl;
-                setContextLinkUrl(null);
-                setDownloads((prev) => {
-                  const next = recordBrowserDownloadList(prev, { url: target });
-                  writeBrowserDownloads(next);
-                  return next;
-                });
-                showToast('Pinned link to Downloads Vault', 'success');
-              }}
-              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-[var(--theme-border)] bg-[var(--theme-bg-surface)] text-[11px] font-semibold cursor-pointer"
-            >
-              <Download className="w-3 h-3" /> Vault
-            </button>
-            <button
-              type="button"
-              onClick={() => setContextLinkUrl(null)}
-              aria-label="Dismiss link menu"
-              className="p-1 rounded text-[var(--theme-text-muted)] hover:text-[var(--theme-text-primary)] cursor-pointer"
-            >
-              <X className="w-3.5 h-3.5" />
-            </button>
-          </div>
-        </div>
+      {/* Chrome-Style Touch & Hold / Right-Click Context Action Sheet */}
+      {contextTarget && (
+        <CanvasBrowserContextMenu
+          tabId={tab.id}
+          target={contextTarget}
+          onClose={() => setContextTarget(null)}
+          onOpenNewTab={(url, title) => openUrlInNewInnerTab(url, title)}
+          onOpenBackgroundTab={(url, title) => handleOpenBackgroundInnerTab(url, title)}
+          onOpenSplitCanvas={(url, title) => {
+            openInCanvas({
+              kind: 'web',
+              entityId: `browser-ctx-split-${Date.now()}`,
+              title: title || formatBrowserTabTitle('', url),
+              url,
+              subjectId: tab.subjectId,
+              topicId: tab.topicId,
+              targetPane: 'split',
+            });
+          }}
+          onOpenFloatingCanvas={(url, title) => {
+            openInCanvas({
+              kind: 'web',
+              entityId: `browser-ctx-float-${Date.now()}`,
+              title: title || formatBrowserTabTitle('', url),
+              url,
+              subjectId: tab.subjectId,
+              topicId: tab.topicId,
+              targetPane: 'floating',
+            });
+          }}
+          onSendToYoutubePlayer={(url, title) => handleSendYoutubeToPlayer(url, title)}
+          onOpenInCanvasDrive={(url, title) => handleOpenInCanvasDrive(url, title)}
+          onBookmarkLink={(url, title) => openBookmarkPopoverFor(url, title)}
+          onDownloadLink={(url, title) => {
+            setDownloads((prev) => {
+              const next = recordBrowserDownloadList(prev, { url, filename: title });
+              writeBrowserDownloads(next);
+              return next;
+            });
+            setDrawerPanel('downloads');
+            showToast('Added link to Downloads Vault — send to Library or Device', 'success');
+          }}
+          onCopyLink={(url) => void handleCopyUrl(url)}
+          onClipToNote={(url, title) => handleClipSpecificLinkToNote(url, title)}
+          onOpenExternal={(url) => handleOpenExternalUrl(url)}
+        />
       )}
 
       {/* Subtle loading progress bar */}
@@ -1859,7 +3248,7 @@ export function CanvasDedicatedBrowserPane({
         )}
       </div>
 
-      {/* Main Content Area: Browser Menu/Drawers / Reader / Speed Dial Home / Live Web Viewport */}
+      {/* Main Content Area: Browser Menu/Drawers / Reader / Clean Home / Live Web Viewport */}
       {drawerPanel !== 'none' ? (
         <CanvasBrowserDrawers
           tabId={tab.id}
@@ -1868,11 +3257,18 @@ export function CanvasDedicatedBrowserPane({
           onClose={() => setDrawerPanel('none')}
           isHomePage={isHomePage}
           effectiveUrl={effectiveUrl}
+          currentTitle={effectiveTitle}
           desktopMode={activeInnerTab.desktopMode}
           onToggleDesktopMode={handleToggleDesktopMode}
           adBlockEnabled={adBlockEnabled}
           blockedCount={blockedCount}
           onToggleAdBlock={handleToggleAdBlock}
+          shieldConfig={shieldConfig}
+          onChangeShieldMode={handleChangeShieldMode}
+          onToggleShieldCategory={handleToggleShieldCategory}
+          onToggleShieldAllowlistHost={handleToggleShieldAllowlistHost}
+          onAddShieldCustomBlockHost={handleAddShieldCustomBlockHost}
+          onRemoveShieldCustomBlockHost={handleRemoveShieldCustomBlockHost}
           zoomPercent={zoomPercent}
           canZoomOut={activeInnerTab.zoom > 0.6}
           canZoomIn={activeInnerTab.zoom < 2.0}
@@ -1889,9 +3285,21 @@ export function CanvasDedicatedBrowserPane({
           onOpenExternalCurrent={() => handleOpenExternalUrl(effectiveUrl)}
           onClearCookiesAndData={() => void handleClearCookiesAndData()}
           bookmarks={bookmarks}
+          bookmarkGroups={bookmarkGroups}
           onNavigateUrl={navigateActiveTabToInput}
           onOpenNewTab={openUrlInNewInnerTab}
           onRemoveBookmark={handleRemoveBookmark}
+          onUpsertBookmark={handleUpsertBookmark}
+          onCreateBookmarkGroup={handleCreateBookmarkGroup}
+          onUpdateBookmarkGroup={handleUpdateBookmarkGroup}
+          onDeleteBookmarkGroup={handleDeleteBookmarkGroup}
+          onBatchMoveBookmarks={handleBatchMoveBookmarks}
+          onBatchDeleteBookmarks={handleBatchDeleteBookmarks}
+          onBatchOpenBookmarksInTabs={handleBatchOpenBookmarksInTabs}
+          onBatchOpenBookmarksInSplit={handleBatchOpenBookmarksInSplit}
+          onBatchClipBookmarksToNote={handleBatchClipBookmarksToNote}
+          onBatchExportBookmarks={handleBatchExportBookmarks}
+          onOpenContextMenu={(target) => setContextTarget(target)}
           historyItems={historyItems}
           onDeleteHistoryItem={handleDeleteHistoryItem}
           onClearAllHistory={handleClearAllHistory}
@@ -1929,6 +3337,9 @@ export function CanvasDedicatedBrowserPane({
           downloads={downloads}
           onOpenDownloadInCanvas={handleOpenDownloadInCanvas}
           onOpenDownloadExternal={handleOpenExternalUrl}
+          onSendDownloadToLibrary={handleSendDownloadToLibrary}
+          onSaveDownloadToDevice={(rec) => void handleSaveDownloadToDevice(rec)}
+          onSendAllDownloadsToLibrary={handleSendAllDownloadsToLibrary}
           onRemoveDownload={(id) => {
             setDownloads((prev) => {
               const next = removeBrowserDownloadList(prev, id);
@@ -1947,7 +3358,7 @@ export function CanvasDedicatedBrowserPane({
               writeBrowserDownloads(next);
               return next;
             });
-            showToast('Pinned file to Downloads Vault', 'success');
+            showToast('Added file to Downloads Vault', 'success');
           }}
           tabGroups={tabGroups}
           savableTabsCount={savableTabsCount}
@@ -1960,6 +3371,27 @@ export function CanvasDedicatedBrowserPane({
               return next;
             });
           }}
+          passwords={unlockedPasswords}
+          askToSavePasswords={vaultStorage.askToSave}
+          neverSaveDomains={vaultStorage.neverSaveDomains}
+          isPasswordVaultLocked={isVaultCurrentlyLocked}
+          hasPasswordVaultPasscode={hasVaultPasscode}
+          onToggleAskToSavePasswords={handleToggleAskToSavePasswords}
+          onRemoveNeverSaveDomain={handleRemoveNeverSaveDomain}
+          onSavePasswordEntry={handleSavePasswordEntry}
+          onDeletePasswordEntry={handleDeletePasswordEntry}
+          onQuickLoginPassword={handleQuickLoginPassword}
+          onCopySecret={handleCopySecret}
+          onSetVaultPasscode={handleSetVaultPasscode}
+          onLockPasswordVault={handleLockPasswordVault}
+          onUnlockPasswordVault={handleUnlockPasswordVault}
+          onRemoveVaultPasscode={handleRemoveVaultPasscode}
+          accounts={accounts}
+          onSaveAccountRecord={handleSaveAccountRecord}
+          onDeleteAccountRecord={handleDeleteAccountRecord}
+          onToggleAccountStatus={handleToggleAccountStatus}
+          onAddConnectedSite={handleAddConnectedSite}
+          onRemoveConnectedSite={handleRemoveConnectedSite}
         />
       ) : isHomePage ? (
         <CanvasBrowserHome
@@ -1973,6 +3405,13 @@ export function CanvasDedicatedBrowserPane({
           onNavigateInput={navigateActiveTabToInput}
           onRemoveBookmark={handleRemoveBookmark}
           isNativeAndroidBrowser={isNativeAndroidBrowser}
+          onOpenPanel={(panel) => setDrawerPanel(panel)}
+          onOpenContextMenu={(target) => setContextTarget(target)}
+          passwordCount={isVaultCurrentlyLocked ? 0 : unlockedPasswords.length}
+          accountCount={accounts.length}
+          downloadCount={downloads.length}
+          shieldActive={shieldConfig.mode !== 'off'}
+          shieldModeLabel={SHIELD_MODE_PRESETS[shieldConfig.mode].label}
         />
       ) : iframeBlockedOnWeb ? (
         <div className="flex-1 flex flex-col items-center justify-center p-6 text-center gap-3 bg-[var(--theme-bg-surface)]">

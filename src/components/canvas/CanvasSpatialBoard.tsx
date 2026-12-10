@@ -1,16 +1,21 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   BookOpen,
   BoxSelect,
   ChevronDown,
+  ChevronLeft,
   ChevronRight,
   ChevronUp,
   Columns2,
+  Compass,
+  EyeOff,
   FilePlus2,
   FileText,
   FolderPlus,
   GitBranch,
+  GripHorizontal,
   HardDrive,
+  Hand,
   HelpCircle,
   Image as ImageIcon,
   Layers,
@@ -18,10 +23,12 @@ import {
   LayoutTemplate,
   Link2,
   ListChecks,
+  Lock,
   Magnet,
   Maximize2,
   Minimize2,
   Minus,
+  MousePointerClick,
   Network,
   PenTool,
   Plus,
@@ -29,8 +36,10 @@ import {
   Quote,
   Redo2,
   Scan,
+  Search,
   Sigma,
   StickyNote,
+  Target,
   Trash2,
   Undo2,
   X,
@@ -72,6 +81,48 @@ import type {
 } from '../../types/study';
 import type { LaunchpadDragPayload } from './CanvasLauncherModal';
 import { notifyVideoSlotsLayoutMoved } from './youtubeSessionRegistry';
+
+export type SpatialToolbarEdge = 'bottom' | 'top' | 'left' | 'right';
+export type SpatialTouchPolicy = 'smart-focus' | 'direct-interact' | 'pan-first';
+export type SpatialCardTouchMode = 'auto' | 'interact' | 'pan-lock';
+export type SpatialBgPattern = 'dots' | 'grid' | 'clean';
+
+const SPATIAL_TOOLBAR_EDGE_KEY = 'beliver:spatial-toolbar-edge-v2';
+const SPATIAL_TOUCH_POLICY_KEY = 'beliver:spatial-touch-policy-v2';
+const SPATIAL_BG_PATTERN_KEY = 'beliver:spatial-bg-pattern-v2';
+
+function readStoredToolbarEdge(): SpatialToolbarEdge {
+  if (typeof window === 'undefined') return 'bottom';
+  try {
+    const raw = window.localStorage.getItem(SPATIAL_TOOLBAR_EDGE_KEY);
+    if (raw === 'top' || raw === 'bottom' || raw === 'left' || raw === 'right') return raw;
+  } catch {
+    // ignore
+  }
+  return 'bottom';
+}
+
+function readStoredTouchPolicy(): SpatialTouchPolicy {
+  if (typeof window === 'undefined') return 'smart-focus';
+  try {
+    const raw = window.localStorage.getItem(SPATIAL_TOUCH_POLICY_KEY);
+    if (raw === 'smart-focus' || raw === 'direct-interact' || raw === 'pan-first') return raw;
+  } catch {
+    // ignore
+  }
+  return 'smart-focus';
+}
+
+function readStoredBgPattern(): SpatialBgPattern {
+  if (typeof window === 'undefined') return 'dots';
+  try {
+    const raw = window.localStorage.getItem(SPATIAL_BG_PATTERN_KEY);
+    if (raw === 'dots' || raw === 'grid' || raw === 'clean') return raw;
+  } catch {
+    // ignore
+  }
+  return 'dots';
+}
 
 const STICKY_COLOR_STYLES: Record<
   CanvasStickyColor,
@@ -144,6 +195,8 @@ const BOARD_TEMPLATE_OPTIONS: Array<{ id: CanvasBoardTemplateId; label: string; 
   { id: 'lecture-synthesis', label: 'Lecture Synthesis', desc: 'Lecture + reference zone beside synthesis' },
   { id: 'exam-revision', label: 'Exam Revision Web', desc: 'Formulas + exam trap checklist cluster' },
 ];
+
+const EDGE_CYCLE_ORDER: SpatialToolbarEdge[] = ['bottom', 'right', 'top', 'left'];
 
 interface CanvasSpatialBoardProps {
   board: CanvasStudyBoard;
@@ -236,7 +289,19 @@ export function CanvasSpatialBoard({
   const [editingZoneId, setEditingZoneId] = useState<string | null>(null);
   const [overlapMenuTabId, setOverlapMenuTabId] = useState<string | null>(null);
 
-  // Spatial Board states
+  // Spatial Desk v2 states: 4-Edge Movable Toolbar, Hide Option, Touch Policy & Per-Window Touch Mode
+  const [toolbarEdge, setToolbarEdge] = useState<SpatialToolbarEdge>(() => readStoredToolbarEdge());
+  const [toolbarHidden, setToolbarHidden] = useState<boolean>(false);
+  const [draggingEdgePreview, setDraggingEdgePreview] = useState<SpatialToolbarEdge | null>(null);
+  const [touchPolicy, setTouchPolicy] = useState<SpatialTouchPolicy>(() => readStoredTouchPolicy());
+  const [bgPattern, setBgPattern] = useState<SpatialBgPattern>(() => readStoredBgPattern());
+  const [cardTouchModeMap, setCardTouchModeMap] = useState<Record<string, SpatialCardTouchMode>>({});
+  const [focusedCardTabId, setFocusedCardTabId] = useState<string | null>(null);
+  const [touchPolicyMenuOpen, setTouchPolicyMenuOpen] = useState(false);
+  const [findCardMenuOpen, setFindCardMenuOpen] = useState(false);
+  const [findCardQuery, setFindCardQuery] = useState('');
+
+  // Spatial Board selection & menus
   const [selectToolActive, setSelectToolActive] = useState(false);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [marqueeRect, setMarqueeRect] = useState<{
@@ -249,6 +314,9 @@ export function CanvasSpatialBoard({
   const [templateMenuOpen, setTemplateMenuOpen] = useState(false);
   const [dropActive, setDropActive] = useState(false);
   const [historyStack, setHistoryStack] = useState<BoardHistoryStack>({ past: [], future: [] });
+
+  const activePointersRef = useRef<Set<number>>(new Set());
+  const cancelActivePanRef = useRef<(() => void) | null>(null);
 
   const pendingDropPosRef = useRef<{
     kind: CanvasTabKind;
@@ -268,6 +336,90 @@ export function CanvasSpatialBoard({
   const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
   const tabMap = useMemo(() => new Map(tabs.map((t) => [t.id, t])), [tabs]);
   const subjectMap = useMemo(() => new Map(subjects.map((s) => [s.id, s])), [subjects]);
+
+  const handleSetToolbarEdge = useCallback((nextEdge: SpatialToolbarEdge) => {
+    setToolbarEdge(nextEdge);
+    try {
+      window.localStorage.setItem(SPATIAL_TOOLBAR_EDGE_KEY, nextEdge);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const handleCycleToolbarEdge = useCallback(() => {
+    const idx = EDGE_CYCLE_ORDER.indexOf(toolbarEdge);
+    const next = EDGE_CYCLE_ORDER[(idx + 1) % EDGE_CYCLE_ORDER.length];
+    handleSetToolbarEdge(next);
+  }, [handleSetToolbarEdge, toolbarEdge]);
+
+  const handleSetTouchPolicy = useCallback((nextPolicy: SpatialTouchPolicy) => {
+    setTouchPolicy(nextPolicy);
+    try {
+      window.localStorage.setItem(SPATIAL_TOUCH_POLICY_KEY, nextPolicy);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const handleSetBgPattern = useCallback((nextPattern: SpatialBgPattern) => {
+    setBgPattern(nextPattern);
+    try {
+      window.localStorage.setItem(SPATIAL_BG_PATTERN_KEY, nextPattern);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  // Drag handle to move toolbar freely to any edge (top, bottom, left, right)
+  const startToolbarEdgeDrag = (e: React.PointerEvent<HTMLButtonElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const surface = surfaceRef.current;
+    if (!surface) return;
+    const startX = e.clientX;
+    const startY = e.clientY;
+    let moved = false;
+    let candidateEdge: SpatialToolbarEdge = toolbarEdge;
+
+    const computeNearestEdge = (clientX: number, clientY: number): SpatialToolbarEdge => {
+      const rect = surface.getBoundingClientRect();
+      const relX = Math.max(0, Math.min(1, (clientX - rect.left) / Math.max(1, rect.width)));
+      const relY = Math.max(0, Math.min(1, (clientY - rect.top) / Math.max(1, rect.height)));
+      const dTop = relY;
+      const dBottom = 1 - relY;
+      const dLeft = relX;
+      const dRight = 1 - relX;
+      const minD = Math.min(dTop, dBottom, dLeft, dRight);
+      if (minD === dTop) return 'top';
+      if (minD === dLeft) return 'left';
+      if (minD === dRight) return 'right';
+      return 'bottom';
+    };
+
+    const onMove = (ev: PointerEvent) => {
+      if (Math.hypot(ev.clientX - startX, ev.clientY - startY) > 10) {
+        moved = true;
+        candidateEdge = computeNearestEdge(ev.clientX, ev.clientY);
+        setDraggingEdgePreview(candidateEdge);
+      }
+    };
+
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+      setDraggingEdgePreview(null);
+      if (moved) {
+        handleSetToolbarEdge(candidateEdge);
+      } else {
+        handleCycleToolbarEdge();
+      }
+    };
+
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+  };
 
   // Reposition newly dropped Launchpad item to exact board drop coordinates once created
   useEffect(() => {
@@ -343,11 +495,21 @@ export function CanvasSpatialBoard({
   }, [board.cards, collapsedZoneMeta.hiddenCardIds]);
 
   useEffect(() => {
-    if (!overlapMenuTabId && !nodeMenuOpen && !templateMenuOpen) return;
+    if (
+      !overlapMenuTabId &&
+      !nodeMenuOpen &&
+      !templateMenuOpen &&
+      !touchPolicyMenuOpen &&
+      !findCardMenuOpen
+    ) {
+      return;
+    }
     const onDismiss = () => {
       setOverlapMenuTabId(null);
       setNodeMenuOpen(false);
       setTemplateMenuOpen(false);
+      setTouchPolicyMenuOpen(false);
+      setFindCardMenuOpen(false);
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onDismiss();
@@ -358,7 +520,7 @@ export function CanvasSpatialBoard({
       window.removeEventListener('click', onDismiss);
       window.removeEventListener('keydown', onKey);
     };
-  }, [overlapMenuTabId, nodeMenuOpen, templateMenuOpen]);
+  }, [overlapMenuTabId, nodeMenuOpen, templateMenuOpen, touchPolicyMenuOpen, findCardMenuOpen]);
 
   const viewportRef = useRef(board.viewport);
   viewportRef.current = board.viewport;
@@ -436,6 +598,51 @@ export function CanvasSpatialBoard({
     return <FilePlus2 className="w-3.5 h-3.5 text-indigo-500 shrink-0" />;
   };
 
+  // Focus & center viewport smoothly on a specific board rectangle
+  const centerViewportOnRect = useCallback(
+    (rect: { x: number; y: number; w: number; h: number }, targetZoom?: number) => {
+      ensureBoardActive();
+      const stageW = Math.max(320, effectiveStageSize.width);
+      const stageH = Math.max(240, effectiveStageSize.height);
+      const fitZ = clampBoardZoom(
+        targetZoom ??
+          Math.min(1.15, Math.max(0.55, Math.min((stageW - 96) / Math.max(200, rect.w), (stageH - 96) / Math.max(160, rect.h))))
+      );
+      const centerX = rect.x + rect.w / 2;
+      const centerY = rect.y + rect.h / 2;
+      const nextPanX = Math.round(stageW / 2 - centerX * fitZ);
+      const nextPanY = Math.round(stageH / 2 - centerY * fitZ);
+      setBoardViewport({ panX: nextPanX, panY: nextPanY, zoom: fitZ }, true);
+      notifyVideoSlotsLayoutMoved();
+    },
+    [effectiveStageSize.height, effectiveStageSize.width, setBoardViewport]
+  );
+
+  // Determine whether a card's body is directly interactive or guarded by the Touch Policy shield
+  const isCardBodyInteractive = useCallback(
+    (card: CanvasBoardCardLayout): boolean => {
+      const explicitMode = cardTouchModeMap[card.tabId] || 'auto';
+      if (explicitMode === 'interact') return true;
+      if (explicitMode === 'pan-lock') return false;
+      if (touchPolicy === 'direct-interact') return true;
+      if (touchPolicy === 'pan-first') return false;
+      // 'smart-focus': frontmost card or explicitly focused card is interactive
+      return focusedCardTabId === card.tabId || card.zIndex >= topNodeZ;
+    },
+    [cardTouchModeMap, focusedCardTabId, topNodeZ, touchPolicy]
+  );
+
+  const toggleCardTouchMode = useCallback((tabId: string, currentlyInteractive: boolean) => {
+    setCardTouchModeMap((prev) => {
+      const nextMode: SpatialCardTouchMode = currentlyInteractive ? 'pan-lock' : 'interact';
+      return { ...prev, [tabId]: nextMode };
+    });
+    if (!currentlyInteractive) {
+      setFocusedCardTabId(tabId);
+      bringBoardCardFront(tabId);
+    }
+  }, [bringBoardCardFront]);
+
   const toggleNodeSelection = (id: string) => {
     setSelectedIds((prev) =>
       prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
@@ -490,33 +697,78 @@ export function CanvasSpatialBoard({
     window.addEventListener('pointercancel', onUp);
   };
 
-  // Pan background on pointer drag
-  const startViewportPan = (e: React.PointerEvent<HTMLDivElement>) => {
+  // Pan background on pointer drag (with multi-touch arbitration & tap-to-focus support)
+  const startViewportPan = (
+    e: React.PointerEvent<HTMLElement>,
+    onTapCallback?: () => void
+  ) => {
+    if (activePointersRef.current.size >= 2 || pinchGestureRef.current) return;
     e.preventDefault();
-    e.currentTarget.setPointerCapture?.(e.pointerId);
+    try {
+      e.currentTarget.setPointerCapture?.(e.pointerId);
+    } catch {
+      // ignore
+    }
     setPanning(true);
     const startX = e.clientX;
     const startY = e.clientY;
     const origPanX = viewportRef.current.panX;
     const origPanY = viewportRef.current.panY;
     let latestVp = viewportRef.current;
+    let movedDistance = 0;
+    let cancelledByPinch = false;
 
-    const onMove = (ev: PointerEvent) => {
-      const next = {
-        ...viewportRef.current,
-        panX: Math.round(origPanX + (ev.clientX - startX)),
-        panY: Math.round(origPanY + (ev.clientY - startY)),
-      };
-      latestVp = next;
-      setBoardViewport(next, false);
-      notifyVideoSlotsLayoutMoved();
-    };
-    const onUp = () => {
+    const cleanup = () => {
       setPanning(false);
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
       window.removeEventListener('pointercancel', onUp);
-      setBoardViewport(latestVp, true);
+      if (cancelActivePanRef.current === cancelForPinch) {
+        cancelActivePanRef.current = null;
+      }
+    };
+
+    const cancelForPinch = () => {
+      cancelledByPinch = true;
+      cleanup();
+    };
+    cancelActivePanRef.current = cancelForPinch;
+
+    let rafId: number | null = null;
+    const onMove = (ev: PointerEvent) => {
+      if (cancelledByPinch || activePointersRef.current.size >= 2 || pinchGestureRef.current) {
+        cancelForPinch();
+        return;
+      }
+      const dx = ev.clientX - startX;
+      const dy = ev.clientY - startY;
+      movedDistance = Math.max(movedDistance, Math.hypot(dx, dy));
+      const next = {
+        ...viewportRef.current,
+        panX: Math.round(origPanX + dx),
+        panY: Math.round(origPanY + dy),
+      };
+      latestVp = next;
+      if (rafId === null) {
+        rafId = requestAnimationFrame(() => {
+          rafId = null;
+          setBoardViewport(next, false);
+        });
+      }
+    };
+    const onUp = () => {
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      cleanup();
+      if (!cancelledByPinch) {
+        if (movedDistance < 7 && onTapCallback) {
+          onTapCallback();
+        } else {
+          setBoardViewport(latestVp, true);
+        }
+      }
     };
 
     window.addEventListener('pointermove', onMove);
@@ -525,10 +777,19 @@ export function CanvasSpatialBoard({
   };
 
   const handleBackgroundPointerDownCapture = (e: React.PointerEvent<HTMLDivElement>) => {
+    activePointersRef.current.add(e.pointerId);
+    if (activePointersRef.current.size >= 2) {
+      cancelActivePanRef.current?.();
+      return;
+    }
     if (!spacePanKeyDown && e.button !== 1) return;
     if ((e.target as HTMLElement).closest('[data-board-hud]')) return;
     e.stopPropagation();
     startViewportPan(e);
+  };
+
+  const handleSurfacePointerUpOrCancel = (e: React.PointerEvent<HTMLDivElement>) => {
+    activePointersRef.current.delete(e.pointerId);
   };
 
   const handleBackgroundPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -544,10 +805,12 @@ export function CanvasSpatialBoard({
   };
 
   const handleSurfaceTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
-    if (e.touches.length !== 2 || !surfaceRef.current) {
-      pinchGestureRef.current = null;
+    if (e.touches.length < 2 || !surfaceRef.current) {
+      if (e.touches.length < 2) pinchGestureRef.current = null;
       return;
     }
+    // Cancel any 1-finger pan immediately so 2-finger pinch-zoom takes over smoothly
+    cancelActivePanRef.current?.();
     const rect = surfaceRef.current.getBoundingClientRect();
     const dx = e.touches[0].clientX - e.touches[1].clientX;
     const dy = e.touches[0].clientY - e.touches[1].clientY;
@@ -561,8 +824,9 @@ export function CanvasSpatialBoard({
     };
   };
 
+  let touchRafId: number | null = null;
   const handleSurfaceTouchMove = (e: React.TouchEvent<HTMLDivElement>) => {
-    if (e.touches.length !== 2 || !pinchGestureRef.current || !surfaceRef.current) return;
+    if (e.touches.length < 2 || !pinchGestureRef.current || !surfaceRef.current) return;
     const rect = surfaceRef.current.getBoundingClientRect();
     const dx = e.touches[0].clientX - e.touches[1].clientX;
     const dy = e.touches[0].clientY - e.touches[1].clientY;
@@ -581,17 +845,22 @@ export function CanvasSpatialBoard({
       panX: Math.round(zoomed.panX + (curMidX - g.midX)),
       panY: Math.round(zoomed.panY + (curMidY - g.midY)),
     };
-    setBoardViewport(nextVp, false);
-    notifyVideoSlotsLayoutMoved();
+    if (touchRafId === null) {
+      touchRafId = requestAnimationFrame(() => {
+        touchRafId = null;
+        setBoardViewport(nextVp, false);
+      });
+    }
   };
 
-  const handleSurfaceTouchEnd = () => {
-    if (pinchGestureRef.current) {
+  const handleSurfaceTouchEnd = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (e.touches.length < 2 && pinchGestureRef.current) {
       pinchGestureRef.current = null;
       setBoardViewport(viewportRef.current, true);
     }
   };
 
+  let wheelRafId: number | null = null;
   const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
     const surface = surfaceRef.current;
     if (!surface) return;
@@ -610,8 +879,12 @@ export function CanvasSpatialBoard({
         fx,
         fy
       );
-      setBoardViewport(next, false);
-      notifyVideoSlotsLayoutMoved();
+      if (wheelRafId === null) {
+        wheelRafId = requestAnimationFrame(() => {
+          wheelRafId = null;
+          setBoardViewport(next, false);
+        });
+      }
       return;
     }
 
@@ -621,8 +894,12 @@ export function CanvasSpatialBoard({
         panX: Math.round(viewportRef.current.panX - e.deltaX),
         panY: Math.round(viewportRef.current.panY - e.deltaY),
       };
-      setBoardViewport(next, false);
-      notifyVideoSlotsLayoutMoved();
+      if (wheelRafId === null) {
+        wheelRafId = requestAnimationFrame(() => {
+          wheelRafId = null;
+          setBoardViewport(next, false);
+        });
+      }
     }
   };
 
@@ -684,6 +961,7 @@ export function CanvasSpatialBoard({
     e.stopPropagation();
     e.currentTarget.setPointerCapture?.(e.pointerId);
     recordUndoSnapshot();
+    setFocusedCardTabId(card.tabId);
     if (card.zIndex < topNodeZ) bringBoardCardFront(card.tabId);
 
     const startX = e.clientX;
@@ -693,7 +971,9 @@ export function CanvasSpatialBoard({
     const zoom = viewportRef.current.zoom || 1;
     let latest = { x: origX, y: origY };
 
+    let cardRafId: number | null = null;
     const onMove = (ev: PointerEvent) => {
+      if (activePointersRef.current.size >= 2 || pinchGestureRef.current) return;
       latest = snapBoardRect(
         {
           x: Math.round(origX + (ev.clientX - startX) / zoom),
@@ -701,10 +981,18 @@ export function CanvasSpatialBoard({
         },
         snapToGrid
       );
-      updateBoardCardLayout(card.tabId, latest, false);
-      notifyVideoSlotsLayoutMoved();
+      if (cardRafId === null) {
+        cardRafId = requestAnimationFrame(() => {
+          cardRafId = null;
+          updateBoardCardLayout(card.tabId, latest, false);
+        });
+      }
     };
     const onUp = () => {
+      if (cardRafId !== null) {
+        cancelAnimationFrame(cardRafId);
+        cardRafId = null;
+      }
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
       window.removeEventListener('pointercancel', onUp);
@@ -724,6 +1012,7 @@ export function CanvasSpatialBoard({
     e.stopPropagation();
     e.currentTarget.setPointerCapture?.(e.pointerId);
     recordUndoSnapshot();
+    setFocusedCardTabId(card.tabId);
     if (card.zIndex < topNodeZ) bringBoardCardFront(card.tabId);
 
     const startX = e.clientX;
@@ -1122,14 +1411,99 @@ export function CanvasSpatialBoard({
     board.zones.length === 0 &&
     customNodes.length === 0;
 
+  const isVerticalToolbar = toolbarEdge === 'left' || toolbarEdge === 'right';
+
+  const toolbarContainerPosClass =
+    toolbarEdge === 'top'
+      ? 'top-3 inset-x-3 flex-col items-center justify-start'
+      : toolbarEdge === 'left'
+        ? 'left-3 inset-y-3 flex-row items-center justify-start'
+        : toolbarEdge === 'right'
+          ? 'right-3 inset-y-3 flex-row-reverse items-center justify-start'
+          : 'bottom-3 inset-x-3 flex-col items-center justify-end';
+
+  const popoverAlignClass =
+    toolbarEdge === 'top'
+      ? 'top-full mt-2 left-1/2 -translate-x-1/2'
+      : toolbarEdge === 'left'
+        ? 'left-full ml-2 top-1/2 -translate-y-1/2'
+        : toolbarEdge === 'right'
+          ? 'right-full mr-2 top-1/2 -translate-y-1/2'
+          : 'bottom-full mb-2 left-1/2 -translate-x-1/2';
+
+  const surfaceBackgroundStyle: React.CSSProperties =
+    bgPattern === 'clean'
+      ? {}
+      : bgPattern === 'grid'
+        ? {
+            backgroundImage:
+              'linear-gradient(to right, color-mix(in srgb, var(--theme-text-muted) 12%, transparent) 1px, transparent 1px), linear-gradient(to bottom, color-mix(in srgb, var(--theme-text-muted) 12%, transparent) 1px, transparent 1px)',
+            backgroundSize: `${dotSpacing}px ${dotSpacing}px`,
+            backgroundPosition: `${board.viewport.panX}px ${board.viewport.panY}px`,
+          }
+        : {
+            backgroundImage:
+              'radial-gradient(circle, color-mix(in srgb, var(--theme-text-muted) 26%, transparent) 1.25px, transparent 1.25px)',
+            backgroundSize: `${dotSpacing}px ${dotSpacing}px`,
+            backgroundPosition: `${board.viewport.panX}px ${board.viewport.panY}px`,
+          };
+
+  const searchableBoardItems = useMemo(() => {
+    const q = findCardQuery.trim().toLowerCase();
+    const list: Array<{
+      id: string;
+      title: string;
+      subtitle: string;
+      rect: { x: number; y: number; w: number; h: number };
+      tabId?: string;
+    }> = [];
+    for (const c of board.cards) {
+      const t = tabMap.get(c.tabId);
+      if (!t) continue;
+      list.push({
+        id: c.tabId,
+        title: t.title,
+        subtitle: t.kind.toUpperCase(),
+        rect: { x: c.x, y: c.y, w: c.w, h: c.collapsed ? 42 : c.h },
+        tabId: c.tabId,
+      });
+    }
+    for (const n of customNodes) {
+      list.push({
+        id: n.id,
+        title: n.title,
+        subtitle: n.kind.toUpperCase(),
+        rect: { x: n.x, y: n.y, w: n.w, h: n.collapsed ? 42 : n.h },
+      });
+    }
+    for (const z of board.zones) {
+      list.push({
+        id: z.id,
+        title: z.title,
+        subtitle: 'CLUSTER ZONE',
+        rect: { x: z.x, y: z.y, w: z.w, h: z.collapsed ? 42 : z.h },
+      });
+    }
+    if (!q) return list;
+    return list.filter(
+      (it) => it.title.toLowerCase().includes(q) || it.subtitle.toLowerCase().includes(q)
+    );
+  }, [board.cards, board.zones, customNodes, findCardQuery, tabMap]);
+
   return (
     <div
       ref={surfaceRef}
       data-testid="canvas-spatial-board"
+      data-spatial-version="v2"
+      data-touch-policy={touchPolicy}
+      data-toolbar-edge={toolbarEdge}
+      data-toolbar-hidden={toolbarHidden ? 'true' : 'false'}
       onPointerDownCapture={(e) => {
         ensureBoardActive();
         handleBackgroundPointerDownCapture(e);
       }}
+      onPointerUpCapture={handleSurfacePointerUpOrCancel}
+      onPointerCancelCapture={handleSurfacePointerUpOrCancel}
       onPointerDown={handleBackgroundPointerDown}
       onTouchStart={handleSurfaceTouchStart}
       onTouchMove={handleSurfaceTouchMove}
@@ -1138,13 +1512,8 @@ export function CanvasSpatialBoard({
       onDragOver={handleSurfaceDragOver}
       onDragLeave={handleSurfaceDragLeave}
       onDrop={handleSurfaceDrop}
-      style={{
-        backgroundImage:
-          'radial-gradient(circle, color-mix(in srgb, var(--theme-text-muted) 26%, transparent) 1.25px, transparent 1.25px)',
-        backgroundSize: `${dotSpacing}px ${dotSpacing}px`,
-        backgroundPosition: `${board.viewport.panX}px ${board.viewport.panY}px`,
-      }}
-      className={`relative w-full h-full flex-1 min-h-0 overflow-hidden bg-[var(--theme-bg-app)] select-none ${
+      style={surfaceBackgroundStyle}
+      className={`relative w-full h-full flex-1 min-h-0 overflow-hidden bg-[var(--theme-bg-app)] select-none touch-none ${
         dropActive ? 'ring-2 ring-inset ring-indigo-500' : ''
       } ${
         panning || spacePanKeyDown
@@ -1154,6 +1523,22 @@ export function CanvasSpatialBoard({
             : 'cursor-grab'
       }`}
     >
+      {/* Edge Drag-Snap Preview Indicator when dragging the toolbar to any of the 4 edges */}
+      {draggingEdgePreview && (
+        <div
+          data-testid="board-toolbar-edge-preview"
+          className={`pointer-events-none absolute z-50 border-2 border-dashed border-indigo-500 bg-indigo-500/15 rounded-2xl transition-all ${
+            draggingEdgePreview === 'top'
+              ? 'top-2 inset-x-10 h-12'
+              : draggingEdgePreview === 'bottom'
+                ? 'bottom-2 inset-x-10 h-12'
+                : draggingEdgePreview === 'left'
+                  ? 'left-2 inset-y-10 w-12'
+                  : 'right-2 inset-y-10 w-12'
+          }`}
+        />
+      )}
+
       {/* Drop Overlay Indicator */}
       {dropActive && (
         <div
@@ -1233,10 +1618,10 @@ export function CanvasSpatialBoard({
           <div className="pointer-events-auto max-w-md w-full rounded-2xl bg-[var(--theme-bg-surface)] border border-[var(--theme-border)] p-6 text-center shadow-sm space-y-4">
             <div className="space-y-1.5">
               <h3 className="font-display text-lg font-bold text-[var(--theme-text-primary)]">
-                Your Spatial Study Desk is Ready
+                Your Spatial Study Desk v2 is Ready
               </h3>
               <p className="text-xs text-[var(--theme-text-muted)] leading-relaxed">
-                Arrange lectures, PDFs, notes, mind-map nodes, formulas, and study clusters side by side on one infinite board.
+                Arrange lectures, PDFs, notes, mind-map nodes, formulas, and study clusters with refined touch gestures and a 4-edge movable tools dock.
               </p>
             </div>
             <div className="flex flex-wrap items-center justify-center gap-2">
@@ -1274,6 +1659,7 @@ export function CanvasSpatialBoard({
         style={{
           transform: `translate3d(${board.viewport.panX}px, ${board.viewport.panY}px, 0) scale(${board.viewport.zoom})`,
           transformOrigin: '0 0',
+          willChange: 'transform',
         }}
         className="absolute top-0 left-0 w-0 h-0"
       >
@@ -1299,7 +1685,7 @@ export function CanvasSpatialBoard({
             >
               <div
                 onPointerDown={(e) => startDragZone(zone, e)}
-                className="px-3 py-2 flex items-center justify-between gap-2 cursor-move"
+                className="px-3 py-2 flex items-center justify-between gap-2 cursor-move touch-none"
               >
                 <div className="flex items-center gap-1.5 min-w-0">
                   <button
@@ -1359,6 +1745,22 @@ export function CanvasSpatialBoard({
                 <div className="flex items-center gap-1.5 shrink-0">
                   <button
                     type="button"
+                    aria-label="Center on study cluster"
+                    onClick={() =>
+                      centerViewportOnRect({
+                        x: zone.x,
+                        y: zone.y,
+                        w: zone.w,
+                        h: zone.collapsed ? 42 : zone.h,
+                      })
+                    }
+                    className="p-0.5 rounded text-[var(--theme-text-muted)] hover:text-[var(--theme-accent)] cursor-pointer"
+                    title="Focus viewport on this cluster"
+                  >
+                    <Target className="w-3 h-3" />
+                  </button>
+                  <button
+                    type="button"
                     aria-label="Cycle cluster color"
                     onClick={() => {
                       recordUndoSnapshot();
@@ -1384,9 +1786,9 @@ export function CanvasSpatialBoard({
                 <div
                   onPointerDown={(e) => startResizeZone(zone, e)}
                   title="Resize cluster"
-                  className="absolute right-1 bottom-1 w-4 h-4 cursor-nwse-resize opacity-40 hover:opacity-100 flex items-end justify-end p-0.5"
+                  className="absolute right-1 bottom-1 w-5 h-5 cursor-nwse-resize opacity-45 hover:opacity-100 flex items-end justify-end p-0.5 touch-none"
                 >
-                  <span className="w-2 h-2 border-r-2 border-b-2 border-[var(--theme-text-muted)] rounded-br-xs" />
+                  <span className="w-2.5 h-2.5 border-r-2 border-b-2 border-[var(--theme-text-muted)] rounded-br-xs" />
                 </div>
               )}
             </div>
@@ -1487,7 +1889,7 @@ export function CanvasSpatialBoard({
           </svg>
         )}
 
-        {/* 3. Live Interactive Study Material Cards */}
+        {/* 3. Live Interactive Study Material Cards (with Touch Policy & Per-Window Touch Action) */}
         {board.cards.map((card) => {
           if (collapsedZoneMeta.hiddenCardIds.has(card.tabId)) return null;
           const tab = tabMap.get(card.tabId);
@@ -1498,13 +1900,16 @@ export function CanvasSpatialBoard({
           const overlappingSiblings = overlapMap.get(card.tabId) || [];
           const hasOverlap = overlappingSiblings.length > 0;
           const isOverlapOpen = overlapMenuTabId === card.tabId;
+          const bodyInteractive = isCardBodyInteractive(card);
 
           return (
             <article
               key={card.tabId}
               data-board-node={card.tabId}
               data-testid={`board-card-${card.tabId}`}
+              data-touch-interactive={bodyInteractive ? 'true' : 'false'}
               onPointerDownCapture={() => {
+                setFocusedCardTabId(card.tabId);
                 if (!connectMode && card.zIndex < topNodeZ) {
                   bringBoardCardFront(card.tabId);
                 }
@@ -1528,13 +1933,15 @@ export function CanvasSpatialBoard({
                     ? 'border-cyan-500 ring-2 ring-cyan-500/50'
                     : connectMode
                       ? 'border-indigo-400/70 hover:ring-2 hover:ring-indigo-400/40'
-                      : 'border-[var(--theme-border)] hover:border-[var(--theme-border-strong)]'
+                      : bodyInteractive
+                        ? 'border-[var(--theme-accent)]/65 shadow-lg'
+                        : 'border-[var(--theme-border)] hover:border-[var(--theme-border-strong)]'
               }`}
             >
               <header
                 onPointerDown={(e) => startDragCard(card, e)}
                 onDoubleClick={() => onOpenInStudio(card.tabId)}
-                className={`relative h-9 px-2.5 border-b border-[var(--theme-border)] bg-[var(--theme-bg-elevated)] flex items-center justify-between gap-2 shrink-0 cursor-grab active:cursor-grabbing ${
+                className={`relative h-9 px-2.5 border-b border-[var(--theme-border)] bg-[var(--theme-bg-elevated)] flex items-center justify-between gap-2 shrink-0 cursor-grab active:cursor-grabbing touch-none ${
                   card.collapsed ? 'rounded-xl' : 'rounded-t-xl'
                 }`}
               >
@@ -1650,6 +2057,58 @@ export function CanvasSpatialBoard({
                     </div>
                   )}
 
+                  {/* Per-Window Touch Mode Toggle (Interact vs Pan-Lock) */}
+                  <button
+                    type="button"
+                    data-testid={`board-card-touch-mode-${card.tabId}`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      toggleCardTouchMode(card.tabId, bodyInteractive);
+                    }}
+                    title={
+                      bodyInteractive
+                        ? 'Window Touch: Interactive (tap to Pan-Lock so 1-finger drag pans board)'
+                        : 'Window Touch: Pan-Locked (tap to unlock direct inner touch/scroll)'
+                    }
+                    className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md border text-[10px] font-bold cursor-pointer whitespace-nowrap mr-0.5 transition-colors ${
+                      bodyInteractive
+                        ? 'border-emerald-500/40 bg-emerald-500/12 text-emerald-600 dark:text-emerald-400'
+                        : 'border-[var(--theme-border)] bg-[var(--theme-bg-surface)] text-[var(--theme-text-muted)] hover:text-[var(--theme-accent)]'
+                    }`}
+                  >
+                    {bodyInteractive ? (
+                      <>
+                        <MousePointerClick className="w-2.5 h-2.5 shrink-0" />
+                        <span className="hidden md:inline">Interact</span>
+                      </>
+                    ) : (
+                      <>
+                        <Hand className="w-2.5 h-2.5 shrink-0" />
+                        <span className="hidden md:inline">Pan-Lock</span>
+                      </>
+                    )}
+                  </button>
+
+                  {/* Quick Focus / Center Viewport on Window */}
+                  <button
+                    type="button"
+                    data-testid={`board-card-focus-view-${card.tabId}`}
+                    aria-label={`Center view on ${tab.title}`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      centerViewportOnRect({
+                        x: card.x,
+                        y: card.y,
+                        w: card.w,
+                        h: card.collapsed ? 42 : card.h,
+                      });
+                    }}
+                    title="Center & zoom desk viewport on this window"
+                    className="p-1 rounded-md text-[var(--theme-text-muted)] hover:text-cyan-500 hover:bg-[var(--theme-bg-surface)] cursor-pointer"
+                  >
+                    <Target className="w-3.5 h-3.5" />
+                  </button>
+
                   <button
                     type="button"
                     aria-label={`Open ${tab.title} in Split Studio`}
@@ -1697,9 +2156,34 @@ export function CanvasSpatialBoard({
               {!card.collapsed && (
                 <div
                   data-board-card-body="true"
-                  className="flex-1 min-h-0 overflow-hidden rounded-b-xl select-text cursor-auto"
+                  className="relative flex-1 min-h-0 overflow-hidden rounded-b-xl select-text cursor-auto"
                 >
                   {renderTabContent(tab, { location: 'board', slotZIndex: card.zIndex })}
+
+                  {/* Touch Policy Shield for Pan-Locked / Unfocused Windows (prevents 1-finger pan getting trapped inside iframes) */}
+                  {!bodyInteractive && (
+                    <div
+                      data-testid={`board-card-touch-shield-${card.tabId}`}
+                      onPointerDown={(e) => {
+                        e.stopPropagation();
+                        startViewportPan(e, () => {
+                          setFocusedCardTabId(card.tabId);
+                          bringBoardCardFront(card.tabId);
+                          setCardTouchModeMap((prev) => ({
+                            ...prev,
+                            [card.tabId]: 'interact',
+                          }));
+                        });
+                      }}
+                      title="Drag to pan board · Tap to interact with window"
+                      className="absolute inset-0 z-30 bg-transparent hover:bg-indigo-500/[0.03] flex items-end justify-center pb-2.5 cursor-grab active:cursor-grabbing touch-none transition-colors group/shield"
+                    >
+                      <span className="pointer-events-none px-2.5 py-1 rounded-full bg-slate-900/80 text-white text-[10px] font-semibold shadow-md opacity-0 group-hover/shield:opacity-100 transition-opacity inline-flex items-center gap-1">
+                        <Lock className="w-2.5 h-2.5 text-amber-400" />
+                        <span>Pan-Locked · Tap to Interact or Drag to Pan</span>
+                      </span>
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -1709,51 +2193,51 @@ export function CanvasSpatialBoard({
                     data-testid={`board-resize-n-${card.tabId}`}
                     onPointerDown={(e) => startResizeCard(card, 'n', e)}
                     title="Resize top edge"
-                    className="absolute -top-1 left-3 right-3 h-2 cursor-ns-resize touch-none z-20"
+                    className="absolute -top-1.5 left-4 right-4 h-3 cursor-ns-resize touch-none z-20"
                   />
                   <div
                     data-testid={`board-resize-s-${card.tabId}`}
                     onPointerDown={(e) => startResizeCard(card, 's', e)}
                     title="Resize bottom edge"
-                    className="absolute -bottom-1 left-3 right-3 h-2 cursor-ns-resize touch-none z-20"
+                    className="absolute -bottom-1.5 left-4 right-4 h-3 cursor-ns-resize touch-none z-20"
                   />
                   <div
                     data-testid={`board-resize-e-${card.tabId}`}
                     onPointerDown={(e) => startResizeCard(card, 'e', e)}
                     title="Resize right edge"
-                    className="absolute right-0 -mr-1 top-3 bottom-3 w-2 cursor-ew-resize touch-none z-20"
+                    className="absolute right-0 -mr-1.5 top-4 bottom-4 w-3 cursor-ew-resize touch-none z-20"
                   />
                   <div
                     data-testid={`board-resize-w-${card.tabId}`}
                     onPointerDown={(e) => startResizeCard(card, 'w', e)}
                     title="Resize left edge"
-                    className="absolute left-0 -ml-1 top-3 bottom-3 w-2 cursor-ew-resize touch-none z-20"
+                    className="absolute left-0 -ml-1.5 top-4 bottom-4 w-3 cursor-ew-resize touch-none z-20"
                   />
                   <div
                     data-testid={`board-resize-nw-${card.tabId}`}
                     onPointerDown={(e) => startResizeCard(card, 'nw', e)}
                     title="Resize top-left corner"
-                    className="absolute -top-1 -left-1 w-3.5 h-3.5 cursor-nwse-resize touch-none z-25"
+                    className="absolute -top-1.5 -left-1.5 w-5 h-5 cursor-nwse-resize touch-none z-25"
                   />
                   <div
                     data-testid={`board-resize-ne-${card.tabId}`}
                     onPointerDown={(e) => startResizeCard(card, 'ne', e)}
                     title="Resize top-right corner"
-                    className="absolute -top-1 -right-1 w-3.5 h-3.5 cursor-nesw-resize touch-none z-25"
+                    className="absolute -top-1.5 -right-1.5 w-5 h-5 cursor-nesw-resize touch-none z-25"
                   />
                   <div
                     data-testid={`board-resize-sw-${card.tabId}`}
                     onPointerDown={(e) => startResizeCard(card, 'sw', e)}
                     title="Resize bottom-left corner"
-                    className="absolute -bottom-1 -left-1 w-3.5 h-3.5 cursor-nesw-resize touch-none z-25"
+                    className="absolute -bottom-1.5 -left-1.5 w-5 h-5 cursor-nesw-resize touch-none z-25"
                   />
                   <div
                     data-testid={`board-resize-se-${card.tabId}`}
                     onPointerDown={(e) => startResizeCard(card, 'se', e)}
                     title="Resize bottom-right corner"
-                    className="absolute -bottom-0.5 -right-0.5 w-4 h-4 cursor-nwse-resize touch-none z-25 flex items-end justify-end p-0.5 opacity-45 hover:opacity-100"
+                    className="absolute -bottom-1 -right-1 w-5 h-5 cursor-nwse-resize touch-none z-25 flex items-end justify-end p-1 opacity-55 hover:opacity-100"
                   >
-                    <span className="w-2 h-2 border-r-2 border-b-2 border-[var(--theme-text-muted)] rounded-br-xs" />
+                    <span className="w-2.5 h-2.5 border-r-2 border-b-2 border-[var(--theme-text-muted)] rounded-br-xs" />
                   </div>
                 </>
               )}
@@ -1837,7 +2321,7 @@ export function CanvasSpatialBoard({
 
               <div
                 onPointerDown={(e) => startResizeSticky(sticky, e)}
-                className="absolute right-0.5 bottom-0.5 w-3.5 h-3.5 cursor-nwse-resize opacity-45 hover:opacity-100 flex items-end justify-end p-0.5 touch-none"
+                className="absolute right-0.5 bottom-0.5 w-4 h-4 cursor-nwse-resize opacity-45 hover:opacity-100 flex items-end justify-end p-0.5 touch-none"
               >
                 <span className="w-2 h-2 border-r-2 border-b-2 border-current rounded-br-xs opacity-60" />
               </div>
@@ -1982,7 +2466,7 @@ export function CanvasSpatialBoard({
               {!node.collapsed && (
                 <div
                   onPointerDown={(e) => startResizeCustomNode(node, e)}
-                  className="absolute right-0.5 bottom-0.5 w-3.5 h-3.5 cursor-nwse-resize opacity-45 hover:opacity-100 flex items-end justify-end p-0.5 touch-none"
+                  className="absolute right-0.5 bottom-0.5 w-4 h-4 cursor-nwse-resize opacity-45 hover:opacity-100 flex items-end justify-end p-0.5 touch-none"
                 >
                   <span className="w-2 h-2 border-r-2 border-b-2 border-current rounded-br-xs opacity-60" />
                 </div>
@@ -2007,286 +2491,562 @@ export function CanvasSpatialBoard({
         )}
       </div>
 
-      {/* Non-Overlapping Bottom Tools Dock + Zoom HUD Bar */}
-      <div className="pointer-events-none absolute bottom-3 inset-x-3 z-30 flex items-end justify-between gap-2">
-        <div
-          data-board-hud="true"
-          onClick={(e) => e.stopPropagation()}
-          className="pointer-events-auto relative mx-auto max-w-full flex items-center"
-        >
-          {nodeMenuOpen && (
-            <div className="absolute bottom-full left-4 sm:left-16 mb-2 w-44 rounded-xl border border-[var(--theme-border)] bg-[var(--theme-bg-surface)] shadow-2xl p-1 z-50 text-xs space-y-0.5">
-              {(Object.keys(CUSTOM_NODE_KIND_META) as CanvasBoardCustomNodeKind[]).map((k) => (
-                <button
-                  key={k}
-                  type="button"
-                  data-testid={`dock-node-${k}`}
-                  onClick={() => handleAddCustomNodeAtCenter(k)}
-                  className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg hover:bg-[var(--theme-bg-elevated)] text-left font-medium cursor-pointer"
-                >
-                  {CUSTOM_NODE_KIND_META[k].icon}
-                  <span>{CUSTOM_NODE_KIND_META[k].label}</span>
-                </button>
-              ))}
-            </div>
-          )}
-          {templateMenuOpen && (
-            <div className="absolute bottom-full right-4 sm:right-24 mb-2 w-60 rounded-xl border border-[var(--theme-border)] bg-[var(--theme-bg-surface)] shadow-2xl p-1.5 z-50 text-xs space-y-1">
-              <div className="px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-[var(--theme-text-muted)]">
-                Board Templates
-              </div>
-              {BOARD_TEMPLATE_OPTIONS.map((t) => (
-                <button
-                  key={t.id}
-                  type="button"
-                  data-testid={`board-template-${t.id}`}
-                  onClick={() => {
-                    recordUndoSnapshot();
-                    applyBoardTemplateLayout(t.id);
-                    setTemplateMenuOpen(false);
-                  }}
-                  className="w-full px-2.5 py-1.5 rounded-lg hover:bg-[var(--theme-bg-elevated)] text-left cursor-pointer"
-                >
-                  <p className="font-semibold text-[var(--theme-text-primary)]">{t.label}</p>
-                  <p className="text-[10px] text-[var(--theme-text-muted)]">{t.desc}</p>
-                </button>
-              ))}
-            </div>
-          )}
+      {/* Freely Movable 4-Edge (Top / Bottom / Left / Right) & Hideable Spatial Studio Tools Bar */}
+      <div
+        className={`pointer-events-none absolute z-30 flex ${toolbarContainerPosClass}`}
+      >
+        {toolbarHidden ? (
+          /* Hidden Toolbar Reveal Pill on the active edge */
+          <button
+            type="button"
+            data-board-hud="true"
+            data-testid="board-toolbar-reveal-btn"
+            onClick={(e) => {
+              e.stopPropagation();
+              setToolbarHidden(false);
+            }}
+            title={`Show Spatial Desk Tools Bar (currently docked ${toolbarEdge})`}
+            className="pointer-events-auto inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border border-[var(--theme-border-strong)] bg-[var(--theme-bg-surface)]/95 hover:bg-[var(--theme-bg-elevated)] backdrop-blur-xl shadow-xl text-xs font-bold text-[var(--theme-text-primary)] hover:border-[var(--theme-accent)] cursor-pointer transition-all"
+          >
+            {toolbarEdge === 'top' ? (
+              <ChevronDown className="w-3.5 h-3.5 text-[var(--theme-accent)]" />
+            ) : toolbarEdge === 'left' ? (
+              <ChevronRight className="w-3.5 h-3.5 text-[var(--theme-accent)]" />
+            ) : toolbarEdge === 'right' ? (
+              <ChevronLeft className="w-3.5 h-3.5 text-[var(--theme-accent)]" />
+            ) : (
+              <ChevronUp className="w-3.5 h-3.5 text-[var(--theme-accent)]" />
+            )}
+            <span>Desk Tools ({board.cards.length})</span>
+          </button>
+        ) : (
           <div
-            data-testid="board-bottom-tools-dock"
-            className="flex items-center gap-0.5 p-1 rounded-xl bg-[var(--theme-bg-surface)] border border-[var(--theme-border)] shadow-lg min-w-0 max-w-full overflow-x-auto scrollbar-none"
+            data-board-hud="true"
+            onClick={(e) => e.stopPropagation()}
+            className="pointer-events-auto relative max-w-full max-h-full flex items-center"
           >
-        <button
-          type="button"
-          data-testid="dock-add-material"
-          onClick={() => setCanvasLauncherOpen(true)}
-          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold cursor-pointer whitespace-nowrap shrink-0"
-        >
-          <Plus className="w-3.5 h-3.5" />
-          <span>Material</span>
-        </button>
+            {/* + Node Popover */}
+            {nodeMenuOpen && (
+              <div
+                className={`absolute ${popoverAlignClass} w-48 rounded-xl border border-[var(--theme-border)] bg-[var(--theme-bg-surface)] shadow-2xl p-1.5 z-50 text-xs space-y-0.5`}
+              >
+                <div className="px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-[var(--theme-text-muted)]">
+                  Insert Spatial Node
+                </div>
+                {(Object.keys(CUSTOM_NODE_KIND_META) as CanvasBoardCustomNodeKind[]).map((k) => (
+                  <button
+                    key={k}
+                    type="button"
+                    data-testid={`dock-node-${k}`}
+                    onClick={() => handleAddCustomNodeAtCenter(k)}
+                    className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg hover:bg-[var(--theme-bg-elevated)] text-left font-medium cursor-pointer"
+                  >
+                    {CUSTOM_NODE_KIND_META[k].icon}
+                    <span>{CUSTOM_NODE_KIND_META[k].label}</span>
+                  </button>
+                ))}
+              </div>
+            )}
 
-        {/* + Node Menu Button */}
-        <div className="relative shrink-0">
-          <button
-            type="button"
-            data-testid="dock-add-node"
-            onClick={(e) => {
-              e.stopPropagation();
-              setNodeMenuOpen((v) => !v);
-              setTemplateMenuOpen(false);
-            }}
-            className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-medium text-[var(--theme-text-secondary)] hover:bg-[var(--theme-bg-elevated)] cursor-pointer whitespace-nowrap"
-            title="Insert Mind Map, Formula, Excerpt, Text or Image node"
-          >
-            <Network className="w-3.5 h-3.5 text-violet-500" />
-            <span className="hidden sm:inline">+ Node</span>
-          </button>
-        </div>
+            {/* Templates Popover */}
+            {templateMenuOpen && (
+              <div
+                className={`absolute ${popoverAlignClass} w-60 rounded-xl border border-[var(--theme-border)] bg-[var(--theme-bg-surface)] shadow-2xl p-1.5 z-50 text-xs space-y-1`}
+              >
+                <div className="px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-[var(--theme-text-muted)]">
+                  Board Templates
+                </div>
+                {BOARD_TEMPLATE_OPTIONS.map((t) => (
+                  <button
+                    key={t.id}
+                    type="button"
+                    data-testid={`board-template-${t.id}`}
+                    onClick={() => {
+                      recordUndoSnapshot();
+                      applyBoardTemplateLayout(t.id);
+                      setTemplateMenuOpen(false);
+                    }}
+                    className="w-full px-2.5 py-1.5 rounded-lg hover:bg-[var(--theme-bg-elevated)] text-left cursor-pointer"
+                  >
+                    <p className="font-semibold text-[var(--theme-text-primary)]">{t.label}</p>
+                    <p className="text-[10px] text-[var(--theme-text-muted)]">{t.desc}</p>
+                  </button>
+                ))}
+              </div>
+            )}
 
-        <button
-          type="button"
-          data-testid="dock-add-note"
-          onClick={() => createAndOpenNoteInCanvas('', '', '', 'active-pane')}
-          className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-medium text-[var(--theme-text-secondary)] hover:bg-[var(--theme-bg-elevated)] cursor-pointer whitespace-nowrap shrink-0"
-          title="Create quick study note card"
-        >
-          <FilePlus2 className="w-3.5 h-3.5 text-indigo-500" />
-          <span className="hidden sm:inline">Note</span>
-        </button>
+            {/* Find / Jump to Card Popover */}
+            {findCardMenuOpen && (
+              <div
+                data-testid="board-find-card-popover"
+                className={`absolute ${popoverAlignClass} w-68 rounded-xl border border-[var(--theme-border)] bg-[var(--theme-bg-surface)] shadow-2xl p-2 z-50 text-xs space-y-2`}
+              >
+                <div className="flex items-center gap-1.5 px-2 py-1 rounded-lg border border-[var(--theme-border)] bg-[var(--theme-bg-elevated)]">
+                  <Search className="w-3.5 h-3.5 text-[var(--theme-text-muted)] shrink-0" />
+                  <input
+                    type="text"
+                    autoFocus
+                    value={findCardQuery}
+                    onChange={(e) => setFindCardQuery(e.target.value)}
+                    placeholder="Jump to window, node, or cluster..."
+                    className="flex-1 bg-transparent text-xs focus:outline-none"
+                  />
+                </div>
+                <div className="max-h-48 overflow-y-auto space-y-1">
+                  {searchableBoardItems.length === 0 ? (
+                    <p className="py-3 text-center text-[11px] text-[var(--theme-text-muted)]">
+                      No matching items on this desk.
+                    </p>
+                  ) : (
+                    searchableBoardItems.map((it) => (
+                      <button
+                        key={it.id}
+                        type="button"
+                        data-testid={`board-jump-item-${it.id}`}
+                        onClick={() => {
+                          centerViewportOnRect(it.rect);
+                          if (it.tabId) {
+                            setFocusedCardTabId(it.tabId);
+                            bringBoardCardFront(it.tabId);
+                          }
+                          setFindCardMenuOpen(false);
+                        }}
+                        className="w-full px-2.5 py-1.5 rounded-lg hover:bg-[var(--theme-bg-elevated)] flex items-center justify-between gap-2 text-left cursor-pointer"
+                      >
+                        <span className="truncate font-semibold text-[var(--theme-text-primary)]">
+                          {it.title}
+                        </span>
+                        <span className="text-[9.5px] font-mono text-[var(--theme-accent)] shrink-0">
+                          {it.subtitle}
+                        </span>
+                      </button>
+                    ))
+                  )}
+                </div>
+              </div>
+            )}
 
-        <button
-          type="button"
-          data-testid="dock-add-sticky"
-          onClick={handleAddStickyAtCenter}
-          className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-medium text-[var(--theme-text-secondary)] hover:bg-[var(--theme-bg-elevated)] cursor-pointer whitespace-nowrap shrink-0"
-          title="Drop sticky note on desk"
-        >
-          <StickyNote className="w-3.5 h-3.5 text-amber-500" />
-          <span className="hidden sm:inline">Sticky</span>
-        </button>
+            {/* Touch Policy, 4-Edge Position & Canvas Surface Popover */}
+            {touchPolicyMenuOpen && (
+              <div
+                data-testid="board-touch-policy-popover"
+                className={`absolute ${popoverAlignClass} w-72 rounded-2xl border border-[var(--theme-border-strong)] bg-[var(--theme-bg-surface)] shadow-2xl p-3 z-50 text-xs space-y-3`}
+              >
+                <div className="space-y-1">
+                  <div className="text-[10px] font-bold uppercase tracking-wider text-[var(--theme-text-muted)]">
+                    Window Touch Policy
+                  </div>
+                  {(
+                    [
+                      {
+                        id: 'smart-focus',
+                        label: 'Smart Focus (Recommended)',
+                        desc: 'Focused window accepts inner touch; unfocused windows pan board & tap to unlock.',
+                      },
+                      {
+                        id: 'direct-interact',
+                        label: 'Direct Interact All',
+                        desc: 'All windows accept inner touch/scroll immediately; drag headers to move.',
+                      },
+                      {
+                        id: 'pan-first',
+                        label: 'Pan-First Guard',
+                        desc: '1-finger drag always pans board unless a window is set to Interact.',
+                      },
+                    ] as const
+                  ).map((tp) => (
+                    <button
+                      key={tp.id}
+                      type="button"
+                      data-testid={`board-touch-policy-${tp.id}`}
+                      onClick={() => handleSetTouchPolicy(tp.id)}
+                      className={`w-full p-2 rounded-xl border text-left cursor-pointer transition-colors ${
+                        touchPolicy === tp.id
+                          ? 'border-[var(--theme-accent)] bg-[var(--theme-accent)]/12 text-[var(--theme-text-primary)]'
+                          : 'border-[var(--theme-border)] hover:bg-[var(--theme-bg-elevated)] text-[var(--theme-text-secondary)]'
+                      }`}
+                    >
+                      <div className="font-bold text-xs">{tp.label}</div>
+                      <div className="text-[10.5px] text-[var(--theme-text-muted)] leading-snug mt-0.5">
+                        {tp.desc}
+                      </div>
+                    </button>
+                  ))}
+                </div>
 
-        <button
-          type="button"
-          data-testid="dock-add-zone"
-          onClick={handleAddZoneAtCenter}
-          className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-medium text-[var(--theme-text-secondary)] hover:bg-[var(--theme-bg-elevated)] cursor-pointer whitespace-nowrap shrink-0"
-          title="Add study cluster frame"
-        >
-          <FolderPlus className="w-3.5 h-3.5 text-sky-500" />
-          <span className="hidden sm:inline">Zone</span>
-        </button>
+                <div className="space-y-1 border-t border-[var(--theme-border)] pt-2">
+                  <div className="text-[10px] font-bold uppercase tracking-wider text-[var(--theme-text-muted)]">
+                    Move Tools Bar to Edge
+                  </div>
+                  <div className="grid grid-cols-4 gap-1">
+                    {(['top', 'bottom', 'left', 'right'] as const).map((edge) => (
+                      <button
+                        key={edge}
+                        type="button"
+                        data-testid={`board-toolbar-edge-${edge}`}
+                        onClick={() => handleSetToolbarEdge(edge)}
+                        className={`py-1.5 rounded-lg border text-[11px] font-bold capitalize cursor-pointer ${
+                          toolbarEdge === edge
+                            ? 'bg-indigo-600 text-white border-indigo-600'
+                            : 'border-[var(--theme-border)] bg-[var(--theme-bg-elevated)] text-[var(--theme-text-secondary)]'
+                        }`}
+                      >
+                        {edge}
+                      </button>
+                    ))}
+                  </div>
+                </div>
 
-        <button
-          type="button"
-          data-testid="dock-connect"
-          onClick={() => {
-            setConnectMode((v) => !v);
-            setConnectFromId(null);
-          }}
-          className={`inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-medium cursor-pointer whitespace-nowrap shrink-0 transition-colors ${
-            connectMode
-              ? 'bg-indigo-600 text-white'
-              : 'text-[var(--theme-text-secondary)] hover:bg-[var(--theme-bg-elevated)]'
-          }`}
-          title="Draw concept link between two items"
-        >
-          <Link2 className="w-3.5 h-3.5" />
-          <span className="hidden sm:inline">Link</span>
-        </button>
+                <div className="space-y-1 border-t border-[var(--theme-border)] pt-2">
+                  <div className="text-[10px] font-bold uppercase tracking-wider text-[var(--theme-text-muted)]">
+                    Desk Surface Pattern
+                  </div>
+                  <div className="grid grid-cols-3 gap-1">
+                    {(['dots', 'grid', 'clean'] as const).map((pat) => (
+                      <button
+                        key={pat}
+                        type="button"
+                        data-testid={`board-bg-pattern-${pat}`}
+                        onClick={() => handleSetBgPattern(pat)}
+                        className={`py-1 rounded-lg border text-[11px] font-bold capitalize cursor-pointer ${
+                          bgPattern === pat
+                            ? 'bg-indigo-600 text-white border-indigo-600'
+                            : 'border-[var(--theme-border)] bg-[var(--theme-bg-elevated)] text-[var(--theme-text-secondary)]'
+                        }`}
+                      >
+                        {pat}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            )}
 
-        <button
-          type="button"
-          data-testid="dock-marquee-select"
-          aria-pressed={selectToolActive}
-          onClick={() => setSelectToolActive((v) => !v)}
-          className={`inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-medium cursor-pointer whitespace-nowrap shrink-0 transition-colors ${
-            selectToolActive
-              ? 'bg-cyan-600 text-white'
-              : 'text-[var(--theme-text-secondary)] hover:bg-[var(--theme-bg-elevated)]'
-          }`}
-          title="Marquee multi-select tool (or hold Shift + drag)"
-        >
-          <BoxSelect className="w-3.5 h-3.5" />
-          <span className="hidden md:inline">Select</span>
-        </button>
+            {/* Main Movable Tools Dock (Adapts between Horizontal Bar for Top/Bottom and Vertical Rail for Left/Right) */}
+            <div
+              data-testid="board-bottom-tools-dock"
+              data-toolbar-orientation={isVerticalToolbar ? 'vertical' : 'horizontal'}
+              className={`flex ${
+                isVerticalToolbar
+                  ? 'flex-col items-center gap-1 p-1.5 max-h-[82vh] overflow-y-auto'
+                  : 'flex-row items-center gap-1 p-1.5 max-w-[95vw] overflow-x-auto'
+              } rounded-2xl bg-[var(--theme-bg-surface)]/95 backdrop-blur-xl border border-[var(--theme-border-strong)] shadow-2xl scrollbar-none`}
+            >
+              {/* Drag-to-Any-Edge Handle / 1-Tap Edge Cycle Button */}
+              <button
+                type="button"
+                data-testid="board-toolbar-edge-cycle"
+                onPointerDown={startToolbarEdgeDrag}
+                title={`Drag to move toolbar to Top, Bottom, Left, or Right edge (or tap to cycle · currently ${toolbarEdge})`}
+                className="p-1.5 rounded-lg text-[var(--theme-text-muted)] hover:text-[var(--theme-accent)] hover:bg-[var(--theme-bg-elevated)] cursor-grab active:cursor-grabbing shrink-0 touch-none"
+              >
+                <GripHorizontal className={`w-3.5 h-3.5 ${isVerticalToolbar ? 'rotate-90' : ''}`} />
+              </button>
 
-        {/* Board Templates Picker */}
-        <div className="relative shrink-0">
-          <button
-            type="button"
-            data-testid="dock-board-templates"
-            onClick={(e) => {
-              e.stopPropagation();
-              setTemplateMenuOpen((v) => !v);
-              setNodeMenuOpen(false);
-            }}
-            className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-medium text-[var(--theme-text-secondary)] hover:bg-[var(--theme-bg-elevated)] cursor-pointer whitespace-nowrap"
-            title="Apply Spatial Board Template"
-          >
-            <LayoutTemplate className="w-3.5 h-3.5 text-emerald-500" />
-            <span className="hidden lg:inline">Templates</span>
-          </button>
-        </div>
+              <button
+                type="button"
+                data-testid="dock-add-material"
+                onClick={() => setCanvasLauncherOpen(true)}
+                className="inline-flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold cursor-pointer whitespace-nowrap shrink-0"
+                title="Add study material from Launchpad"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                {!isVerticalToolbar && <span>Material</span>}
+              </button>
 
-        <button
-          type="button"
-          data-testid="dock-snap-toggle"
-          aria-pressed={snapToGrid}
-          onClick={() => setSnapToGrid((v) => !v)}
-          className={`inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-medium cursor-pointer whitespace-nowrap shrink-0 transition-colors ${
-            snapToGrid
-              ? 'bg-emerald-600 text-white'
-              : 'text-[var(--theme-text-secondary)] hover:bg-[var(--theme-bg-elevated)]'
-          }`}
-          title="Snap to 24px spatial grid"
-        >
-          <Magnet className="w-3.5 h-3.5" />
-        </button>
+              <button
+                type="button"
+                data-testid="dock-add-node"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setNodeMenuOpen((v) => !v);
+                  setTemplateMenuOpen(false);
+                  setTouchPolicyMenuOpen(false);
+                  setFindCardMenuOpen(false);
+                }}
+                className="inline-flex items-center justify-center gap-1 px-2 py-1.5 rounded-lg text-xs font-medium text-[var(--theme-text-secondary)] hover:bg-[var(--theme-bg-elevated)] cursor-pointer whitespace-nowrap shrink-0"
+                title="Insert Mind Map, Formula, Excerpt, Text or Image node"
+              >
+                <Network className="w-3.5 h-3.5 text-violet-500" />
+                {!isVerticalToolbar && <span className="hidden sm:inline">+ Node</span>}
+              </button>
 
-        <div className="w-px h-4 bg-[var(--theme-border)] mx-0.5 shrink-0" />
+              <button
+                type="button"
+                data-testid="dock-add-note"
+                onClick={() => createAndOpenNoteInCanvas('', '', '', 'active-pane')}
+                className="inline-flex items-center justify-center gap-1 px-2 py-1.5 rounded-lg text-xs font-medium text-[var(--theme-text-secondary)] hover:bg-[var(--theme-bg-elevated)] cursor-pointer whitespace-nowrap shrink-0"
+                title="Create quick study note card"
+              >
+                <FilePlus2 className="w-3.5 h-3.5 text-indigo-500" />
+                {!isVerticalToolbar && <span className="hidden sm:inline">Note</span>}
+              </button>
 
-        <button
-          type="button"
-          data-testid="dock-board-undo"
-          disabled={historyStack.past.length === 0}
-          onClick={handleBoardUndo}
-          className="p-1.5 rounded-lg text-[var(--theme-text-secondary)] hover:bg-[var(--theme-bg-elevated)] disabled:opacity-35 cursor-pointer shrink-0"
-          title="Undo board action"
-        >
-          <Undo2 className="w-3.5 h-3.5" />
-        </button>
-        <button
-          type="button"
-          data-testid="dock-board-redo"
-          disabled={historyStack.future.length === 0}
-          onClick={handleBoardRedo}
-          className="p-1.5 rounded-lg text-[var(--theme-text-secondary)] hover:bg-[var(--theme-bg-elevated)] disabled:opacity-35 cursor-pointer shrink-0"
-          title="Redo board action"
-        >
-          <Redo2 className="w-3.5 h-3.5" />
-        </button>
+              <button
+                type="button"
+                data-testid="dock-add-sticky"
+                onClick={handleAddStickyAtCenter}
+                className="inline-flex items-center justify-center gap-1 px-2 py-1.5 rounded-lg text-xs font-medium text-[var(--theme-text-secondary)] hover:bg-[var(--theme-bg-elevated)] cursor-pointer whitespace-nowrap shrink-0"
+                title="Drop sticky note on desk"
+              >
+                <StickyNote className="w-3.5 h-3.5 text-amber-500" />
+                {!isVerticalToolbar && <span className="hidden sm:inline">Sticky</span>}
+              </button>
 
-        <button
-          type="button"
-          data-testid="dock-collapse-all"
-          onClick={() => toggleAllBoardCardsCollapse()}
-          className="p-1.5 rounded-lg text-[var(--theme-text-secondary)] hover:bg-[var(--theme-bg-elevated)] cursor-pointer shrink-0"
-          title={anyCardExpanded ? 'Collapse all cards' : 'Expand all cards'}
-        >
-          {anyCardExpanded ? (
-            <Minimize2 className="w-3.5 h-3.5 text-slate-500" />
-          ) : (
-            <Maximize2 className="w-3.5 h-3.5 text-indigo-500" />
-          )}
-        </button>
-        <button
-          type="button"
-          data-testid="dock-tidy"
-          onClick={() => {
-            recordUndoSnapshot();
-            tidyActiveBoard();
-          }}
-          className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-medium text-[var(--theme-text-secondary)] hover:bg-[var(--theme-bg-elevated)] cursor-pointer whitespace-nowrap shrink-0"
-          title="Arrange all desk cards neatly"
-        >
-          <LayoutGrid className="w-3.5 h-3.5 text-indigo-500" />
-          <span className="hidden lg:inline">Tidy</span>
-        </button>
-          <button
-            type="button"
-            data-testid="dock-fit"
-            onClick={fitActiveBoard}
-            className="sm:hidden inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-medium text-[var(--theme-text-secondary)] hover:bg-[var(--theme-bg-elevated)] cursor-pointer whitespace-nowrap shrink-0"
-            title="Fit all cards into viewport"
-          >
-            <Scan className="w-3.5 h-3.5 text-cyan-500" />
-          </button>
+              <button
+                type="button"
+                data-testid="dock-add-zone"
+                onClick={handleAddZoneAtCenter}
+                className="inline-flex items-center justify-center gap-1 px-2 py-1.5 rounded-lg text-xs font-medium text-[var(--theme-text-secondary)] hover:bg-[var(--theme-bg-elevated)] cursor-pointer whitespace-nowrap shrink-0"
+                title="Add study cluster frame"
+              >
+                <FolderPlus className="w-3.5 h-3.5 text-sky-500" />
+                {!isVerticalToolbar && <span className="hidden sm:inline">Zone</span>}
+              </button>
+
+              <button
+                type="button"
+                data-testid="dock-connect"
+                onClick={() => {
+                  setConnectMode((v) => !v);
+                  setConnectFromId(null);
+                }}
+                className={`inline-flex items-center justify-center gap-1 px-2 py-1.5 rounded-lg text-xs font-medium cursor-pointer whitespace-nowrap shrink-0 transition-colors ${
+                  connectMode
+                    ? 'bg-indigo-600 text-white'
+                    : 'text-[var(--theme-text-secondary)] hover:bg-[var(--theme-bg-elevated)]'
+                }`}
+                title="Draw concept link between two items"
+              >
+                <Link2 className="w-3.5 h-3.5" />
+                {!isVerticalToolbar && <span className="hidden sm:inline">Link</span>}
+              </button>
+
+              <button
+                type="button"
+                data-testid="dock-marquee-select"
+                aria-pressed={selectToolActive}
+                onClick={() => setSelectToolActive((v) => !v)}
+                className={`inline-flex items-center justify-center gap-1 px-2 py-1.5 rounded-lg text-xs font-medium cursor-pointer whitespace-nowrap shrink-0 transition-colors ${
+                  selectToolActive
+                    ? 'bg-cyan-600 text-white'
+                    : 'text-[var(--theme-text-secondary)] hover:bg-[var(--theme-bg-elevated)]'
+                }`}
+                title="Marquee multi-select tool (or hold Shift + drag)"
+              >
+                <BoxSelect className="w-3.5 h-3.5" />
+                {!isVerticalToolbar && <span className="hidden md:inline">Select</span>}
+              </button>
+
+              <button
+                type="button"
+                data-testid="dock-board-templates"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setTemplateMenuOpen((v) => !v);
+                  setNodeMenuOpen(false);
+                  setTouchPolicyMenuOpen(false);
+                  setFindCardMenuOpen(false);
+                }}
+                className="inline-flex items-center justify-center gap-1 px-2 py-1.5 rounded-lg text-xs font-medium text-[var(--theme-text-secondary)] hover:bg-[var(--theme-bg-elevated)] cursor-pointer whitespace-nowrap shrink-0"
+                title="Apply Spatial Board Template"
+              >
+                <LayoutTemplate className="w-3.5 h-3.5 text-emerald-500" />
+                {!isVerticalToolbar && <span className="hidden lg:inline">Templates</span>}
+              </button>
+
+              {/* Find / Jump to Window on Desk */}
+              <button
+                type="button"
+                data-testid="dock-find-card"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setFindCardMenuOpen((v) => !v);
+                  setNodeMenuOpen(false);
+                  setTemplateMenuOpen(false);
+                  setTouchPolicyMenuOpen(false);
+                }}
+                className={`inline-flex items-center justify-center gap-1 px-2 py-1.5 rounded-lg text-xs font-medium cursor-pointer whitespace-nowrap shrink-0 ${
+                  findCardMenuOpen
+                    ? 'bg-indigo-600 text-white'
+                    : 'text-[var(--theme-text-secondary)] hover:bg-[var(--theme-bg-elevated)]'
+                }`}
+                title="Find & jump to any window or cluster on the desk"
+              >
+                <Compass className="w-3.5 h-3.5 text-cyan-500" />
+                {!isVerticalToolbar && <span className="hidden lg:inline">Jump</span>}
+              </button>
+
+              {/* Touch Policy & 4-Edge Settings Button */}
+              <button
+                type="button"
+                data-testid="dock-touch-policy-btn"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setTouchPolicyMenuOpen((v) => !v);
+                  setNodeMenuOpen(false);
+                  setTemplateMenuOpen(false);
+                  setFindCardMenuOpen(false);
+                }}
+                className={`inline-flex items-center justify-center gap-1 px-2 py-1.5 rounded-lg text-xs font-semibold cursor-pointer whitespace-nowrap shrink-0 ${
+                  touchPolicyMenuOpen
+                    ? 'bg-indigo-600 text-white'
+                    : 'bg-[var(--theme-bg-elevated)] text-[var(--theme-text-primary)] hover:border-[var(--theme-accent)]'
+                }`}
+                title="Touch Policy, 4-Edge Toolbar Placement & Grid Pattern"
+              >
+                <Hand className="w-3.5 h-3.5 text-amber-500" />
+                {!isVerticalToolbar && (
+                  <span className="hidden md:inline">
+                    {touchPolicy === 'smart-focus'
+                      ? 'Smart Touch'
+                      : touchPolicy === 'direct-interact'
+                        ? 'Direct Touch'
+                        : 'Pan-First'}
+                  </span>
+                )}
+              </button>
+
+              <button
+                type="button"
+                data-testid="dock-snap-toggle"
+                aria-pressed={snapToGrid}
+                onClick={() => setSnapToGrid((v) => !v)}
+                className={`inline-flex items-center justify-center gap-1 px-2 py-1.5 rounded-lg text-xs font-medium cursor-pointer whitespace-nowrap shrink-0 transition-colors ${
+                  snapToGrid
+                    ? 'bg-emerald-600 text-white'
+                    : 'text-[var(--theme-text-secondary)] hover:bg-[var(--theme-bg-elevated)]'
+                }`}
+                title="Snap to 24px spatial grid"
+              >
+                <Magnet className="w-3.5 h-3.5" />
+              </button>
+
+              <div
+                className={
+                  isVerticalToolbar
+                    ? 'h-px w-5 bg-[var(--theme-border)] my-0.5 shrink-0'
+                    : 'w-px h-4 bg-[var(--theme-border)] mx-0.5 shrink-0'
+                }
+              />
+
+              <button
+                type="button"
+                data-testid="dock-board-undo"
+                disabled={historyStack.past.length === 0}
+                onClick={handleBoardUndo}
+                className="p-1.5 rounded-lg text-[var(--theme-text-secondary)] hover:bg-[var(--theme-bg-elevated)] disabled:opacity-35 cursor-pointer shrink-0"
+                title="Undo board action"
+              >
+                <Undo2 className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                data-testid="dock-board-redo"
+                disabled={historyStack.future.length === 0}
+                onClick={handleBoardRedo}
+                className="p-1.5 rounded-lg text-[var(--theme-text-secondary)] hover:bg-[var(--theme-bg-elevated)] disabled:opacity-35 cursor-pointer shrink-0"
+                title="Redo board action"
+              >
+                <Redo2 className="w-3.5 h-3.5" />
+              </button>
+
+              <button
+                type="button"
+                data-testid="dock-collapse-all"
+                onClick={() => toggleAllBoardCardsCollapse()}
+                className="p-1.5 rounded-lg text-[var(--theme-text-secondary)] hover:bg-[var(--theme-bg-elevated)] cursor-pointer shrink-0"
+                title={anyCardExpanded ? 'Collapse all cards' : 'Expand all cards'}
+              >
+                {anyCardExpanded ? (
+                  <Minimize2 className="w-3.5 h-3.5 text-slate-500" />
+                ) : (
+                  <Maximize2 className="w-3.5 h-3.5 text-indigo-500" />
+                )}
+              </button>
+
+              <button
+                type="button"
+                data-testid="dock-tidy"
+                onClick={() => {
+                  recordUndoSnapshot();
+                  tidyActiveBoard();
+                }}
+                className="inline-flex items-center justify-center gap-1 px-2 py-1.5 rounded-lg text-xs font-medium text-[var(--theme-text-secondary)] hover:bg-[var(--theme-bg-elevated)] cursor-pointer whitespace-nowrap shrink-0"
+                title="Arrange all desk cards neatly"
+              >
+                <LayoutGrid className="w-3.5 h-3.5 text-indigo-500" />
+                {!isVerticalToolbar && <span className="hidden lg:inline">Tidy</span>}
+              </button>
+
+              <div
+                className={
+                  isVerticalToolbar
+                    ? 'h-px w-5 bg-[var(--theme-border)] my-0.5 shrink-0'
+                    : 'w-px h-4 bg-[var(--theme-border)] mx-0.5 shrink-0'
+                }
+              />
+
+              {/* Integrated Zoom & Fit Controls */}
+              <button
+                type="button"
+                aria-label="Zoom out board"
+                onClick={() => handleZoomStep(-0.12)}
+                className="p-1.5 rounded-lg text-[var(--theme-text-secondary)] hover:bg-[var(--theme-bg-elevated)] cursor-pointer shrink-0"
+                title="Zoom Out"
+              >
+                <Minus className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setBoardViewport({ panX: 0, panY: 0, zoom: 1 }, true)}
+                title="Reset to 100% and origin"
+                className="px-1.5 py-1 rounded-lg font-mono text-[11px] font-semibold tabular-nums text-[var(--theme-text-primary)] hover:bg-[var(--theme-bg-elevated)] cursor-pointer shrink-0"
+              >
+                {zoomPct}%
+              </button>
+              <button
+                type="button"
+                aria-label="Zoom in board"
+                onClick={() => handleZoomStep(0.12)}
+                className="p-1.5 rounded-lg text-[var(--theme-text-secondary)] hover:bg-[var(--theme-bg-elevated)] cursor-pointer shrink-0"
+                title="Zoom In"
+              >
+                <Plus className="w-3.5 h-3.5" />
+              </button>
+
+              <button
+                type="button"
+                data-testid="board-fit-btn"
+                onClick={fitActiveBoard}
+                title="Fit all cards into view"
+                className="inline-flex items-center justify-center gap-1 px-2 py-1.5 rounded-lg text-[11px] font-semibold text-[var(--theme-text-secondary)] hover:bg-[var(--theme-bg-elevated)] cursor-pointer whitespace-nowrap shrink-0"
+              >
+                <Scan className="w-3.5 h-3.5 text-cyan-500" />
+                {!isVerticalToolbar && <span className="hidden sm:inline">Fit</span>}
+              </button>
+              <button
+                type="button"
+                data-testid="dock-fit"
+                onClick={fitActiveBoard}
+                className="hidden"
+                aria-hidden="true"
+              />
+
+              {/* Hide Tools Bar Button */}
+              <button
+                type="button"
+                data-testid="board-toolbar-hide-btn"
+                aria-label="Hide Spatial Desk Tools Bar"
+                onClick={() => setToolbarHidden(true)}
+                title="Hide Spatial Desk Tools Bar"
+                className="p-1.5 rounded-lg text-[var(--theme-text-muted)] hover:text-rose-500 hover:bg-[var(--theme-bg-elevated)] cursor-pointer shrink-0"
+              >
+                <EyeOff className="w-3.5 h-3.5" />
+              </button>
+            </div>
           </div>
-        </div>
-
-        {/* Bottom-Right Zoom & Fit HUD */}
-        <div
-          data-board-hud="true"
-          className="pointer-events-auto hidden sm:flex shrink-0 items-center gap-0.5 p-1 rounded-xl bg-[var(--theme-bg-surface)] border border-[var(--theme-border)] shadow-lg text-xs"
-        >
-          <button
-            type="button"
-            aria-label="Zoom out board"
-            onClick={() => handleZoomStep(-0.12)}
-            className="p-1.5 rounded-lg text-[var(--theme-text-secondary)] hover:bg-[var(--theme-bg-elevated)] cursor-pointer"
-          >
-            <Minus className="w-3.5 h-3.5" />
-          </button>
-          <button
-            type="button"
-            onClick={() => setBoardViewport({ panX: 0, panY: 0, zoom: 1 }, true)}
-            title="Reset to 100% and origin"
-            className="px-2 py-1 rounded-lg font-mono text-[11px] font-semibold tabular-nums text-[var(--theme-text-primary)] hover:bg-[var(--theme-bg-elevated)] cursor-pointer min-w-[46px]"
-          >
-            {zoomPct}%
-          </button>
-          <button
-            type="button"
-            aria-label="Zoom in board"
-            onClick={() => handleZoomStep(0.12)}
-            className="p-1.5 rounded-lg text-[var(--theme-text-secondary)] hover:bg-[var(--theme-bg-elevated)] cursor-pointer"
-          >
-            <Plus className="w-3.5 h-3.5" />
-          </button>
-          <div className="w-px h-4 bg-[var(--theme-border)] mx-0.5" />
-          <button
-            type="button"
-            data-testid="board-fit-btn"
-            onClick={fitActiveBoard}
-            title="Fit all cards into view"
-            className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-semibold text-[var(--theme-text-secondary)] hover:bg-[var(--theme-bg-elevated)] cursor-pointer whitespace-nowrap"
-          >
-            <Scan className="w-3.5 h-3.5" />
-            <span>Fit</span>
-          </button>
-        </div>
+        )}
       </div>
     </div>
   );

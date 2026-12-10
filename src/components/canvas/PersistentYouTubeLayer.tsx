@@ -650,10 +650,10 @@ function SinglePersistentYoutubeHost({
             }
           : {
               position: 'fixed',
-              left: '0px',
-              top: '0px',
-              width: '320px',
-              height: '180px',
+              left: '-9999px',
+              top: '-9999px',
+              width: '1px',
+              height: '1px',
               zIndex: -1,
               opacity: 0,
               visibility: 'hidden',

@@ -23,6 +23,7 @@ import {
   Shuffle,
   SlidersHorizontal,
   Sparkles,
+  Trash2,
   X,
   Youtube,
 } from 'lucide-react';
@@ -708,6 +709,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     cyclePomodoroMode,
     dismissAlarm,
     setLaunchpadMode,
+    recycleBinItems,
+    restoreFromRecycleBin,
+    deletePermanentlyFromRecycleBin,
+    emptyRecycleBin,
     toast,
     showToast,
   } = useStudy();
@@ -1536,8 +1541,8 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           </div>
         )}
 
-        {/* Section Focus Docked Control Bar (Non-overlapping, clean typography) */}
-        {hideChromeForSectionFocus && (
+        {/* Section Focus Docked Control Bar (Non-overlapping, clean typography; Canvas integrates these into its own Action Strip) */}
+        {hideChromeForSectionFocus && activeSection !== 'canvas' && (
           <header
             data-testid="focus-mode-dock-bar"
             className="h-10 px-3 md:px-4 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex items-center justify-between gap-2 shrink-0 z-30 no-print"
@@ -1814,6 +1819,89 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               }}
               showToast={showToast}
             />
+
+            {/* Recycle Bin (Bin) — Soft-Deleted Resources, Notes & Study Outputs */}
+            <div
+              data-testid="global-settings-recycle-bin"
+              className="pt-3 border-t border-slate-200 dark:border-slate-800 space-y-2.5"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5">
+                  <Trash2 className="w-4 h-4 text-rose-500" />
+                  <div>
+                    <div className="text-xs font-bold text-slate-900 dark:text-slate-100">
+                      Recycle Bin ({recycleBinItems.length})
+                    </div>
+                    <div className="text-[11px] text-slate-500">
+                      Deleted resources, notes, flashcards &amp; Study Studio outputs are stored here before permanent deletion.
+                    </div>
+                  </div>
+                </div>
+                {recycleBinItems.length > 0 && (
+                  <button
+                    type="button"
+                    data-testid="global-settings-empty-bin-btn"
+                    onClick={emptyRecycleBin}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-rose-500/40 text-rose-500 hover:bg-rose-500/10 text-[11px] font-bold cursor-pointer shrink-0"
+                  >
+                    <Trash2 className="w-3 h-3" /> Empty Bin
+                  </button>
+                )}
+              </div>
+
+              {recycleBinItems.length === 0 ? (
+                <div
+                  data-testid="global-settings-bin-empty"
+                  className="rounded-xl border border-dashed border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-900/40 px-3 py-4 text-center text-xs text-slate-500"
+                >
+                  Recycle Bin is empty. Items deleted from Launchpad, Resource Library, Smart Notes, or Study Studio appear here.
+                </div>
+              ) : (
+                <div className="space-y-1.5 max-h-48 overflow-y-auto pr-1">
+                  {recycleBinItems.map((item) => (
+                    <div
+                      key={`${item.entityKind}-${item.id}`}
+                      data-testid={`global-settings-bin-item-${item.entityKind}-${item.id}`}
+                      className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/60 px-3 py-2 flex items-center justify-between gap-2"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5">
+                          <span className="px-1.5 py-0.5 rounded bg-slate-200 dark:bg-slate-800 text-[10px] font-bold uppercase text-slate-600 dark:text-slate-300">
+                            {item.subKind}
+                          </span>
+                          <span className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
+                            {item.title}
+                          </span>
+                        </div>
+                        <div className="text-[11px] text-slate-500 truncate mt-0.5">
+                          {item.subjectCode} · {item.subtitle}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          type="button"
+                          data-testid={`global-settings-bin-restore-${item.entityKind}-${item.id}`}
+                          onClick={() => restoreFromRecycleBin(item.entityKind, item.id)}
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-semibold cursor-pointer"
+                          title="Restore item"
+                        >
+                          <RotateCcw className="w-3 h-3" /> Restore
+                        </button>
+                        <button
+                          type="button"
+                          data-testid={`global-settings-bin-delete-perm-${item.entityKind}-${item.id}`}
+                          onClick={() => deletePermanentlyFromRecycleBin(item.entityKind, item.id)}
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-rose-500/40 text-rose-500 hover:bg-rose-500/10 text-[11px] font-semibold cursor-pointer"
+                          title="Delete permanently"
+                        >
+                          <Trash2 className="w-3 h-3" /> Delete
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
 
             {/* Safe Progress Reset */}
             <div className="pt-3 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3">

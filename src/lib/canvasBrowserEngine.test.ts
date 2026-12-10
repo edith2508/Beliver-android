@@ -373,4 +373,96 @@ test('createEmptyStudyState starts completely clean with zero demo records', asy
   assert.equal(fresh.preferences.targetExam, '');
 });
 
+test('customizable browser quick shortcuts support add, edit, reorder, delete, and strict URL validation', async () => {
+  const {
+    getDefaultBrowserShortcuts,
+    addCustomBrowserShortcut,
+    updateBrowserShortcut,
+    deleteBrowserShortcut,
+    reorderBrowserShortcut,
+    normalizeShortcutUrl,
+  } = await import('./canvasBrowserEngine');
+
+  // Strict URL normalization & XSS/unsafe scheme rejection
+  assert.equal(normalizeShortcutUrl('leetcode.com/problemset'), 'https://leetcode.com/problemset');
+  assert.equal(normalizeShortcutUrl('https://ocw.mit.edu'), 'https://ocw.mit.edu/');
+  assert.equal(normalizeShortcutUrl('javascript:alert(1)'), null);
+  assert.equal(normalizeShortcutUrl('data:text/html,hi'), null);
+  assert.equal(normalizeShortcutUrl('not a valid domain'), null);
+
+  // Add valid custom shortcut
+  let list = getDefaultBrowserShortcuts();
+  const initialCount = list.length;
+  const addedRes = addCustomBrowserShortcut(list, {
+    title: 'MIT OpenCourseWare',
+    url: 'ocw.mit.edu',
+    accent: '#7c3aed',
+  });
+  assert.ok(addedRes.added);
+  assert.equal(addedRes.shortcuts.length, initialCount + 1);
+  assert.equal(addedRes.added.url, 'https://ocw.mit.edu/');
+  assert.equal(addedRes.added.badge, 'MO');
+
+  // Reject unsafe URL on add
+  const badAdd = addCustomBrowserShortcut(addedRes.shortcuts, {
+    title: 'Evil',
+    url: 'javascript:void(0)',
+  });
+  assert.equal(badAdd.added, null);
+  assert.equal(badAdd.shortcuts.length, initialCount + 1);
+
+  // Edit title & URL
+  list = addedRes.shortcuts;
+  const customId = addedRes.added.id;
+  const edited = updateBrowserShortcut(list, customId, {
+    title: 'MIT OCW',
+    url: 'https://ocw.mit.edu/courses',
+  });
+  assert.equal(edited.updated, true);
+  const editedItem = edited.shortcuts.find((s) => s.id === customId);
+  assert.equal(editedItem?.title, 'MIT OCW');
+  assert.equal(editedItem?.url, 'https://ocw.mit.edu/courses');
+
+  // Reorder left
+  const movedLeft = reorderBrowserShortcut(edited.shortcuts, customId, 'left');
+  assert.equal(movedLeft[movedLeft.length - 2].id, customId);
+
+  // Delete
+  const afterDelete = deleteBrowserShortcut(movedLeft, customId);
+  assert.equal(afterDelete.length, initialCount);
+  assert.equal(afterDelete.some((s) => s.id === customId), false);
+});
+
+test('computeDefaultLaunchpadFloatRect always fits inside Canvas Study internal stage bounds on desktop and mobile', async () => {
+  const { computeDefaultLaunchpadFloatRect, clampFloatingRect } = await import('./canvasWindowManager');
+
+  // Desktop stage
+  const desktopBounds = { width: 1180, height: 740 };
+  const desktopRect = computeDefaultLaunchpadFloatRect(desktopBounds);
+  assert.ok(desktopRect.x >= 6);
+  assert.ok(desktopRect.y >= 6);
+  assert.ok(desktopRect.x + desktopRect.w <= desktopBounds.width - 6);
+  assert.ok(desktopRect.y + desktopRect.h <= desktopBounds.height - 6);
+
+  // Mobile stage
+  const mobileBounds = { width: 390, height: 640 };
+  const mobileRect = computeDefaultLaunchpadFloatRect(mobileBounds);
+  assert.ok(mobileRect.x >= 6);
+  assert.ok(mobileRect.y >= 6);
+  assert.ok(mobileRect.x + mobileRect.w <= mobileBounds.width - 6);
+  assert.ok(mobileRect.y + mobileRect.h <= mobileBounds.height - 6);
+
+  // Clamping out-of-bounds drag stays strictly inside stage
+  const draggedOut = clampFloatingRect(
+    { x: 5000, y: -200, w: desktopRect.w, h: desktopRect.h },
+    desktopBounds,
+    320,
+    280
+  );
+  assert.equal(draggedOut.y, 6);
+  assert.ok(draggedOut.x + draggedOut.w <= desktopBounds.width - 6);
+});
+
+
+
 

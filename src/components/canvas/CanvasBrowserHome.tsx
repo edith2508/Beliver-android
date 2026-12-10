@@ -1,19 +1,48 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
+  ArrowRight,
   Bookmark,
-  Compass,
-  ExternalLink,
+  Check,
+  ChevronDown,
+  Download,
   Globe,
+  History,
+  KeyRound,
+  MoreVertical,
+  Pencil,
+  Plus,
+  RotateCcw,
   Search,
-  Smartphone,
+  Shield,
+  ShieldOff,
   Trash2,
+  UserCheck,
+  X,
 } from 'lucide-react';
 import {
-  BROWSER_QUICK_SITES,
   BROWSER_SEARCH_ENGINES,
+  addCustomBrowserShortcut,
+  deleteBrowserShortcut,
+  getDefaultBrowserShortcuts,
+  readBrowserShortcuts,
+  updateBrowserShortcut,
+  writeBrowserShortcuts,
   type BrowserBookmark,
+  type BrowserQuickSite,
   type BrowserSearchEngineId,
 } from '../../lib/canvasBrowserEngine';
+import type { BrowserDrawerPanel } from './CanvasBrowserDrawers';
+import type { BrowserContextTarget } from './CanvasBrowserContextMenu';
+
+const SHORTCUT_ACCENT_OPTIONS = [
+  { id: 'sky', label: 'Sky', cls: 'bg-sky-500/12 text-sky-600 dark:text-sky-300 border-sky-500/25' },
+  { id: 'indigo', label: 'Indigo', cls: 'bg-indigo-500/12 text-indigo-600 dark:text-indigo-300 border-indigo-500/25' },
+  { id: 'emerald', label: 'Emerald', cls: 'bg-emerald-500/12 text-emerald-600 dark:text-emerald-300 border-emerald-500/25' },
+  { id: 'amber', label: 'Amber', cls: 'bg-amber-500/12 text-amber-700 dark:text-amber-300 border-amber-500/25' },
+  { id: 'rose', label: 'Rose', cls: 'bg-rose-500/12 text-rose-600 dark:text-rose-300 border-rose-500/25' },
+  { id: 'violet', label: 'Violet', cls: 'bg-violet-500/12 text-violet-600 dark:text-violet-300 border-violet-500/25' },
+  { id: 'slate', label: 'Slate', cls: 'bg-slate-500/12 text-slate-600 dark:text-slate-300 border-slate-500/25' },
+] as const;
 
 interface CanvasBrowserHomeProps {
   tabId: string;
@@ -23,6 +52,13 @@ interface CanvasBrowserHomeProps {
   onNavigateInput: (rawInput: string) => void;
   onRemoveBookmark: (url: string) => void;
   isNativeAndroidBrowser: boolean;
+  onOpenPanel?: (panel: BrowserDrawerPanel) => void;
+  onOpenContextMenu?: (target: BrowserContextTarget) => void;
+  passwordCount?: number;
+  accountCount?: number;
+  downloadCount?: number;
+  shieldActive?: boolean;
+  shieldModeLabel?: string;
 }
 
 export function CanvasBrowserHome({
@@ -31,173 +67,580 @@ export function CanvasBrowserHome({
   onChangeSearchEngine,
   bookmarks,
   onNavigateInput,
-  onRemoveBookmark,
-  isNativeAndroidBrowser,
+  onOpenPanel,
+  onOpenContextMenu,
+  passwordCount = 0,
+  accountCount = 0,
+  downloadCount = 0,
+  shieldActive = true,
+  shieldModeLabel = 'Standard',
 }: CanvasBrowserHomeProps) {
-  const [homeQuery, setHomeQuery] = useState('');
+  const [query, setQuery] = useState('');
+  const [engineDropdownOpen, setEngineDropdownOpen] = useState(false);
+  const [quickSites, setQuickSites] = useState<BrowserQuickSite[]>(() => readBrowserShortcuts());
+  const [shortcutsExpanded, setShortcutsExpanded] = useState(false);
+  const [customizeMode, setCustomizeMode] = useState(false);
+  const [editingShortcut, setEditingShortcut] = useState<{
+    id?: string;
+    title: string;
+    url: string;
+    badge: string;
+    category: BrowserQuickSite['category'];
+    accent: string;
+  } | null>(null);
+  const [shortcutError, setShortcutError] = useState<string | null>(null);
+
+  const engineWrapRef = useRef<HTMLDivElement | null>(null);
+  const longPressRef = useRef<number | null>(null);
+  const longPressFiredRef = useRef(false);
+
+  const activeEngine =
+    BROWSER_SEARCH_ENGINES.find((e) => e.id === searchEngine) || BROWSER_SEARCH_ENGINES[0];
+
+  useEffect(() => {
+    if (!engineDropdownOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (!engineWrapRef.current?.contains(e.target as Node)) {
+        setEngineDropdownOpen(false);
+      }
+    };
+    window.addEventListener('pointerdown', onPointerDown, true);
+    return () => window.removeEventListener('pointerdown', onPointerDown, true);
+  }, [engineDropdownOpen]);
+
+  useEffect(() => {
+    return () => {
+      if (longPressRef.current) window.clearTimeout(longPressRef.current);
+    };
+  }, []);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    const cleaned = homeQuery.trim();
-    if (!cleaned) return;
-    onNavigateInput(cleaned);
+    const trimmed = query.trim();
+    if (!trimmed) return;
+    onNavigateInput(trimmed);
   };
+
+  const openAddShortcutForm = () => {
+    setShortcutError(null);
+    setCustomizeMode(true);
+    setShortcutsExpanded(true);
+    setEditingShortcut({
+      title: '',
+      url: '',
+      badge: '',
+      category: 'study',
+      accent: SHORTCUT_ACCENT_OPTIONS[0].cls,
+    });
+  };
+
+  const openEditShortcutForm = (site: BrowserQuickSite) => {
+    setShortcutError(null);
+    setCustomizeMode(true);
+    setShortcutsExpanded(true);
+    setEditingShortcut({
+      id: site.id,
+      title: site.title,
+      url: site.url,
+      badge: site.badge,
+      category: site.category,
+      accent: site.accent,
+    });
+  };
+
+  const handleSaveShortcut = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingShortcut) return;
+    if (!editingShortcut.title.trim()) {
+      setShortcutError('Please enter a shortcut name.');
+      return;
+    }
+    if (!editingShortcut.url.trim()) {
+      setShortcutError('Please enter a valid website URL (e.g. ncert.nic.in).');
+      return;
+    }
+    let next: BrowserQuickSite[];
+    if (editingShortcut.id) {
+      const updated = updateBrowserShortcut(quickSites, editingShortcut.id, {
+        title: editingShortcut.title,
+        url: editingShortcut.url,
+        accent: editingShortcut.accent,
+      });
+      next = updated.shortcuts.map((s) =>
+        s.id === editingShortcut.id ? { ...s, category: editingShortcut.category } : s
+      );
+    } else {
+      const added = addCustomBrowserShortcut(quickSites, {
+        title: editingShortcut.title,
+        url: editingShortcut.url,
+        accent: editingShortcut.accent,
+      });
+      if (!added || !added.added) {
+        setShortcutError('Enter a valid http(s) website URL.');
+        return;
+      }
+      const addedId = added.added.id;
+      next = added.shortcuts.map((s) =>
+        s.id === addedId ? { ...s, category: editingShortcut.category } : s
+      );
+    }
+    setQuickSites(next);
+    writeBrowserShortcuts(next);
+    setEditingShortcut(null);
+    setShortcutError(null);
+  };
+
+  const handleDeleteShortcut = (id: string) => {
+    const next = deleteBrowserShortcut(quickSites, id);
+    setQuickSites(next);
+    writeBrowserShortcuts(next);
+    if (editingShortcut?.id === id) setEditingShortcut(null);
+  };
+
+  const handleResetShortcuts = () => {
+    const defaults = getDefaultBrowserShortcuts();
+    setQuickSites(defaults);
+    writeBrowserShortcuts(defaults);
+    setEditingShortcut(null);
+    setShortcutError(null);
+  };
+
+  const visibleShortcuts = shortcutsExpanded || customizeMode ? quickSites : quickSites.slice(0, 6);
 
   return (
     <div
-      data-testid={`canvas-browser-home-${tabId}`}
-      className="flex-1 overflow-y-auto px-4 sm:px-6 py-6 bg-[var(--theme-bg-surface)] text-[var(--theme-text-primary)]"
+      data-testid={`browser-home-${tabId}`}
+      className="flex-1 overflow-y-auto px-4 sm:px-6 py-8 bg-[var(--theme-bg-surface)] text-[var(--theme-text-primary)] flex flex-col items-center"
     >
-      <div className="max-w-2xl mx-auto space-y-6">
-        {/* Compact Header & Omni Search */}
-        <div className="space-y-3 text-center pt-1">
-          <div className="inline-flex items-center justify-center w-11 h-11 rounded-2xl bg-[var(--theme-accent)]/12 border border-[var(--theme-accent)]/25 mx-auto">
-            <Compass className="w-5 h-5 text-[var(--theme-accent)]" />
-          </div>
-          <div className="space-y-1">
-            <h2 className="font-display text-lg font-bold tracking-tight">
-              BELIVER Study Browser
-            </h2>
-            <p className="text-xs text-[var(--theme-text-muted)]">
-              Search the web or open any website side-by-side with your notes, PDFs, and flashcards.
-            </p>
-          </div>
-
-          <form onSubmit={handleSubmit} className="space-y-2.5 pt-1">
-            <div className="flex items-center gap-2 p-1.5 rounded-2xl border border-[var(--theme-border-strong)] bg-[var(--theme-bg-elevated)] shadow-xs focus-within:border-[var(--theme-accent)]">
-              <Search className="w-4 h-4 text-[var(--theme-text-muted)] ml-2 shrink-0" />
-              <input
-                type="text"
-                aria-label="Search the web or enter website URL"
-                data-testid={`browser-home-search-${tabId}`}
-                value={homeQuery}
-                onChange={(e) => setHomeQuery(e.target.value)}
-                placeholder="Search anything or type a website (e.g. wikipedia.org, ncert.nic.in)..."
-                className="flex-1 min-w-0 bg-transparent text-xs sm:text-sm text-[var(--theme-text-primary)] placeholder:text-[var(--theme-text-muted)] focus:outline-none py-1.5"
-              />
-              <button
-                type="submit"
-                data-testid={`browser-home-go-${tabId}`}
-                className="px-3.5 py-1.5 rounded-xl bg-[var(--theme-accent)] text-white text-xs font-semibold cursor-pointer shrink-0 hover:opacity-95"
-              >
-                Search / Go
-              </button>
+      <div className="w-full max-w-2xl my-auto space-y-6">
+        {/* Clean Minimal Browser Header */}
+        <div className="text-center space-y-1">
+          <div className="inline-flex items-center gap-2 text-[var(--theme-text-primary)]">
+            <div className="w-8 h-8 rounded-xl bg-[var(--theme-accent)]/12 border border-[var(--theme-accent)]/25 flex items-center justify-center">
+              <Globe className="w-4 h-4 text-[var(--theme-accent)]" />
             </div>
-
-            {/* Search Engine Switcher */}
-            <div
-              role="group"
-              aria-label="Choose default search engine"
-              className="flex flex-wrap items-center justify-center gap-1.5"
-            >
-              {BROWSER_SEARCH_ENGINES.map((engine) => (
-                <button
-                  key={engine.id}
-                  type="button"
-                  onClick={() => onChangeSearchEngine(engine.id)}
-                  className={`px-2.5 py-1 rounded-lg border text-[11px] font-semibold cursor-pointer transition-colors ${
-                    searchEngine === engine.id
-                      ? 'bg-[var(--theme-accent)] text-white border-[var(--theme-accent)]'
-                      : 'border-[var(--theme-border)] bg-[var(--theme-bg-elevated)] text-[var(--theme-text-secondary)] hover:border-[var(--theme-accent)]'
-                  }`}
-                >
-                  {engine.label}
-                </button>
-              ))}
-            </div>
-          </form>
+            <h2 className="font-display font-bold text-lg tracking-tight">Study Browser</h2>
+          </div>
+          <p className="text-xs text-[var(--theme-text-muted)]">
+            Search, browse, and hold any link for quick actions
+          </p>
         </div>
 
-        {/* Saved User Bookmarks */}
-        {bookmarks.length > 0 && (
-          <section className="space-y-2">
-            <div className="flex items-center justify-between">
-              <h3 className="text-[11px] font-bold uppercase tracking-wider text-[var(--theme-text-muted)] inline-flex items-center gap-1.5">
-                <Bookmark className="w-3.5 h-3.5 text-amber-500" />
-                Saved Bookmarks ({bookmarks.length})
-              </h3>
-            </div>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-              {bookmarks.map((bm) => (
+        {/* Clean Unified Search Bar with Compact Engine Switcher Dropdown */}
+        <form onSubmit={handleSubmit} className="relative">
+          <div className="flex items-center gap-1.5 rounded-2xl border border-[var(--theme-border-strong)] bg-[var(--theme-bg-elevated)] px-2 py-1.5 shadow-sm focus-within:border-[var(--theme-accent)] transition-colors">
+            {/* Compact Search Engine Dropdown Trigger (hides full engine list until clicked) */}
+            <div ref={engineWrapRef} className="relative shrink-0">
+              <button
+                type="button"
+                data-testid={`browser-home-engine-trigger-${tabId}`}
+                onClick={() => setEngineDropdownOpen((v) => !v)}
+                title={`Search engine: ${activeEngine.label}`}
+                aria-label={`Search engine: ${activeEngine.label}`}
+                aria-expanded={engineDropdownOpen}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-[var(--theme-bg-surface)] border border-[var(--theme-border)] hover:border-[var(--theme-accent)] text-[11px] font-bold text-[var(--theme-text-secondary)] cursor-pointer transition-colors"
+              >
+                <Search className="w-3.5 h-3.5 text-[var(--theme-accent)] shrink-0" />
+                <span>{activeEngine.shortLabel}</span>
+                <ChevronDown className="w-3 h-3 text-[var(--theme-text-muted)]" />
+              </button>
+
+              {engineDropdownOpen && (
                 <div
-                  key={bm.id}
-                  className="group flex items-center justify-between gap-2 px-3 py-2 rounded-xl border border-[var(--theme-border)] bg-[var(--theme-bg-elevated)] hover:border-[var(--theme-accent)] transition-colors"
+                  data-testid={`browser-home-engine-menu-${tabId}`}
+                  className="absolute left-0 top-full mt-1.5 w-44 rounded-xl border border-[var(--theme-border-strong)] bg-[var(--theme-bg-surface)] shadow-xl p-1 z-30"
                 >
-                  <button
-                    type="button"
-                    onClick={() => onNavigateInput(bm.url)}
-                    className="flex-1 min-w-0 flex items-center gap-2 text-left cursor-pointer"
-                  >
-                    <Globe className="w-3.5 h-3.5 text-[var(--theme-accent)] shrink-0" />
-                    <div className="min-w-0">
-                      <div className="text-xs font-semibold truncate">{bm.title}</div>
-                      <div className="text-[10px] font-mono text-[var(--theme-text-muted)] truncate">
-                        {bm.url.replace(/^https?:\/\//, '')}
-                      </div>
-                    </div>
-                  </button>
-                  <button
-                    type="button"
-                    aria-label={`Remove bookmark ${bm.title}`}
-                    onClick={() => onRemoveBookmark(bm.url)}
-                    className="p-1 rounded-md text-[var(--theme-text-muted)] hover:text-rose-500 hover:bg-rose-500/10 cursor-pointer shrink-0"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </button>
+                  {BROWSER_SEARCH_ENGINES.map((eng) => {
+                    const selected = eng.id === searchEngine;
+                    return (
+                      <button
+                        key={eng.id}
+                        type="button"
+                        data-testid={`browser-home-engine-${eng.id}`}
+                        onClick={() => {
+                          onChangeSearchEngine(eng.id);
+                          setEngineDropdownOpen(false);
+                        }}
+                        className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-xs font-medium text-left cursor-pointer ${
+                          selected
+                            ? 'bg-[var(--theme-accent)]/12 text-[var(--theme-accent)] font-semibold'
+                            : 'text-[var(--theme-text-secondary)] hover:bg-[var(--theme-bg-elevated)]'
+                        }`}
+                      >
+                        <span>{eng.label}</span>
+                        {selected && <Check className="w-3.5 h-3.5 shrink-0" />}
+                      </button>
+                    );
+                  })}
                 </div>
-              ))}
+              )}
             </div>
-          </section>
+
+            <input
+              type="text"
+              data-testid={`browser-home-search-input-${tabId}`}
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder={`Search with ${activeEngine.label} or enter URL...`}
+              className="flex-1 min-w-0 bg-transparent px-1.5 py-1.5 text-sm text-[var(--theme-text-primary)] placeholder:text-[var(--theme-text-muted)] focus:outline-none"
+            />
+
+            {query && (
+              <button
+                type="button"
+                aria-label="Clear search"
+                onClick={() => setQuery('')}
+                className="p-1.5 rounded-lg text-[var(--theme-text-muted)] hover:text-[var(--theme-text-primary)] cursor-pointer shrink-0"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
+
+            <button
+              type="submit"
+              data-testid={`browser-home-search-submit-${tabId}`}
+              className="inline-flex items-center gap-1 px-3.5 py-1.5 rounded-xl bg-[var(--theme-accent)] text-white text-xs font-bold hover:opacity-95 transition-opacity cursor-pointer shrink-0"
+            >
+              <span>Go</span>
+              <ArrowRight className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </form>
+
+        {/* Clean Vault & Tools Quick-Access Strip (Replaces raw bookmark dump) */}
+        {onOpenPanel && (
+          <div
+            data-testid={`browser-home-vault-strip-${tabId}`}
+            className="grid grid-cols-3 sm:grid-cols-6 gap-2"
+          >
+            <button
+              type="button"
+              data-testid={`browser-home-open-bookmarks-${tabId}`}
+              onClick={() => onOpenPanel('bookmarks')}
+              className="flex flex-col items-center justify-center gap-1 py-2.5 px-2 rounded-xl border border-[var(--theme-border)] bg-[var(--theme-bg-elevated)]/70 hover:border-amber-500/45 hover:bg-[var(--theme-bg-elevated)] transition-colors cursor-pointer"
+            >
+              <Bookmark className="w-4 h-4 text-amber-500" />
+              <span className="text-[11px] font-semibold">Bookmarks</span>
+              <span className="text-[10px] font-mono text-[var(--theme-text-muted)] tabular-nums">
+                {bookmarks.length}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              data-testid={`browser-home-open-passwords-${tabId}`}
+              onClick={() => onOpenPanel('passwords')}
+              className="flex flex-col items-center justify-center gap-1 py-2.5 px-2 rounded-xl border border-[var(--theme-border)] bg-[var(--theme-bg-elevated)]/70 hover:border-indigo-500/45 hover:bg-[var(--theme-bg-elevated)] transition-colors cursor-pointer"
+            >
+              <KeyRound className="w-4 h-4 text-indigo-500" />
+              <span className="text-[11px] font-semibold">Passwords</span>
+              <span className="text-[10px] font-mono text-[var(--theme-text-muted)] tabular-nums">
+                {passwordCount}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              data-testid={`browser-home-open-accounts-${tabId}`}
+              onClick={() => onOpenPanel('accounts')}
+              className="flex flex-col items-center justify-center gap-1 py-2.5 px-2 rounded-xl border border-[var(--theme-border)] bg-[var(--theme-bg-elevated)]/70 hover:border-sky-500/45 hover:bg-[var(--theme-bg-elevated)] transition-colors cursor-pointer"
+            >
+              <UserCheck className="w-4 h-4 text-sky-500" />
+              <span className="text-[11px] font-semibold">Accounts</span>
+              <span className="text-[10px] font-mono text-[var(--theme-text-muted)] tabular-nums">
+                {accountCount}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              data-testid={`browser-home-open-downloads-${tabId}`}
+              onClick={() => onOpenPanel('downloads')}
+              className="flex flex-col items-center justify-center gap-1 py-2.5 px-2 rounded-xl border border-[var(--theme-border)] bg-[var(--theme-bg-elevated)]/70 hover:border-emerald-500/45 hover:bg-[var(--theme-bg-elevated)] transition-colors cursor-pointer"
+            >
+              <Download className="w-4 h-4 text-emerald-500" />
+              <span className="text-[11px] font-semibold">Downloads</span>
+              <span className="text-[10px] font-mono text-[var(--theme-text-muted)] tabular-nums">
+                {downloadCount}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              data-testid={`browser-home-open-shield-${tabId}`}
+              onClick={() => onOpenPanel('shield')}
+              className="flex flex-col items-center justify-center gap-1 py-2.5 px-2 rounded-xl border border-[var(--theme-border)] bg-[var(--theme-bg-elevated)]/70 hover:border-emerald-500/45 hover:bg-[var(--theme-bg-elevated)] transition-colors cursor-pointer"
+            >
+              {shieldActive ? (
+                <Shield className="w-4 h-4 text-emerald-500" />
+              ) : (
+                <ShieldOff className="w-4 h-4 text-[var(--theme-text-muted)]" />
+              )}
+              <span className="text-[11px] font-semibold">Shield</span>
+              <span className="text-[10px] text-[var(--theme-text-muted)] truncate max-w-full">
+                {shieldActive ? shieldModeLabel : 'Off'}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              data-testid={`browser-home-open-history-${tabId}`}
+              onClick={() => onOpenPanel('history')}
+              className="flex flex-col items-center justify-center gap-1 py-2.5 px-2 rounded-xl border border-[var(--theme-border)] bg-[var(--theme-bg-elevated)]/70 hover:border-[var(--theme-accent)]/45 hover:bg-[var(--theme-bg-elevated)] transition-colors cursor-pointer"
+            >
+              <History className="w-4 h-4 text-[var(--theme-text-secondary)]" />
+              <span className="text-[11px] font-semibold">History</span>
+              <span className="text-[10px] text-[var(--theme-text-muted)]">Recent</span>
+            </button>
+          </div>
         )}
 
-        {/* Quick Launch Speed Dial */}
+        {/* Compact Editable Quick Shortcuts */}
         <section className="space-y-2.5">
-          <h3 className="text-[11px] font-bold uppercase tracking-wider text-[var(--theme-text-muted)]">
-            Quick Study &amp; Web Shortcuts
-          </h3>
-          <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
-            {BROWSER_QUICK_SITES.map((site) => (
-              <button
-                key={site.id}
-                type="button"
-                data-testid={`browser-quick-${site.id}`}
-                onClick={() => onNavigateInput(site.url)}
-                className="flex flex-col items-center justify-center gap-1.5 p-3 rounded-xl border border-[var(--theme-border)] bg-[var(--theme-bg-elevated)] hover:border-[var(--theme-accent)] hover:bg-[var(--theme-bg-subtle)]/40 transition-colors cursor-pointer text-center"
-              >
-                <span
-                  style={{ backgroundColor: site.accent }}
-                  className="w-8 h-8 rounded-xl text-white font-display font-bold text-xs flex items-center justify-center shadow-xs"
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-[11px] font-bold uppercase tracking-wider text-[var(--theme-text-muted)]">
+              Pinned Shortcuts
+            </h3>
+            <div className="flex items-center gap-1.5">
+              {quickSites.length > 6 && !customizeMode && (
+                <button
+                  type="button"
+                  onClick={() => setShortcutsExpanded((v) => !v)}
+                  className="px-2 py-1 rounded-lg border border-[var(--theme-border)] text-[11px] font-medium text-[var(--theme-text-secondary)] hover:bg-[var(--theme-bg-elevated)] cursor-pointer"
                 >
-                  {site.badge}
-                </span>
-                <span className="text-[11px] font-semibold text-[var(--theme-text-primary)] truncate w-full">
-                  {site.title}
-                </span>
+                  {shortcutsExpanded ? 'Show Less' : `All (${quickSites.length})`}
+                </button>
+              )}
+              <button
+                type="button"
+                data-testid={`browser-shortcut-add-btn-${tabId}`}
+                onClick={openAddShortcutForm}
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-[var(--theme-border)] bg-[var(--theme-bg-elevated)] hover:border-[var(--theme-accent)] text-[11px] font-semibold cursor-pointer"
+              >
+                <Plus className="w-3 h-3 text-[var(--theme-accent)]" />
+                <span>Add</span>
               </button>
+              <button
+                type="button"
+                data-testid={`browser-shortcut-customize-btn-${tabId}`}
+                onClick={() => {
+                  setCustomizeMode((v) => !v);
+                  if (customizeMode) setEditingShortcut(null);
+                }}
+                className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-[11px] font-semibold cursor-pointer ${
+                  customizeMode
+                    ? 'border-[var(--theme-accent)] bg-[var(--theme-accent)] text-white'
+                    : 'border-[var(--theme-border)] bg-[var(--theme-bg-elevated)] text-[var(--theme-text-secondary)]'
+                }`}
+              >
+                {customizeMode ? <Check className="w-3 h-3" /> : <Pencil className="w-3 h-3" />}
+                <span>{customizeMode ? 'Done' : 'Edit'}</span>
+              </button>
+              {customizeMode && (
+                <button
+                  type="button"
+                  data-testid={`browser-shortcut-reset-btn-${tabId}`}
+                  onClick={handleResetShortcuts}
+                  title="Restore default shortcuts"
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-[var(--theme-border)] bg-[var(--theme-bg-elevated)] hover:border-amber-500/50 text-[11px] font-medium text-[var(--theme-text-muted)] cursor-pointer"
+                >
+                  <RotateCcw className="w-3 h-3" />
+                </button>
+              )}
+            </div>
+          </div>
+
+          {editingShortcut && (
+            <form
+              onSubmit={handleSaveShortcut}
+              data-testid={`browser-shortcut-editor-${tabId}`}
+              className="p-3.5 rounded-2xl border border-[var(--theme-accent)]/40 bg-[var(--theme-bg-elevated)] space-y-2.5 shadow-sm"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-bold">
+                  {editingShortcut.id ? 'Edit Shortcut' : 'Add Shortcut'}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditingShortcut(null);
+                    setShortcutError(null);
+                  }}
+                  aria-label="Close shortcut editor"
+                  className="p-1 rounded-lg text-[var(--theme-text-muted)] hover:bg-[var(--theme-bg-surface)] cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <input
+                  type="text"
+                  data-testid={`browser-shortcut-title-input-${tabId}`}
+                  value={editingShortcut.title}
+                  onChange={(e) =>
+                    setEditingShortcut((prev) => (prev ? { ...prev, title: e.target.value } : prev))
+                  }
+                  placeholder="Shortcut name (e.g. ICAI BOS)"
+                  className="px-2.5 py-1.5 rounded-lg border border-[var(--theme-border)] bg-[var(--theme-bg-surface)] text-xs focus:outline-none focus:border-[var(--theme-accent)]"
+                />
+                <input
+                  type="text"
+                  data-testid={`browser-shortcut-url-input-${tabId}`}
+                  value={editingShortcut.url}
+                  onChange={(e) =>
+                    setEditingShortcut((prev) => (prev ? { ...prev, url: e.target.value } : prev))
+                  }
+                  placeholder="https://boslive.icai.org"
+                  className="px-2.5 py-1.5 rounded-lg border border-[var(--theme-border)] bg-[var(--theme-bg-surface)] text-xs font-mono focus:outline-none focus:border-[var(--theme-accent)]"
+                />
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="text"
+                    maxLength={3}
+                    value={editingShortcut.badge}
+                    onChange={(e) =>
+                      setEditingShortcut((prev) =>
+                        prev ? { ...prev, badge: e.target.value.toUpperCase() } : prev
+                      )
+                    }
+                    placeholder="Icon"
+                    className="w-14 px-2 py-1 rounded-lg border border-[var(--theme-border)] bg-[var(--theme-bg-surface)] text-[11px] font-bold uppercase focus:outline-none focus:border-[var(--theme-accent)]"
+                  />
+                  <div className="flex items-center gap-1">
+                    {SHORTCUT_ACCENT_OPTIONS.map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() =>
+                          setEditingShortcut((prev) => (prev ? { ...prev, accent: opt.cls } : prev))
+                        }
+                        className={`px-1.5 py-0.5 rounded text-[10px] font-semibold border cursor-pointer ${opt.cls} ${
+                          editingShortcut.accent === opt.cls ? 'ring-1 ring-[var(--theme-accent)]' : 'opacity-65'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <button
+                  type="submit"
+                  data-testid={`browser-shortcut-save-btn-${tabId}`}
+                  className="px-3 py-1.5 rounded-lg bg-[var(--theme-accent)] text-white text-xs font-semibold cursor-pointer"
+                >
+                  Save Shortcut
+                </button>
+              </div>
+
+              {shortcutError && <div className="text-[11px] text-rose-500 font-medium">{shortcutError}</div>}
+            </form>
+          )}
+
+          <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+            {visibleShortcuts.map((site) => (
+              <div
+                key={site.id}
+                onContextMenu={(e) => {
+                  if (!onOpenContextMenu || customizeMode) return;
+                  e.preventDefault();
+                  onOpenContextMenu({ url: site.url, title: site.title, source: 'shortcut' });
+                }}
+                onPointerDown={(e) => {
+                  if (!onOpenContextMenu || customizeMode || e.pointerType !== 'touch') return;
+                  longPressFiredRef.current = false;
+                  if (longPressRef.current) window.clearTimeout(longPressRef.current);
+                  longPressRef.current = window.setTimeout(() => {
+                    longPressFiredRef.current = true;
+                    onOpenContextMenu({ url: site.url, title: site.title, source: 'shortcut' });
+                  }, 460);
+                }}
+                onPointerUp={() => {
+                  if (longPressRef.current) {
+                    window.clearTimeout(longPressRef.current);
+                    longPressRef.current = null;
+                  }
+                }}
+                onPointerCancel={() => {
+                  if (longPressRef.current) {
+                    window.clearTimeout(longPressRef.current);
+                    longPressRef.current = null;
+                  }
+                }}
+                className="group relative flex items-center gap-2.5 p-2.5 rounded-xl border border-[var(--theme-border)] bg-[var(--theme-bg-elevated)]/65 hover:border-[var(--theme-accent)]/50 hover:bg-[var(--theme-bg-elevated)] transition-colors"
+              >
+                <button
+                  type="button"
+                  data-testid={`browser-quick-site-${site.id}`}
+                  onClick={() => {
+                    if (longPressFiredRef.current) {
+                      longPressFiredRef.current = false;
+                      return;
+                    }
+                    if (customizeMode) {
+                      openEditShortcutForm(site);
+                    } else {
+                      onNavigateInput(site.url);
+                    }
+                  }}
+                  className="flex-1 min-w-0 flex items-center gap-2.5 text-left cursor-pointer"
+                >
+                  <div
+                    className={`w-8 h-8 rounded-lg border flex items-center justify-center text-[11px] font-extrabold shrink-0 ${site.accent}`}
+                  >
+                    {site.badge}
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <div className="text-xs font-semibold truncate">{site.title}</div>
+                    <div className="text-[10px] font-mono text-[var(--theme-text-muted)] truncate">
+                      {site.url.replace(/^https?:\/\/(www\.)?/, '').replace(/\/$/, '')}
+                    </div>
+                  </div>
+                </button>
+
+                {customizeMode ? (
+                  <div className="flex items-center gap-0.5 shrink-0">
+                    <button
+                      type="button"
+                      aria-label={`Edit shortcut ${site.title}`}
+                      onClick={() => openEditShortcutForm(site)}
+                      className="p-1 rounded-md text-[var(--theme-text-muted)] hover:text-[var(--theme-accent)] cursor-pointer"
+                    >
+                      <Pencil className="w-3 h-3" />
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={`Delete shortcut ${site.title}`}
+                      onClick={() => handleDeleteShortcut(site.id)}
+                      className="p-1 rounded-md text-[var(--theme-text-muted)] hover:text-rose-500 cursor-pointer"
+                    >
+                      <Trash2 className="w-3 h-3" />
+                    </button>
+                  </div>
+                ) : (
+                  onOpenContextMenu && (
+                    <button
+                      type="button"
+                      aria-label={`More actions for ${site.title}`}
+                      data-testid={`browser-quick-site-menu-${site.id}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onOpenContextMenu({ url: site.url, title: site.title, source: 'shortcut' });
+                      }}
+                      className="p-1 rounded-md text-[var(--theme-text-muted)] opacity-0 group-hover:opacity-100 focus:opacity-100 hover:text-[var(--theme-text-primary)] cursor-pointer shrink-0"
+                    >
+                      <MoreVertical className="w-3.5 h-3.5" />
+                    </button>
+                  )
+                )}
+              </div>
             ))}
           </div>
         </section>
-
-        {/* Runtime Capability Clarity Note */}
-        <div className="rounded-xl border border-[var(--theme-border)] bg-[var(--theme-bg-elevated)]/70 px-3.5 py-2.5 flex items-start gap-2.5 text-[11px] text-[var(--theme-text-muted)] leading-relaxed">
-          {isNativeAndroidBrowser ? (
-            <>
-              <Smartphone className="w-4 h-4 text-emerald-500 shrink-0 mt-0.5" />
-              <span>
-                <strong className="text-[var(--theme-text-primary)]">Native Android Browser Active:</strong>{' '}
-                Full unrestricted browsing, desktop/mobile view toggle, find-in-page, downloads, and back/forward navigation work directly inside Canvas Studies.
-              </span>
-            </>
-          ) : (
-            <>
-              <ExternalLink className="w-4 h-4 text-[var(--theme-accent)] shrink-0 mt-0.5" />
-              <span>
-                <strong className="text-[var(--theme-text-primary)]">Web Preview Mode:</strong>{' '}
-                Embed-friendly sites (like Wikipedia, arXiv, and Google Drive) open inline here. Sites that block browser frames offer 1-tap external launch on web, and open natively without frame blocks inside the BELIVER Android APK.
-              </span>
-            </>
-          )}
-        </div>
       </div>
     </div>
   );

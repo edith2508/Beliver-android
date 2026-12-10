@@ -24,6 +24,7 @@ import {
   Maximize2,
   Minimize2,
   MoreHorizontal,
+  PanelBottom,
   PenTool,
   Plus,
   Presentation,
@@ -74,7 +75,7 @@ interface CanvasFluidStageProps {
   onSaveStudyGroup?: () => void;
 }
 
-type StageDropSlot = 'left' | 'right' | 'bottom' | 'floating' | 'slot-0' | 'slot-1' | 'slot-2';
+type StageDropSlot = 'left' | 'right' | 'bottom' | 'dock' | 'floating' | 'slot-0' | 'slot-1' | 'slot-2';
 
 export function CanvasFluidStage({
   bounds,
@@ -103,6 +104,7 @@ export function CanvasFluidStage({
     switchOpenCanvasSlotTab,
     setOpenCanvasSplitRatio,
     moveTabBetweenSplitAndFloat,
+    parkCanvasTabToDock,
     hideCanvasTabToIdle,
     unhibernateTab,
     showToast,
@@ -271,11 +273,11 @@ export function CanvasFluidStage({
     }
   };
 
-  // Horizontal divider drag for 2-Split OR Top-Pair in 3-Split (clamped 25%-75%, auto-expand on overshoot)
-  const startHorizontalDividerDrag = (
+  // Divider drag for 2-Split (horizontal Left/Right OR vertical Top/Bottom) OR Top-Pair in 3-Split (clamped 25%-75%, auto-expand on overshoot)
+  const startSplitDividerDrag = (
     containerEl: HTMLDivElement | null,
     e: React.PointerEvent<HTMLDivElement>,
-    _allowAutoVirtual: boolean
+    axis: 'horizontal' | 'vertical'
   ) => {
     if (!containerEl) return;
     const startedOnMenuBtn = Boolean(
@@ -287,7 +289,7 @@ export function CanvasFluidStage({
     e.preventDefault();
     e.stopPropagation();
 
-    const startX = e.clientX;
+    const startCoord = axis === 'vertical' ? e.clientY : e.clientX;
     let didDrag = false;
     let overshootTriggered = false;
     let rafId: number | null = null;
@@ -340,7 +342,8 @@ export function CanvasFluidStage({
       ignoreLostCapture: true,
       onMove: (ev) => {
         if (overshootTriggered) return;
-        if (!didDrag && Math.abs(ev.clientX - startX) >= 3) {
+        const curCoord = axis === 'vertical' ? ev.clientY : ev.clientX;
+        if (!didDrag && Math.abs(curCoord - startCoord) >= 3) {
           didDrag = true;
           setDividerMenuOpen(false);
           setIsDividerDragging(true);
@@ -348,7 +351,10 @@ export function CanvasFluidStage({
         }
         if (!didDrag) return;
         const rect = containerEl.getBoundingClientRect();
-        const rawPct = ((ev.clientX - rect.left) / Math.max(1, rect.width)) * 100;
+        const rawPct =
+          axis === 'vertical'
+            ? ((ev.clientY - rect.top) / Math.max(1, rect.height)) * 100
+            : ((ev.clientX - rect.left) / Math.max(1, rect.width)) * 100;
         const resolved = resolveSplitDividerDragPure(rawPct);
         pendingRatio = resolved.clampedRatio;
         pendingEdgeState = resolved.edgeState;
@@ -470,10 +476,12 @@ export function CanvasFluidStage({
     setHoverDropZone(null);
 
     const launchPayload = readCardPayloadFromDataTransfer(e.dataTransfer) || activePayload;
+    const rawPlainTabId = e.dataTransfer.getData('text/plain');
     const droppedTabId =
       draggingTabId ||
       e.dataTransfer.getData('text/BeliverStudioTabId') ||
-      e.dataTransfer.getData('text/BeliverCanvasTab');
+      e.dataTransfer.getData('text/BeliverCanvasTab') ||
+      (rawPlainTabId && tabMap.has(rawPlainTabId) ? rawPlainTabId : '');
 
     const mappedSlot: 0 | 1 | 2 | undefined =
       slot === 'left' || slot === 'slot-0'
@@ -497,9 +505,11 @@ export function CanvasFluidStage({
         destination:
           slot === 'floating'
             ? 'floating'
-            : mappedSlot !== undefined
-              ? 'replace-slot'
-              : 'split',
+            : slot === 'dock'
+              ? 'dock'
+              : mappedSlot !== undefined
+                ? 'replace-slot'
+                : 'split',
         slotIndex: mappedSlot,
       });
       return;
@@ -509,6 +519,8 @@ export function CanvasFluidStage({
       onDragTabEnd();
       if (slot === 'floating') {
         moveTabBetweenSplitAndFloat(droppedTabId, 'floating');
+      } else if (slot === 'dock') {
+        parkCanvasTabToDock(droppedTabId);
       } else {
         moveTabBetweenSplitAndFloat(droppedTabId, 'split', mappedSlot);
       }
@@ -842,6 +854,13 @@ export function CanvasFluidStage({
       onSelect: () => moveTabBetweenSplitAndFloat(activeMenuTab.id, 'floating'),
     });
 
+    list.push({
+      id: 'park-bottom-dock',
+      label: 'Park in Bottom Dock',
+      icon: <PanelBottom className="w-3.5 h-3.5 text-indigo-500" />,
+      onSelect: () => parkCanvasTabToDock(activeMenuTab.id),
+    });
+
     if (derived.mode === 'split-2' && activeMenuSlotIdx >= 0) {
       list.push({
         id: 'toggle-virtual-2',
@@ -968,6 +987,7 @@ export function CanvasFluidStage({
     onOpenSyncForTab,
     onSaveStudyGroup,
     otherOpenTabsForSwitch,
+    parkCanvasTabToDock,
     setOpenCanvasSplit3Focus,
     switchOpenCanvasSides,
     switchOpenCanvasSlotTab,
@@ -1027,7 +1047,7 @@ export function CanvasFluidStage({
 
   const renderCenterVerticalDivider = (
     containerRef: React.RefObject<HTMLDivElement | null>,
-    allowAutoVirtual: boolean,
+    _allowAutoVirtual: boolean,
     testId: string
   ) => {
     const atLimit =
@@ -1039,7 +1059,7 @@ export function CanvasFluidStage({
         aria-orientation="vertical"
         aria-label="Drag to resize split panes"
         data-testid={testId}
-        onPointerDown={(e) => startHorizontalDividerDrag(containerRef.current, e, allowAutoVirtual)}
+        onPointerDown={(e) => startSplitDividerDrag(containerRef.current, e, 'horizontal')}
         className="w-3.5 shrink-0 flex items-center justify-center cursor-col-resize touch-none relative group select-none"
         title="Drag left or right to resize Screen 1 & Screen 2 (25:75 to 75:25; drag further to auto-expand)"
       >
@@ -1071,6 +1091,56 @@ export function CanvasFluidStage({
           }`}
         >
           <ArrowLeftRight className="w-2.5 h-2.5" />
+        </button>
+      </div>
+    );
+  };
+
+  const renderCenterHorizontalDivider = (
+    containerRef: React.RefObject<HTMLDivElement | null>,
+    testId: string
+  ) => {
+    const atLimit =
+      isDividerDragging &&
+      (dividerFeedback?.edgeState === 'limit-min' || dividerFeedback?.edgeState === 'limit-max');
+    return (
+      <div
+        role="separator"
+        aria-orientation="horizontal"
+        aria-label="Drag up or down to resize top and bottom split panes"
+        data-testid={testId}
+        onPointerDown={(e) => startSplitDividerDrag(containerRef.current, e, 'vertical')}
+        className="h-3.5 w-full shrink-0 flex items-center justify-center cursor-row-resize touch-none relative group select-none"
+        title="Drag up or down to resize Top (Screen 1) & Bottom (Screen 2) (25:75 to 75:25; drag further to auto-expand)"
+      >
+        <div
+          className={`h-1 w-20 rounded-full transition-colors ${
+            atLimit
+              ? 'bg-amber-500 ring-2 ring-amber-400/35'
+              : isDividerDragging
+                ? 'bg-[var(--theme-accent)]'
+                : 'bg-[var(--theme-border-strong)] group-hover:bg-[var(--theme-accent)]'
+          }`}
+        />
+        <button
+          ref={dividerBtnRef}
+          type="button"
+          aria-label="Top-bottom split divider options"
+          data-testid={`${testId}-menu-btn`}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              setDividerMenuOpen((v) => !v);
+            }
+          }}
+          title="Tap for divider menu · Drag up/down to resize top-bottom split ratio"
+          className={`absolute h-4 w-7 rounded-full border flex items-center justify-center shadow-xs cursor-row-resize touch-none ${
+            atLimit
+              ? 'border-amber-500 bg-amber-500/15 text-amber-600 dark:text-amber-300'
+              : 'border-[var(--theme-border-strong)] bg-[var(--theme-bg-surface)] text-[var(--theme-text-muted)] hover:text-[var(--theme-accent)] hover:border-[var(--theme-accent)]'
+          }`}
+        >
+          <ArrowUpDown className="w-2.5 h-2.5" />
         </button>
       </div>
     );
@@ -1231,32 +1301,95 @@ export function CanvasFluidStage({
         </div>
       )}
 
-      {/* 2 SPLITS: Balanced Drag-Divider Split OR Non-Overlapping Expanded Virtual Peek */}
+      {/* 2 SPLITS: Balanced Drag-Divider Split (Side-by-Side OR Top-Bottom) OR Non-Overlapping Expanded Virtual Peek */}
       {!soloTab && !derived.liveFullView && derived.mode === 'split-2' && derived.splitTabIds.length === 2 && (
         derived.twoSplitVirtualActive ? (
+          derived.narrowStackedSplit ? (
+            <div
+              data-testid="open-canvas-virtual-2-stage"
+              data-virtual-orientation="stacked"
+              className="flex-1 min-h-0 flex flex-col gap-1.5 overflow-hidden"
+            >
+              {derived.focusTopSlot === 0 ? (
+                <>
+                  <div className="flex-1 min-h-0 w-full flex">
+                    {renderSplitPaneShell(derived.splitTabIds[0], 0)}
+                  </div>
+                  <div className="h-11 shrink-0 flex">
+                    {renderHorizontalPeekBar(
+                      derived.splitTabIds[1],
+                      1,
+                      'up',
+                      () => focusOpenCanvasSlot(1),
+                      'open-canvas-peek-edge-1'
+                    )}
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div className="h-11 shrink-0 flex">
+                    {renderHorizontalPeekBar(
+                      derived.splitTabIds[0],
+                      0,
+                      'down',
+                      () => focusOpenCanvasSlot(0),
+                      'open-canvas-peek-edge-0'
+                    )}
+                  </div>
+                  <div className="flex-1 min-h-0 w-full flex">
+                    {renderSplitPaneShell(derived.splitTabIds[1], 1)}
+                  </div>
+                </>
+              )}
+            </div>
+          ) : (
+            <div
+              data-testid="open-canvas-virtual-2-stage"
+              data-virtual-orientation="horizontal"
+              className="flex-1 min-h-0 flex items-stretch gap-1.5 overflow-hidden"
+            >
+              {derived.focusTopSlot === 0 ? (
+                <>
+                  <div className="flex-1 min-w-0 h-full flex">
+                    {renderSplitPaneShell(derived.splitTabIds[0], 0)}
+                  </div>
+                  {renderVerticalSidePeekStrip(derived.splitTabIds[1], 1, 'right', () =>
+                    focusOpenCanvasSlot(1)
+                  )}
+                </>
+              ) : (
+                <>
+                  {renderVerticalSidePeekStrip(derived.splitTabIds[0], 0, 'left', () =>
+                    focusOpenCanvasSlot(0)
+                  )}
+                  <div className="flex-1 min-w-0 h-full flex">
+                    {renderSplitPaneShell(derived.splitTabIds[1], 1)}
+                  </div>
+                </>
+              )}
+            </div>
+          )
+        ) : derived.narrowStackedSplit ? (
           <div
-            data-testid="open-canvas-virtual-2-stage"
-            className="flex-1 min-h-0 flex items-stretch gap-1.5 overflow-hidden"
+            ref={split2ContainerRef}
+            data-testid="open-canvas-stacked-2-stage"
+            className="flex-1 min-h-0 flex flex-col relative overflow-hidden"
           >
-            {derived.focusTopSlot === 0 ? (
-              <>
-                <div className="flex-1 min-w-0 h-full flex">
-                  {renderSplitPaneShell(derived.splitTabIds[0], 0)}
-                </div>
-                {renderVerticalSidePeekStrip(derived.splitTabIds[1], 1, 'right', () =>
-                  focusOpenCanvasSlot(1)
-                )}
-              </>
-            ) : (
-              <>
-                {renderVerticalSidePeekStrip(derived.splitTabIds[0], 0, 'left', () =>
-                  focusOpenCanvasSlot(0)
-                )}
-                <div className="flex-1 min-w-0 h-full flex">
-                  {renderSplitPaneShell(derived.splitTabIds[1], 1)}
-                </div>
-              </>
-            )}
+            <div
+              style={{
+                flex: `0 0 calc(${derived.splitRatio2}% - 7px)`,
+                height: `calc(${derived.splitRatio2}% - 7px)`,
+              }}
+              className="w-full min-h-0 overflow-hidden flex"
+            >
+              {renderSplitPaneShell(derived.splitTabIds[0], 0)}
+            </div>
+
+            {renderCenterHorizontalDivider(split2ContainerRef, 'open-canvas-divider-2-stacked')}
+
+            <div className="w-full min-h-0 overflow-hidden flex flex-1">
+              {renderSplitPaneShell(derived.splitTabIds[1], 1)}
+            </div>
           </div>
         ) : (
           <div
@@ -1554,23 +1687,43 @@ export function CanvasFluidStage({
                 <span>Release to Split Right</span>
               </div>
 
-              <div
-                data-testid="drop-zone-bottom"
-                onDragOver={(e) => {
-                  e.preventDefault();
-                  setHoverDropZone('bottom');
-                }}
-                onDragLeave={() => setHoverDropZone(null)}
-                onDrop={(e) => executeStageDrop('bottom', e)}
-                className={`col-span-7 row-span-4 rounded-2xl border-2 border-dashed flex items-center justify-center gap-2 text-xs font-bold transition-all ${
-                  hoverDropZone === 'bottom'
-                    ? 'border-emerald-400 bg-emerald-600/35 text-white scale-[1.01]'
-                    : 'border-white/40 bg-slate-900/70 text-slate-100'
-                }`}
-              >
-                <ArrowDown className="w-4 h-4" />
-                <span>Release to add (Off-Screen Bottom Peek)</span>
-              </div>
+              {derived.maxSplitSlots === 3 ? (
+                <div
+                  data-testid="drop-zone-bottom"
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    setHoverDropZone('bottom');
+                  }}
+                  onDragLeave={() => setHoverDropZone(null)}
+                  onDrop={(e) => executeStageDrop('bottom', e)}
+                  className={`col-span-7 row-span-4 rounded-2xl border-2 border-dashed flex items-center justify-center gap-2 text-xs font-bold transition-all ${
+                    hoverDropZone === 'bottom'
+                      ? 'border-emerald-400 bg-emerald-600/35 text-white scale-[1.01]'
+                      : 'border-white/40 bg-slate-900/70 text-slate-100'
+                  }`}
+                >
+                  <ArrowDown className="w-4 h-4" />
+                  <span>Release to add (Off-Screen Bottom Peek S3)</span>
+                </div>
+              ) : (
+                <div
+                  data-testid="drop-zone-dock"
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    setHoverDropZone('dock');
+                  }}
+                  onDragLeave={() => setHoverDropZone(null)}
+                  onDrop={(e) => executeStageDrop('dock', e)}
+                  className={`col-span-7 row-span-4 rounded-2xl border-2 border-dashed flex items-center justify-center gap-2 text-xs font-bold transition-all ${
+                    hoverDropZone === 'dock'
+                      ? 'border-indigo-400 bg-indigo-600/35 text-white scale-[1.01]'
+                      : 'border-white/40 bg-slate-900/70 text-slate-100'
+                  }`}
+                >
+                  <PanelBottom className="w-4 h-4" />
+                  <span>Release to Park in Bottom Dock</span>
+                </div>
+              )}
 
               <div
                 data-testid="drop-zone-floating"

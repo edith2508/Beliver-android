@@ -158,17 +158,22 @@ import {
   type BundleOpenItemInput,
 } from '../lib/canvasFluidEngine';
 import {
+  applyCanvasSettingsToWorkspacePure,
+  clearAllDockedTabsToIdlePure,
   closeTabOpenCanvasPure,
+  dismissDockedTabToIdlePure,
   enterSoloFullScreenPure,
   exitSoloFullScreenPure,
   focusOpenCanvasSlotPure,
   hideTabToIdleOpenCanvasPure,
   moveTabBetweenSplitAndFloatPure,
   openMaterialInOpenCanvasPure,
+  parkTabToBottomDockPure,
   reorderSplitSlotsOpenCanvasPure,
   setOpenCanvasSplit3FocusPure,
   setOpenCanvasSplitRatioPure,
   setOpenCanvasTopRowRatioPure,
+  swapDockedTabToStagePure,
   switchSidesOpenCanvasPure,
   switchSlotMaterialPure,
   toggleLiveFullViewPure,
@@ -176,6 +181,10 @@ import {
   type OpenInOpenCanvasInput,
   type Split3FocusMode,
 } from '../lib/openCanvasEngine';
+import {
+  DEFAULT_CANVAS_STUDY_SETTINGS,
+  savePersistedCanvasSettings,
+} from '../lib/canvasSettingsEngine';
 import {
   cleanCanvasAfterResourceDelete,
   findExistingResourceMatch,
@@ -237,6 +246,7 @@ import type {
   CanvasStickyColor,
   CanvasStudyBoard,
   CanvasStudyQuest,
+  CanvasStudySettings,
   CanvasSyncRule,
   CanvasTab,
   CanvasTabGroupBy,
@@ -261,6 +271,7 @@ import type {
   PdfHighlightAnnotation,
   PlannerOperation,
   PomodoroSettings,
+  RecycleBinItem,
   ResourceKind,
   RevisionRuleBundle,
   RevisionScheduleConfig,
@@ -354,12 +365,16 @@ interface StudyContextValue {
   deleteRevisionBundle: (bundleId: string) => void;
   resetSyllabusProgressSafe: () => void;
 
-  // Resource Library Actions
+  // Resource Library & Recycle Bin Actions
   addResource: (input: Omit<StudyResource, 'id' | 'createdAt' | 'updatedAt'>) => StudyResource;
   updateResource: (id: string, patch: Partial<StudyResource>) => void;
   updateStudyToolResourcePayload: (resourceId: string, toolPayload: StudyToolArtifactPayload) => void;
   deleteResource: (id: string) => void;
   saveResourceAnnotations: (id: string, annotations: PdfHighlightAnnotation[]) => void;
+  recycleBinItems: RecycleBinItem[];
+  restoreFromRecycleBin: (entityKind: RecycleBinItem['entityKind'], id: string) => void;
+  deletePermanentlyFromRecycleBin: (entityKind: RecycleBinItem['entityKind'], id: string) => void;
+  emptyRecycleBin: () => void;
 
   // Notes, Quick Captures, Templates, Sources & Linked A4 Sheet Actions
   createNote: (
@@ -653,10 +668,16 @@ interface StudyContextValue {
   reorderOpenCanvasSplits: (fromSlot: 0 | 1 | 2, toSlot: 0 | 1 | 2) => void;
   moveTabBetweenSplitAndFloat: (
     tabId: string,
-    mode: 'split' | 'floating' | 'focus',
+    mode: 'split' | 'floating' | 'focus' | 'dock',
     slotIndex?: 0 | 1 | 2,
     floatingPosition?: { x: number; y: number }
   ) => void;
+  updateCanvasSettings: (patch: Partial<CanvasStudySettings>) => void;
+  resetCanvasSettings: () => void;
+  parkCanvasTabToDock: (tabId: string, insertAtIndex?: number) => void;
+  swapDockedCanvasTabToStage: (dockedTabId: string, targetSlot?: 0 | 1 | 2) => void;
+  dismissDockedCanvasTabToIdle: (tabId: string) => void;
+  clearAllDockedCanvasTabsToIdle: () => void;
   createCustomQuest: (input: {
     title: string;
     description?: string;
@@ -1570,19 +1591,38 @@ export function StudyProvider({ children }: { children: React.ReactNode }) {
 
   const deleteResource = useCallback(
     (id: string) => {
+      const now = Date.now();
       const target = resources.find((r) => r.id === id);
-      setResources((prev) => prev.filter((r) => r.id !== id));
-      void deleteStoreItem('resources', id);
+      setResources((prev) =>
+        prev.map((r) => {
+          if (r.id !== id) return r;
+          const next: StudyResource = { ...r, trashed: true, trashedAt: now, updatedAt: now };
+          void upsertStoreItem('resources', next);
+          return next;
+        })
+      );
       if (target?.linkedEntityId) {
         if (target.kind === 'flashcards') {
-          setFlashcards((prev) => prev.filter((d) => d.id !== target.linkedEntityId));
-          void deleteStoreItem('flashcards', target.linkedEntityId);
+          setFlashcards((prev) =>
+            prev.map((d) => {
+              if (d.id !== target.linkedEntityId) return d;
+              const next: FlashcardDeck = { ...d, trashed: true, trashedAt: now, updatedAt: now };
+              void upsertStoreItem('flashcards', next);
+              return next;
+            })
+          );
         } else if (target.kind === 'mcqs') {
-          setMcqs((prev) => prev.filter((d) => d.id !== target.linkedEntityId));
-          void deleteStoreItem('mcqs', target.linkedEntityId);
+          setMcqs((prev) =>
+            prev.map((d) => {
+              if (d.id !== target.linkedEntityId) return d;
+              const next: McqDeck = { ...d, trashed: true, trashedAt: now, updatedAt: now };
+              void upsertStoreItem('mcqs', next);
+              return next;
+            })
+          );
         }
       }
-      // Safely detach deleted resource from any active/floating/extended Canvas Studio panes
+      // Safely detach soft-deleted resource from any active/floating/docked Canvas Studio panes
       setCanvasWorkspace((prev) => {
         const cleaned = cleanCanvasAfterResourceDelete(prev, target || { id });
         if (cleaned !== prev) {
@@ -1590,7 +1630,7 @@ export function StudyProvider({ children }: { children: React.ReactNode }) {
         }
         return cleaned;
       });
-      showToast('Resource removed from library', 'info');
+      showToast(`Moved "${target?.title || 'Resource'}" to Recycle Bin`, 'info');
     },
     [resources, showToast]
   );
@@ -1649,6 +1689,7 @@ export function StudyProvider({ children }: { children: React.ReactNode }) {
   const updateNote = useCallback((id: string, patch: Partial<StudyNote>) => {
     const isStructuralChange =
       patch.trashed !== undefined || patch.archived !== undefined || patch.locked !== undefined;
+    const now = Date.now();
     setNotes((prev) =>
       prev.map((n) => {
         if (n.id !== id) return n;
@@ -1658,9 +1699,15 @@ export function StudyProvider({ children }: { children: React.ReactNode }) {
         const next: StudyNote = {
           ...n,
           ...patch,
+          trashedAt:
+            patch.trashed === true
+              ? patch.trashedAt ?? now
+              : patch.trashed === false
+                ? undefined
+                : n.trashedAt,
           contentHtml,
           plainText,
-          updatedAt: Date.now(),
+          updatedAt: now,
         };
         if (isStructuralChange) {
           void upsertStoreItem('notes', next);
@@ -1670,6 +1717,15 @@ export function StudyProvider({ children }: { children: React.ReactNode }) {
         return next;
       })
     );
+    if (patch.trashed === true) {
+      setCanvasWorkspace((prev) => {
+        const cleaned = cleanCanvasAfterResourceDelete(prev, { id });
+        if (cleaned !== prev) {
+          void putMeta('canvasWorkspace', cleaned).catch(() => {});
+        }
+        return cleaned;
+      });
+    }
   }, []);
 
   const deleteNotePermanently = useCallback((id: string) => {
@@ -2067,17 +2123,34 @@ export function StudyProvider({ children }: { children: React.ReactNode }) {
 
   const deleteFlashcardDeck = useCallback(
     (deckId: string) => {
-      setFlashcards((prev) => prev.filter((d) => d.id !== deckId));
-      void deleteStoreItem('flashcards', deckId);
-      const linkedIds = resources
-        .filter((r) => r.linkedEntityId === deckId && r.kind === 'flashcards')
-        .map((r) => r.id);
-      if (linkedIds.length > 0) {
-        setResources((prev) => prev.filter((r) => !linkedIds.includes(r.id)));
-        linkedIds.forEach((rid) => void deleteStoreItem('resources', rid));
-      }
+      const now = Date.now();
+      const targetDeck = flashcards.find((d) => d.id === deckId);
+      setFlashcards((prev) =>
+        prev.map((d) => {
+          if (d.id !== deckId) return d;
+          const next: FlashcardDeck = { ...d, trashed: true, trashedAt: now, updatedAt: now };
+          void upsertStoreItem('flashcards', next);
+          return next;
+        })
+      );
+      setResources((prev) =>
+        prev.map((r) => {
+          if (r.linkedEntityId !== deckId || r.kind !== 'flashcards') return r;
+          const next: StudyResource = { ...r, trashed: true, trashedAt: now, updatedAt: now };
+          void upsertStoreItem('resources', next);
+          return next;
+        })
+      );
+      setCanvasWorkspace((prev) => {
+        const cleaned = cleanCanvasAfterResourceDelete(prev, { id: deckId, linkedEntityId: deckId });
+        if (cleaned !== prev) {
+          void putMeta('canvasWorkspace', cleaned).catch(() => {});
+        }
+        return cleaned;
+      });
+      showToast(`Moved "${targetDeck?.title || 'Flashcard deck'}" to Recycle Bin`, 'info');
     },
-    [resources]
+    [flashcards, showToast]
   );
 
   const addCardToDeck = useCallback(
@@ -2335,18 +2408,284 @@ export function StudyProvider({ children }: { children: React.ReactNode }) {
 
   const deleteMcqDeck = useCallback(
     (deckId: string) => {
-      setMcqs((prev) => prev.filter((d) => d.id !== deckId));
-      void deleteStoreItem('mcqs', deckId);
-      const linkedIds = resources
-        .filter((r) => r.linkedEntityId === deckId && r.kind === 'mcqs')
-        .map((r) => r.id);
-      if (linkedIds.length > 0) {
-        setResources((prev) => prev.filter((r) => !linkedIds.includes(r.id)));
-        linkedIds.forEach((rid) => void deleteStoreItem('resources', rid));
-      }
+      const now = Date.now();
+      const targetDeck = mcqs.find((d) => d.id === deckId);
+      setMcqs((prev) =>
+        prev.map((d) => {
+          if (d.id !== deckId) return d;
+          const next: McqDeck = { ...d, trashed: true, trashedAt: now, updatedAt: now };
+          void upsertStoreItem('mcqs', next);
+          return next;
+        })
+      );
+      setResources((prev) =>
+        prev.map((r) => {
+          if (r.linkedEntityId !== deckId || r.kind !== 'mcqs') return r;
+          const next: StudyResource = { ...r, trashed: true, trashedAt: now, updatedAt: now };
+          void upsertStoreItem('resources', next);
+          return next;
+        })
+      );
+      setCanvasWorkspace((prev) => {
+        const cleaned = cleanCanvasAfterResourceDelete(prev, { id: deckId, linkedEntityId: deckId });
+        if (cleaned !== prev) {
+          void putMeta('canvasWorkspace', cleaned).catch(() => {});
+        }
+        return cleaned;
+      });
+      showToast(`Moved "${targetDeck?.title || 'MCQ set'}" to Recycle Bin`, 'info');
     },
-    [resources]
+    [mcqs, showToast]
   );
+
+  // Unified Recycle Bin (Bin) computed items & actions
+  const activeResources = useMemo(() => resources.filter((r) => !r.trashed), [resources]);
+  const activeFlashcards = useMemo(() => flashcards.filter((d) => !d.trashed), [flashcards]);
+  const activeMcqs = useMemo(() => mcqs.filter((m) => !m.trashed), [mcqs]);
+
+  const recycleBinItems = useMemo<RecycleBinItem[]>(() => {
+    const items: RecycleBinItem[] = [];
+    const trashedLinkedDeckIds = new Set<string>();
+
+    for (const r of resources) {
+      if (!r.trashed) continue;
+      if (r.linkedEntityId) trashedLinkedDeckIds.add(r.linkedEntityId);
+      items.push({
+        id: r.id,
+        entityKind: 'resource',
+        subKind: r.kind,
+        title: r.title || 'Untitled Resource',
+        subtitle:
+          r.url ||
+          (r.kind === 'quiz' ||
+          r.kind === 'mindmap' ||
+          r.kind === 'slides' ||
+          r.kind === 'cheatsheet' ||
+          r.kind === 'flashcards' ||
+          r.kind === 'mcqs'
+            ? `Study Studio · ${r.kind.toUpperCase()}`
+            : r.mimeType || `${r.kind.toUpperCase()} File`),
+        subjectId: r.subjectId,
+        topicId: r.topicId,
+        trashedAt: r.trashedAt || r.updatedAt || Date.now(),
+      });
+    }
+
+    for (const n of notes) {
+      if (!n.trashed) continue;
+      items.push({
+        id: n.id,
+        entityKind: 'note',
+        subKind: 'note',
+        title: n.title || 'Untitled Note',
+        subtitle: n.plainText.slice(0, 80) || 'Smart Note & A4 Sheet',
+        subjectId: n.subjectId,
+        topicId: n.topicId,
+        trashedAt: n.trashedAt || n.updatedAt || Date.now(),
+      });
+    }
+
+    for (const fc of flashcards) {
+      if (!fc.trashed || trashedLinkedDeckIds.has(fc.id)) continue;
+      items.push({
+        id: fc.id,
+        entityKind: 'flashcard',
+        subKind: 'flashcards',
+        title: fc.title || 'Flashcard Deck',
+        subtitle: `${fc.cards.length} flashcards`,
+        subjectId: fc.subjectId,
+        topicId: fc.topicId,
+        trashedAt: fc.trashedAt || fc.updatedAt || Date.now(),
+      });
+    }
+
+    for (const mq of mcqs) {
+      if (!mq.trashed || trashedLinkedDeckIds.has(mq.id)) continue;
+      items.push({
+        id: mq.id,
+        entityKind: 'mcq',
+        subKind: 'mcqs',
+        title: mq.title || 'MCQ Set',
+        subtitle: `${mq.questions.length} MCQs`,
+        subjectId: mq.subjectId,
+        topicId: mq.topicId,
+        trashedAt: mq.trashedAt || mq.updatedAt || Date.now(),
+      });
+    }
+
+    return items.sort((a, b) => b.trashedAt - a.trashedAt);
+  }, [flashcards, mcqs, notes, resources]);
+
+  const restoreFromRecycleBin = useCallback(
+    (entityKind: RecycleBinItem['entityKind'], id: string) => {
+      const now = Date.now();
+      if (entityKind === 'note') {
+        setNotes((prev) =>
+          prev.map((n) => {
+            if (n.id !== id) return n;
+            const next: StudyNote = { ...n, trashed: false, trashedAt: undefined, updatedAt: now };
+            void upsertStoreItem('notes', next);
+            return next;
+          })
+        );
+        showToast('Restored note from Recycle Bin', 'success');
+        return;
+      }
+
+      if (entityKind === 'flashcard') {
+        setFlashcards((prev) =>
+          prev.map((d) => {
+            if (d.id !== id) return d;
+            const next: FlashcardDeck = { ...d, trashed: false, trashedAt: undefined, updatedAt: now };
+            void upsertStoreItem('flashcards', next);
+            return next;
+          })
+        );
+        setResources((prev) =>
+          prev.map((r) => {
+            if (r.linkedEntityId !== id || r.kind !== 'flashcards') return r;
+            const next: StudyResource = { ...r, trashed: false, trashedAt: undefined, updatedAt: now };
+            void upsertStoreItem('resources', next);
+            return next;
+          })
+        );
+        showToast('Restored flashcard deck from Recycle Bin', 'success');
+        return;
+      }
+
+      if (entityKind === 'mcq') {
+        setMcqs((prev) =>
+          prev.map((d) => {
+            if (d.id !== id) return d;
+            const next: McqDeck = { ...d, trashed: false, trashedAt: undefined, updatedAt: now };
+            void upsertStoreItem('mcqs', next);
+            return next;
+          })
+        );
+        setResources((prev) =>
+          prev.map((r) => {
+            if (r.linkedEntityId !== id || r.kind !== 'mcqs') return r;
+            const next: StudyResource = { ...r, trashed: false, trashedAt: undefined, updatedAt: now };
+            void upsertStoreItem('resources', next);
+            return next;
+          })
+        );
+        showToast('Restored MCQ set from Recycle Bin', 'success');
+        return;
+      }
+
+      const targetRes = resources.find((r) => r.id === id);
+      setResources((prev) =>
+        prev.map((r) => {
+          if (r.id !== id) return r;
+          const next: StudyResource = { ...r, trashed: false, trashedAt: undefined, updatedAt: now };
+          void upsertStoreItem('resources', next);
+          return next;
+        })
+      );
+      if (targetRes?.linkedEntityId) {
+        if (targetRes.kind === 'flashcards') {
+          setFlashcards((prev) =>
+            prev.map((d) => {
+              if (d.id !== targetRes.linkedEntityId) return d;
+              const next: FlashcardDeck = { ...d, trashed: false, trashedAt: undefined, updatedAt: now };
+              void upsertStoreItem('flashcards', next);
+              return next;
+            })
+          );
+        } else if (targetRes.kind === 'mcqs') {
+          setMcqs((prev) =>
+            prev.map((d) => {
+              if (d.id !== targetRes.linkedEntityId) return d;
+              const next: McqDeck = { ...d, trashed: false, trashedAt: undefined, updatedAt: now };
+              void upsertStoreItem('mcqs', next);
+              return next;
+            })
+          );
+        }
+      }
+      showToast(`Restored "${targetRes?.title || 'Resource'}" from Recycle Bin`, 'success');
+    },
+    [resources, showToast]
+  );
+
+  const deletePermanentlyFromRecycleBin = useCallback(
+    (entityKind: RecycleBinItem['entityKind'], id: string) => {
+      if (entityKind === 'note') {
+        deleteNotePermanently(id);
+        showToast('Note permanently deleted', 'info');
+        return;
+      }
+
+      if (entityKind === 'flashcard') {
+        setFlashcards((prev) => prev.filter((d) => d.id !== id));
+        void deleteStoreItem('flashcards', id);
+        const linkedIds = resources
+          .filter((r) => r.linkedEntityId === id && r.kind === 'flashcards')
+          .map((r) => r.id);
+        if (linkedIds.length > 0) {
+          setResources((prev) => prev.filter((r) => !linkedIds.includes(r.id)));
+          linkedIds.forEach((rid) => void deleteStoreItem('resources', rid));
+        }
+        showToast('Flashcard deck permanently deleted', 'info');
+        return;
+      }
+
+      if (entityKind === 'mcq') {
+        setMcqs((prev) => prev.filter((d) => d.id !== id));
+        void deleteStoreItem('mcqs', id);
+        const linkedIds = resources
+          .filter((r) => r.linkedEntityId === id && r.kind === 'mcqs')
+          .map((r) => r.id);
+        if (linkedIds.length > 0) {
+          setResources((prev) => prev.filter((r) => !linkedIds.includes(r.id)));
+          linkedIds.forEach((rid) => void deleteStoreItem('resources', rid));
+        }
+        showToast('MCQ set permanently deleted', 'info');
+        return;
+      }
+
+      const target = resources.find((r) => r.id === id);
+      setResources((prev) => prev.filter((r) => r.id !== id));
+      void deleteStoreItem('resources', id);
+      if (target?.linkedEntityId) {
+        if (target.kind === 'flashcards') {
+          setFlashcards((prev) => prev.filter((d) => d.id !== target.linkedEntityId));
+          void deleteStoreItem('flashcards', target.linkedEntityId);
+        } else if (target.kind === 'mcqs') {
+          setMcqs((prev) => prev.filter((d) => d.id !== target.linkedEntityId));
+          void deleteStoreItem('mcqs', target.linkedEntityId);
+        }
+      }
+      showToast('Resource permanently deleted', 'info');
+    },
+    [deleteNotePermanently, resources, showToast]
+  );
+
+  const emptyRecycleBin = useCallback(() => {
+    const trashedResIds = resources.filter((r) => r.trashed).map((r) => r.id);
+    const trashedNoteIds = notes.filter((n) => n.trashed).map((n) => n.id);
+    const trashedFcIds = flashcards.filter((d) => d.trashed).map((d) => d.id);
+    const trashedMcqIds = mcqs.filter((m) => m.trashed).map((m) => m.id);
+
+    if (trashedResIds.length > 0) {
+      setResources((prev) => prev.filter((r) => !r.trashed));
+      trashedResIds.forEach((id) => void deleteStoreItem('resources', id));
+    }
+    if (trashedNoteIds.length > 0) {
+      setNotes((prev) => prev.filter((n) => !n.trashed));
+      trashedNoteIds.forEach((id) => void deleteStoreItem('notes', id));
+    }
+    if (trashedFcIds.length > 0) {
+      setFlashcards((prev) => prev.filter((d) => !d.trashed));
+      trashedFcIds.forEach((id) => void deleteStoreItem('flashcards', id));
+    }
+    if (trashedMcqIds.length > 0) {
+      setMcqs((prev) => prev.filter((m) => !m.trashed));
+      trashedMcqIds.forEach((id) => void deleteStoreItem('mcqs', id));
+    }
+    showToast('Recycle Bin emptied permanently', 'info');
+  }, [flashcards, mcqs, notes, resources, showToast]);
 
   // Canvas Study Workspace Actions (Debounced + Immediate Structural Persistence)
   const flushCanvasPersistence = useCallback((stateToPersist?: CanvasWorkspaceState) => {
@@ -2411,22 +2750,30 @@ export function StudyProvider({ children }: { children: React.ReactNode }) {
 
   const openMaterialInOpenCanvas = useCallback(
     (input: Omit<OpenInOpenCanvasInput, 'bounds'>) => {
-      let overflowed = false;
-      let displacedTitle: string | undefined;
+      let overflowedFloat = false;
+      let overflowedDock = false;
+      let displacedFloatTitle: string | undefined;
+      let displacedDockTitle: string | undefined;
       commitCanvas((prev) => {
         const res = openMaterialInOpenCanvasPure(prev, {
           ...input,
           bounds: canvasStageBoundsRef.current,
         });
-        overflowed = res.overflowedToFloat;
-        displacedTitle = res.displacedToFloatTitle;
+        overflowedFloat = res.overflowedToFloat;
+        overflowedDock = Boolean(res.overflowedToDock);
+        displacedFloatTitle = res.displacedToFloatTitle;
+        displacedDockTitle = res.displacedToDockTitle;
         return res.nextState;
       });
       setActiveSection('canvas');
-      if (overflowed) {
+      if (overflowedDock) {
+        showToast(`2 split slots full — parked "${input.title}" in Bottom Dock`, 'info');
+      } else if (overflowedFloat) {
         showToast(`3 split slots full — opened "${input.title}" as Floating window`, 'info');
-      } else if (displacedTitle) {
-        showToast(`Replaced split with "${input.title}" · moved "${displacedTitle}" to Floating`, 'info');
+      } else if (displacedDockTitle) {
+        showToast(`Swapped in "${input.title}" · parked "${displacedDockTitle}" in Bottom Dock`, 'info');
+      } else if (displacedFloatTitle) {
+        showToast(`Replaced split with "${input.title}" · moved "${displacedFloatTitle}" to Floating`, 'info');
       }
     },
     [commitCanvas, setActiveSection, showToast]
@@ -2446,9 +2793,11 @@ export function StudyProvider({ children }: { children: React.ReactNode }) {
       const dest: OpenInOpenCanvasInput['destination'] =
         params.targetPane === 'floating'
           ? 'floating'
-          : params.targetPane === 'focus'
-            ? 'focus'
-            : 'auto';
+          : params.targetPane === 'dock'
+            ? 'dock'
+            : params.targetPane === 'focus'
+              ? 'focus'
+              : 'auto';
       openMaterialInOpenCanvas({
         kind: params.kind,
         entityId: params.entityId,
@@ -3552,7 +3901,13 @@ export function StudyProvider({ children }: { children: React.ReactNode }) {
 
   const setEdgeDockSide = useCallback(
     (side: 'left' | 'right') => {
-      commitCanvas((prev) => ({ ...prev, openCanvasEdgeDockSide: side }));
+      commitCanvas((prev) => {
+        const res = applyCanvasSettingsToWorkspacePure(prev, { edgeRailSide: side });
+        if (res.nextState.canvasSettings) {
+          savePersistedCanvasSettings(res.nextState.canvasSettings);
+        }
+        return res.nextState;
+      });
     },
     [commitCanvas]
   );
@@ -3581,26 +3936,102 @@ export function StudyProvider({ children }: { children: React.ReactNode }) {
   const moveTabBetweenSplitAndFloat = useCallback(
     (
       tabId: string,
-      mode: 'split' | 'floating' | 'focus',
+      mode: 'split' | 'floating' | 'focus' | 'dock',
       slotIndex?: 0 | 1 | 2,
       floatingPosition?: { x: number; y: number }
     ) => {
-      let displacedTitle: string | undefined;
+      let displacedFloatTitle: string | undefined;
+      let displacedDockTitle: string | undefined;
       commitCanvas((prev) => {
         const res = moveTabBetweenSplitAndFloatPure(prev, tabId, mode, {
           slotIndex,
           bounds: canvasStageBoundsRef.current,
           floatingPosition,
         });
-        displacedTitle = res.displacedToFloatTitle;
+        displacedFloatTitle = res.displacedToFloatTitle;
+        displacedDockTitle = res.displacedToDockTitle;
         return res.nextState;
       });
-      if (displacedTitle) {
-        showToast(`Moved "${displacedTitle}" to Floating window`, 'info');
+      if (displacedDockTitle) {
+        showToast(`Parked "${displacedDockTitle}" in Bottom Dock`, 'info');
+      } else if (displacedFloatTitle) {
+        showToast(`Moved "${displacedFloatTitle}" to Floating window`, 'info');
       }
     },
     [commitCanvas, showToast]
   );
+
+  const updateCanvasSettings = useCallback(
+    (patch: Partial<CanvasStudySettings>) => {
+      let parkedThirdTitle: string | undefined;
+      commitCanvas((prev) => {
+        const res = applyCanvasSettingsToWorkspacePure(prev, patch);
+        parkedThirdTitle = res.parkedThirdTitle;
+        if (res.nextState.canvasSettings) {
+          savePersistedCanvasSettings(res.nextState.canvasSettings);
+        }
+        return res.nextState;
+      });
+      if (parkedThirdTitle) {
+        showToast(`Switched to 2-Split + Dock · parked "${parkedThirdTitle}" in Bottom Dock`, 'info');
+      }
+    },
+    [commitCanvas, showToast]
+  );
+
+  const resetCanvasSettings = useCallback(() => {
+    commitCanvas((prev) => {
+      const res = applyCanvasSettingsToWorkspacePure(prev, DEFAULT_CANVAS_STUDY_SETTINGS);
+      if (res.nextState.canvasSettings) {
+        savePersistedCanvasSettings(res.nextState.canvasSettings);
+      }
+      return res.nextState;
+    });
+    showToast('Canvas Study settings reset to defaults', 'info');
+  }, [commitCanvas, showToast]);
+
+  const parkCanvasTabToDock = useCallback(
+    (tabId: string, insertAtIndex?: number) => {
+      let demotedTitle: string | undefined;
+      commitCanvas((prev) => {
+        const res = parkTabToBottomDockPure(prev, tabId, { insertAtIndex });
+        demotedTitle = res.demotedToIdleTitle;
+        return res.nextState;
+      });
+      if (demotedTitle) {
+        showToast(`Dock full — moved "${demotedTitle}" to Idle in Top Bar`, 'info');
+      }
+    },
+    [commitCanvas, showToast]
+  );
+
+  const swapDockedCanvasTabToStage = useCallback(
+    (dockedTabId: string, targetSlot?: 0 | 1 | 2) => {
+      let displacedTitle: string | undefined;
+      commitCanvas((prev) => {
+        const res = swapDockedTabToStagePure(prev, dockedTabId, { targetSlot });
+        displacedTitle = res.displacedToDockTitle;
+        return res.nextState;
+      });
+      if (displacedTitle) {
+        showToast(`Swapped onto Stage · parked "${displacedTitle}" in Bottom Dock`, 'info');
+      }
+    },
+    [commitCanvas, showToast]
+  );
+
+  const dismissDockedCanvasTabToIdle = useCallback(
+    (tabId: string) => {
+      commitCanvas((prev) => dismissDockedTabToIdlePure(prev, tabId));
+      showToast('Moved screen to Idle in Top Bar', 'info');
+    },
+    [commitCanvas, showToast]
+  );
+
+  const clearAllDockedCanvasTabsToIdle = useCallback(() => {
+    commitCanvas((prev) => clearAllDockedTabsToIdlePure(prev));
+    showToast('Moved all parked Dock screens to Idle in Top Bar', 'info');
+  }, [commitCanvas, showToast]);
 
   const openBundleInCanvas = useCallback(
     (items: BundleOpenItemInput[], toastLabel?: string) => {
@@ -5530,11 +5961,11 @@ export function StudyProvider({ children }: { children: React.ReactNode }) {
       subjects,
       topics,
       scheduleConfig,
-      resources,
+      resources: activeResources,
       notes,
       a4Sheets,
-      flashcards,
-      mcqs,
+      flashcards: activeFlashcards,
+      mcqs: activeMcqs,
       canvasWorkspace,
       preferences,
       selectedNoteId,
@@ -5568,6 +5999,10 @@ export function StudyProvider({ children }: { children: React.ReactNode }) {
       updateStudyToolResourcePayload,
       deleteResource,
       saveResourceAnnotations,
+      recycleBinItems,
+      restoreFromRecycleBin,
+      deletePermanentlyFromRecycleBin,
+      emptyRecycleBin,
       createNote,
       updateNote,
       deleteNotePermanently,
@@ -5727,6 +6162,12 @@ export function StudyProvider({ children }: { children: React.ReactNode }) {
       setOpenCanvasTopRowRatio,
       reorderOpenCanvasSplits,
       moveTabBetweenSplitAndFloat,
+      updateCanvasSettings,
+      resetCanvasSettings,
+      parkCanvasTabToDock,
+      swapDockedCanvasTabToStage,
+      dismissDockedCanvasTabToIdle,
+      clearAllDockedCanvasTabsToIdle,
       createCustomQuest: createCustomQuestAction,
       generateQuestFromTopic,
       updateCustomQuest,

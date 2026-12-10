@@ -1711,6 +1711,16 @@ For each question, also provide:
       server: { middlewareMode: true },
       appType: 'spa',
     });
+    app.use((req, _res, next) => {
+      if (
+        process.env.DISABLE_HMR === 'true' &&
+        req.method === 'GET' &&
+        (req.path === '/' || req.path === '/index.html')
+      ) {
+        vite.moduleGraph.invalidateAll();
+      }
+      next();
+    });
     app.use(vite.middlewares);
   } else {
     const distPath = path.join(__dirname, 'dist');

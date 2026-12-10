@@ -148,19 +148,39 @@ test('buildLaunchpadCatalog filters by subject, category, query, and excludes tr
       createdAt: 100,
       updatedAt: 150,
     },
+    {
+      id: 'r-trashed',
+      title: 'Deleted PDF Resource',
+      kind: 'pdf',
+      subjectId: 's1',
+      topicId: 'top1',
+      url: '',
+      pinned: false,
+      trashed: true,
+      tags: ['pdf'],
+      createdAt: 100,
+      updatedAt: 190,
+    },
   ];
 
   const all = buildLaunchpadCatalog({
     notes,
     resources,
-    flashcards: [],
-    mcqs: [],
+    flashcards: [
+      { id: 'fc-active', title: 'Active Deck', subjectId: 's1', topicId: 'top1', cards: [], updatedAt: 120 },
+      { id: 'fc-trashed', title: 'Trashed Deck', subjectId: 's1', topicId: 'top1', cards: [], trashed: true, updatedAt: 130 },
+    ],
+    mcqs: [
+      { id: 'mcq-active', title: 'Active MCQ', subjectId: 's1', topicId: 'top1', questions: [], updatedAt: 125 },
+      { id: 'mcq-trashed', title: 'Trashed MCQ', subjectId: 's1', topicId: 'top1', questions: [], trashed: true, updatedAt: 135 },
+    ],
     topics,
     subjects,
   });
-  // n1 produces a note + an A4 entry; r1 produces youtube entry; n2 is trashed
-  assert.equal(all.length, 3);
+  // n1 produces a note + an A4 entry; r1 produces youtube entry; fc-active + mcq-active; trashed items are excluded
+  assert.equal(all.length, 5);
   assert.equal(all[0].id, 'note:n1');
+  assert.equal(all.some((item) => item.id.includes('trashed')), false);
 
   const ytOnly = buildLaunchpadCatalog({
     notes,

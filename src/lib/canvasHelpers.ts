@@ -197,10 +197,14 @@ export function buildLaunchpadCatalog(params: {
   }
 
   const linkedDeckIds = new Set(
-    resources.map((r) => r.linkedEntityId).filter((id): id is string => Boolean(id))
+    resources
+      .filter((r) => !r.trashed)
+      .map((r) => r.linkedEntityId)
+      .filter((id): id is string => Boolean(id))
   );
 
   for (const r of resources) {
+    if (r.trashed) continue;
     const sub = subjectMap.get(r.subjectId);
     const top = topicMap.get(r.topicId);
     const target = resolveResourceToCanvasTarget(r);
@@ -235,7 +239,7 @@ export function buildLaunchpadCatalog(params: {
   }
 
   for (const fc of flashcards) {
-    if (linkedDeckIds.has(fc.id)) continue;
+    if (fc.trashed || linkedDeckIds.has(fc.id)) continue;
     const sub = subjectMap.get(fc.subjectId);
     const top = topicMap.get(fc.topicId);
     items.push({
@@ -255,7 +259,7 @@ export function buildLaunchpadCatalog(params: {
   }
 
   for (const mq of mcqs) {
-    if (linkedDeckIds.has(mq.id)) continue;
+    if (mq.trashed || linkedDeckIds.has(mq.id)) continue;
     const sub = subjectMap.get(mq.subjectId);
     const top = topicMap.get(mq.topicId);
     items.push({

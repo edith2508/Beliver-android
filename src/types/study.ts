@@ -220,6 +220,8 @@ export interface StudyResource {
   annotations?: PdfHighlightAnnotation[];
   pinned: boolean;
   tags: string[];
+  trashed?: boolean;
+  trashedAt?: number;
   createdAt: number;
   updatedAt: number;
 }
@@ -362,6 +364,7 @@ export interface StudyNote {
   pinned: boolean;
   archived: boolean;
   trashed: boolean;
+  trashedAt?: number;
   updatedAt: number;
 }
 
@@ -394,6 +397,8 @@ export interface FlashcardDeck {
   subjectId: string;
   topicId: string;
   cards: FlashcardItem[];
+  trashed?: boolean;
+  trashedAt?: number;
   updatedAt: number;
 }
 
@@ -415,7 +420,21 @@ export interface McqDeck {
   subjectId: string;
   topicId: string;
   questions: McqQuestionItem[];
+  trashed?: boolean;
+  trashedAt?: number;
   updatedAt: number;
+}
+
+export interface RecycleBinItem {
+  id: string;
+  entityKind: 'resource' | 'note' | 'flashcard' | 'mcq';
+  subKind: string;
+  title: string;
+  subtitle: string;
+  subjectId: string;
+  subjectCode?: string;
+  topicId: string;
+  trashedAt: number;
 }
 
 export type CanvasTabKind =
@@ -821,6 +840,45 @@ export interface CanvasStudyBoard {
   updatedAt: number;
 }
 
+export type CanvasSplitPolicyMode = 'two-split-dock' | 'three-split-classic';
+export type CanvasDockSwapPolicy = 'lru' | 'active-slot' | 'secondary-slot';
+export type CanvasDefaultLaunchTarget = 'auto' | 'split' | 'dock' | 'floating';
+export type CanvasNarrowSplitOrientation = 'auto' | 'side-by-side' | 'stacked';
+export type CanvasBrowserBackgroundPolicy = 'keep-warm' | 'pause-background';
+export type CanvasBrowserYoutubePolicy =
+  | 'show-player-button'
+  | 'auto-send-to-player'
+  | 'keep-in-browser';
+export type CanvasBrowserLinkOpenPolicy =
+  | 'same-tab'
+  | 'split-stage'
+  | 'bottom-dock'
+  | 'floating';
+export type CanvasBrowserClipConnectionPolicy =
+  | 'auto-append-companion-note'
+  | 'prompt-target';
+
+export interface CanvasStudySettings {
+  splitMode: CanvasSplitPolicyMode;
+  dockSwapPolicy: CanvasDockSwapPolicy;
+  defaultLaunchTarget: CanvasDefaultLaunchTarget;
+  narrowSplitOrientation: CanvasNarrowSplitOrientation;
+  dockAutoHide: boolean;
+  dockPinned: boolean;
+  dockMaxParked: number;
+  dockHoverRevealMs: number;
+  topBarGroupDividers: boolean;
+  topChromeAutoHide: boolean;
+  edgeRailSide: 'left' | 'right';
+  videoAudioPolicy: CanvasAudioPolicy;
+  autoFloatPlayingVideo: boolean;
+  browserBackgroundPolicy: CanvasBrowserBackgroundPolicy;
+  browserYoutubePolicy: CanvasBrowserYoutubePolicy;
+  browserLinkOpenPolicy: CanvasBrowserLinkOpenPolicy;
+  browserClipConnectionPolicy: CanvasBrowserClipConnectionPolicy;
+  idleMemorySaver: boolean;
+}
+
 export interface CanvasWorkspaceState {
   tabs: CanvasTab[];
   paneTabIds: [string | null, string | null, string | null, string | null]; // up to 4 panes (legacy synced)
@@ -874,6 +932,9 @@ export interface CanvasWorkspaceState {
   openCanvasSoloFullTabId?: string | null;
   openCanvasLiveFullView?: boolean;
   openCanvasEdgeDockSide?: 'left' | 'right';
+  // Canvas Study v2: Bottom Hovering Dock (parked screens only) + Global Canvas Settings
+  dockedTabIds?: string[];
+  canvasSettings?: CanvasStudySettings;
 }
 
 export type NotesGenType =

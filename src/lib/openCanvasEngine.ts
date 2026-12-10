@@ -1,6 +1,7 @@
 import type {
   CanvasFloatingWindow,
   CanvasSplitNode,
+  CanvasStudySettings,
   CanvasTab,
   CanvasTabKind,
   CanvasWorkspaceState,
@@ -12,6 +13,10 @@ import {
   pushFluidHistory,
   syncFluidState,
 } from './canvasFluidEngine';
+import {
+  resolveCanvasStudySettings,
+  sanitizeCanvasStudySettings,
+} from './canvasSettingsEngine';
 import { clampFloatingRect, type WorkspaceBounds } from './canvasWindowManager';
 
 export const MAX_OPEN_CANVAS_SPLITS = 3;
@@ -66,6 +71,10 @@ export interface OpenCanvasTrackGeometry {
 export interface OpenCanvasStageDerivation {
   mode: OpenCanvasMode;
   splitTabIds: string[];
+  dockedTabIds: string[];
+  maxSplitSlots: 2 | 3;
+  settings: CanvasStudySettings;
+  narrowStackedSplit: boolean;
   twoSplitVirtualActive: boolean;
   focusTopSlot: 0 | 1;
   split3Focus: Split3FocusMode;
@@ -78,12 +87,18 @@ export interface OpenCanvasStageDerivation {
   trackGeometry: OpenCanvasTrackGeometry;
 }
 
+export function resolveMaxSplitSlots(state: Partial<CanvasWorkspaceState>): 2 | 3 {
+  const settings = resolveCanvasStudySettings(state);
+  return settings.splitMode === 'three-split-classic' ? 3 : 2;
+}
+
 /**
- * Extracts ordered unique split tab IDs (strictly capped at 3, excluding floating tabs).
+ * Extracts ordered unique split tab IDs (strictly capped at active splitMode cap: 2 or 3, excluding floating tabs).
  */
 export function extractOrderedSplitTabIds(state: CanvasWorkspaceState): string[] {
   const validTabIds = new Set(state.tabs.filter((t) => t.kind !== 'launchpad').map((t) => t.id));
   const floatingIds = new Set((state.floatingWindows || []).map((f) => f.tabId));
+  const maxSlots = resolveMaxSplitSlots(state);
 
   const ordered: string[] = [];
   const pushUnique = (id: string | null | undefined) => {
@@ -103,7 +118,33 @@ export function extractOrderedSplitTabIds(state: CanvasWorkspaceState): string[]
     pushUnique(ext.tabId);
   }
 
-  return ordered.slice(0, MAX_OPEN_CANVAS_SPLITS);
+  return ordered.slice(0, maxSlots);
+}
+
+/**
+ * Extracts ordered unique Bottom Dock tab IDs (strictly parked screens only:
+ * never duplicates active Split panes, Floating windows, or launchpad).
+ */
+export function extractOrderedDockedTabIds(state: CanvasWorkspaceState): string[] {
+  const settings = resolveCanvasStudySettings(state);
+  const validTabIds = new Set(state.tabs.filter((t) => t.kind !== 'launchpad').map((t) => t.id));
+  const splitSet = new Set(extractOrderedSplitTabIds(state));
+  const floatingSet = new Set((state.floatingWindows || []).map((f) => f.tabId));
+
+  const ordered: string[] = [];
+  for (const id of state.dockedTabIds || []) {
+    if (
+      id &&
+      validTabIds.has(id) &&
+      !splitSet.has(id) &&
+      !floatingSet.has(id) &&
+      !ordered.includes(id)
+    ) {
+      ordered.push(id);
+    }
+    if (ordered.length >= settings.dockMaxParked) break;
+  }
+  return ordered;
 }
 
 /**
@@ -181,8 +222,11 @@ export function applySplitOrderToWorkspace(
     split3Focus?: Split3FocusMode;
     soloFullTabId?: string | null;
     liveFullView?: boolean;
+    dockedTabIds?: string[];
   }
 ): CanvasWorkspaceState {
+  const settings = resolveCanvasStudySettings(state);
+  const maxSlots = settings.splitMode === 'three-split-classic' ? 3 : 2;
   const validTabIds = new Set(state.tabs.filter((t) => t.kind !== 'launchpad').map((t) => t.id));
   const floatingSet = new Set((state.floatingWindows || []).map((f) => f.tabId));
   const cleanIds: string[] = [];
@@ -190,7 +234,23 @@ export function applySplitOrderToWorkspace(
     if (id && validTabIds.has(id) && !floatingSet.has(id) && !cleanIds.includes(id)) {
       cleanIds.push(id);
     }
-    if (cleanIds.length >= MAX_OPEN_CANVAS_SPLITS) break;
+    if (cleanIds.length >= maxSlots) break;
+  }
+
+  const splitSet = new Set(cleanIds);
+  const rawDocked = opts?.dockedTabIds !== undefined ? opts.dockedTabIds : state.dockedTabIds || [];
+  const cleanDocked: string[] = [];
+  for (const id of rawDocked) {
+    if (
+      id &&
+      validTabIds.has(id) &&
+      !splitSet.has(id) &&
+      !floatingSet.has(id) &&
+      !cleanDocked.includes(id)
+    ) {
+      cleanDocked.push(id);
+    }
+    if (cleanDocked.length >= settings.dockMaxParked) break;
   }
 
   const ratio2 = Math.min(
@@ -245,6 +305,8 @@ export function applySplitOrderToWorkspace(
     paneTabIds: [cleanIds[0] || null, cleanIds[1] || null, cleanIds[2] || null, null],
     layoutMode:
       cleanIds.length >= 3 ? 'triple' : cleanIds.length === 2 ? 'dual-v' : 'single',
+    dockedTabIds: cleanDocked,
+    canvasSettings: settings,
     extendedWindows: [],
     supportingTabIds: [],
     expandedNodeId: null,
@@ -275,7 +337,10 @@ export function deriveOpenCanvasStageState(
   state: CanvasWorkspaceState,
   bounds: WorkspaceBounds = { width: 1100, height: 680 }
 ): OpenCanvasStageDerivation {
+  const settings = resolveCanvasStudySettings(state);
+  const maxSplitSlots: 2 | 3 = settings.splitMode === 'three-split-classic' ? 3 : 2;
   const splitTabIds = extractOrderedSplitTabIds(state);
+  const dockedTabIds = extractOrderedDockedTabIds(state);
   const floatingWindows = (state.floatingWindows || []).filter((fw) =>
     state.tabs.some((t) => t.id === fw.tabId)
   );
@@ -288,11 +353,20 @@ export function deriveOpenCanvasStageState(
           ? 'split-2'
           : 'split-3';
 
-  // Only auto-default to virtual mode on ultra-narrow screens if the user has not explicitly chosen Shrink (false)
+  const narrowStackedSplit =
+    mode === 'split-2' &&
+    (settings.narrowSplitOrientation === 'stacked' ||
+      (settings.narrowSplitOrientation === 'auto' && bounds.width > 0 && bounds.width < 520));
+
+  // Only auto-default to virtual mode on ultra-narrow screens if the user explicitly chose side-by-side
   const autoNarrowVirtual =
-    state.openCanvasVirtual2 === undefined && bounds.width > 0 && bounds.width < 420;
+    !narrowStackedSplit &&
+    state.openCanvasVirtual2 === undefined &&
+    bounds.width > 0 &&
+    bounds.width < 420;
   const twoSplitVirtualActive =
-    mode === 'split-2' && (Boolean(state.openCanvasVirtual2) || autoNarrowVirtual);
+    mode === 'split-2' &&
+    (Boolean(state.openCanvasVirtual2) || autoNarrowVirtual);
 
   const focusTopSlot: 0 | 1 =
     splitTabIds.length < 2
@@ -318,11 +392,15 @@ export function deriveOpenCanvasStageState(
       : null;
 
   const liveFullView = splitTabIds.length >= 2 && Boolean(state.openCanvasLiveFullView);
-  const edgeDockSide = state.openCanvasEdgeDockSide === 'left' ? 'left' : 'right';
+  const edgeDockSide = settings.edgeRailSide;
 
   return {
     mode,
     splitTabIds,
+    dockedTabIds,
+    maxSplitSlots,
+    settings,
+    narrowStackedSplit,
     twoSplitVirtualActive,
     focusTopSlot,
     split3Focus,
@@ -333,6 +411,291 @@ export function deriveOpenCanvasStageState(
     edgeDockSide,
     floatingWindows,
     trackGeometry: computeOpenCanvasTrackGeometry(bounds, focusTopSlot),
+  };
+}
+
+function resolveDockSwapTargetSlot(
+  state: CanvasWorkspaceState,
+  splitCount: number,
+  explicitSlot?: 0 | 1 | 2
+): 0 | 1 | 2 {
+  if (explicitSlot !== undefined && explicitSlot < splitCount) {
+    return explicitSlot;
+  }
+  const settings = resolveCanvasStudySettings(state);
+  const activeIdx = Math.min(Math.max(0, state.activePaneIndex ?? 0), Math.max(0, splitCount - 1));
+  if (settings.dockSwapPolicy === 'active-slot') {
+    return activeIdx as 0 | 1 | 2;
+  }
+  if (settings.dockSwapPolicy === 'secondary-slot') {
+    return (splitCount >= 2 ? 1 : 0) as 0 | 1 | 2;
+  }
+  // 'lru': swap into the non-active split slot so the active study screen stays anchored
+  if (splitCount === 2) {
+    return (activeIdx === 0 ? 1 : 0) as 0 | 1;
+  }
+  if (splitCount >= 3) {
+    return (activeIdx === 2 ? 1 : 2) as 0 | 1 | 2;
+  }
+  return 0;
+}
+
+/**
+ * Parks any tab cleanly into the Bottom Hovering Dock (warm/parked tier).
+ * Removes it from active Split / Floating / Idle without closing the tab.
+ * If dock capacity (dockMaxParked) is exceeded, the oldest parked tab demotes gracefully to Idle in Top Bar.
+ */
+export function parkTabToBottomDockPure(
+  prev: CanvasWorkspaceState,
+  tabId: string,
+  opts?: { insertAtIndex?: number }
+): { nextState: CanvasWorkspaceState; demotedToIdleTitle?: string } {
+  const migrated = prev.splitTree ? prev : migrateCanvasWorkspaceV2ToV3(prev);
+  const tab = migrated.tabs.find((t) => t.id === tabId && t.kind !== 'launchpad');
+  if (!tab) return { nextState: migrated };
+
+  const settings = resolveCanvasStudySettings(migrated);
+  const nextSplits = extractOrderedSplitTabIds(migrated).filter((id) => id !== tabId);
+  const nextFloats = (migrated.floatingWindows || []).filter((f) => f.tabId !== tabId);
+  const currentDocked = extractOrderedDockedTabIds(migrated).filter((id) => id !== tabId);
+  const nextHibernated = new Set((migrated.hibernatedTabIds || []).filter((id) => id !== tabId));
+
+  const nextDocked = [...currentDocked];
+  if (opts?.insertAtIndex !== undefined && opts.insertAtIndex >= 0 && opts.insertAtIndex <= nextDocked.length) {
+    nextDocked.splice(opts.insertAtIndex, 0, tabId);
+  } else {
+    nextDocked.push(tabId);
+  }
+
+  let demotedToIdleTitle: string | undefined;
+  while (nextDocked.length > settings.dockMaxParked) {
+    const oldestId = nextDocked.shift();
+    if (oldestId && oldestId !== tabId) {
+      nextHibernated.add(oldestId);
+      const oldTab = migrated.tabs.find((t) => t.id === oldestId);
+      if (oldTab) demotedToIdleTitle = oldTab.title;
+    }
+  }
+
+  return {
+    demotedToIdleTitle,
+    nextState: pushFluidHistory(
+      migrated,
+      applySplitOrderToWorkspace(
+        {
+          ...migrated,
+          floatingWindows: nextFloats,
+          hibernatedTabIds: Array.from(nextHibernated),
+        },
+        nextSplits,
+        {
+          dockedTabIds: nextDocked,
+          virtual2: nextSplits.length === 2 ? migrated.openCanvasVirtual2 : false,
+          split3Focus: 'top-pair',
+          soloFullTabId:
+            migrated.openCanvasSoloFullTabId === tabId ? null : migrated.openCanvasSoloFullTabId,
+        }
+      )
+    ),
+  };
+}
+
+/**
+ * Dismisses a parked screen from the Bottom Dock -> moves it to Idle in the Top Tab Bar.
+ * INVARIANT: NEVER permanently closes/removes the tab from Canvas Study!
+ */
+export function dismissDockedTabToIdlePure(
+  prev: CanvasWorkspaceState,
+  tabId: string
+): CanvasWorkspaceState {
+  const migrated = prev.splitTree ? prev : migrateCanvasWorkspaceV2ToV3(prev);
+  const currentDocked = extractOrderedDockedTabIds(migrated);
+  if (!currentDocked.includes(tabId)) return migrated;
+
+  const nextDocked = currentDocked.filter((id) => id !== tabId);
+  const nextHibernated = new Set(migrated.hibernatedTabIds || []);
+  nextHibernated.add(tabId);
+
+  return pushFluidHistory(migrated, {
+    ...migrated,
+    dockedTabIds: nextDocked,
+    hibernatedTabIds: Array.from(nextHibernated),
+  });
+}
+
+/**
+ * Moves all currently parked Bottom Dock screens into Idle in the Top Tab Bar.
+ * INVARIANT: NEVER permanently closes any tab!
+ */
+export function clearAllDockedTabsToIdlePure(prev: CanvasWorkspaceState): CanvasWorkspaceState {
+  const migrated = prev.splitTree ? prev : migrateCanvasWorkspaceV2ToV3(prev);
+  const currentDocked = extractOrderedDockedTabIds(migrated);
+  if (currentDocked.length === 0) return migrated;
+
+  const nextHibernated = new Set(migrated.hibernatedTabIds || []);
+  for (const id of currentDocked) {
+    nextHibernated.add(id);
+  }
+
+  return pushFluidHistory(migrated, {
+    ...migrated,
+    dockedTabIds: [],
+    hibernatedTabIds: Array.from(nextHibernated),
+  });
+}
+
+/**
+ * Swaps a parked Bottom Dock screen onto the Split Stage in 1 tap or drag-drop.
+ * - If Split Stage has room (< maxSplitSlots), places it on stage without displacing.
+ * - If Split Stage is full, swaps with targetSlot (or dockSwapPolicy) and parks the displaced
+ *   stage pane right back into the Bottom Dock at the same slot index.
+ */
+export function swapDockedTabToStagePure(
+  prev: CanvasWorkspaceState,
+  dockedTabId: string,
+  opts?: { targetSlot?: 0 | 1 | 2 }
+): { nextState: CanvasWorkspaceState; displacedToDockTitle?: string } {
+  const migrated = prev.splitTree ? prev : migrateCanvasWorkspaceV2ToV3(prev);
+  const tab = migrated.tabs.find((t) => t.id === dockedTabId && t.kind !== 'launchpad');
+  if (!tab) return { nextState: migrated };
+
+  const settings = resolveCanvasStudySettings(migrated);
+  const maxSlots = resolveMaxSplitSlots(migrated);
+  const currentSplits = extractOrderedSplitTabIds(migrated);
+  const currentDocked = extractOrderedDockedTabIds(migrated);
+  const dockIndex = currentDocked.indexOf(dockedTabId);
+  const nextDocked = currentDocked.filter((id) => id !== dockedTabId);
+  const nextHibernated = (migrated.hibernatedTabIds || []).filter((id) => id !== dockedTabId);
+  const nextFloats = (migrated.floatingWindows || []).filter((f) => f.tabId !== dockedTabId);
+
+  if (currentSplits.includes(dockedTabId)) {
+    const idx = currentSplits.indexOf(dockedTabId) as 0 | 1 | 2;
+    return {
+      nextState: focusOpenCanvasSlotPure({ ...migrated, dockedTabIds: nextDocked }, idx),
+    };
+  }
+
+  const nextSplits = [...currentSplits];
+  let displacedToDockTitle: string | undefined;
+
+  if (nextSplits.length < maxSlots) {
+    if (opts?.targetSlot !== undefined && opts.targetSlot <= nextSplits.length) {
+      nextSplits.splice(opts.targetSlot, 0, dockedTabId);
+    } else {
+      nextSplits.push(dockedTabId);
+    }
+  } else {
+    const replaceSlot = resolveDockSwapTargetSlot(migrated, nextSplits.length, opts?.targetSlot);
+    const displacedId = nextSplits[replaceSlot];
+    nextSplits[replaceSlot] = dockedTabId;
+    if (displacedId && displacedId !== dockedTabId) {
+      const insertAt = dockIndex >= 0 ? Math.min(dockIndex, nextDocked.length) : nextDocked.length;
+      nextDocked.splice(insertAt, 0, displacedId);
+      const dTab = migrated.tabs.find((t) => t.id === displacedId);
+      if (dTab) displacedToDockTitle = dTab.title;
+    }
+  }
+
+  const hibernatedSet = new Set(nextHibernated);
+  while (nextDocked.length > settings.dockMaxParked) {
+    const oldest = nextDocked.shift();
+    if (oldest) hibernatedSet.add(oldest);
+  }
+
+  const placedIdx = Math.max(0, nextSplits.indexOf(dockedTabId)) as 0 | 1 | 2;
+  const focusSlot: 0 | 1 =
+    placedIdx === 1 ? 1 : placedIdx === 0 ? 0 : migrated.openCanvasFocusSlot === 1 ? 1 : 0;
+
+  return {
+    displacedToDockTitle,
+    nextState: pushFluidHistory(
+      migrated,
+      applySplitOrderToWorkspace(
+        {
+          ...migrated,
+          floatingWindows: nextFloats,
+          hibernatedTabIds: Array.from(hibernatedSet),
+        },
+        nextSplits,
+        {
+          dockedTabIds: nextDocked,
+          activeSlot: placedIdx,
+          focusSlot,
+          soloFullTabId: null,
+          liveFullView: false,
+          split3Focus:
+            nextSplits.length === 3 ? (placedIdx === 2 ? 'bottom' : 'top-pair') : 'top-pair',
+        }
+      )
+    ),
+  };
+}
+
+/**
+ * Applies a partial Canvas Study v2 settings patch cleanly across the workspace:
+ * - Syncs edgeRailSide, videoAudioPolicy, autoFloatPlayingVideo.
+ * - Switching 3-Split Classic -> 2-Split + Dock smoothly parks S3 into Bottom Dock (never loses it).
+ * - Trimming dockMaxParked demotes excess docked screens to Idle (never closes them).
+ */
+export function applyCanvasSettingsToWorkspacePure(
+  prev: CanvasWorkspaceState,
+  patch: Partial<CanvasStudySettings>
+): { nextState: CanvasWorkspaceState; parkedThirdTitle?: string } {
+  const migrated = prev.splitTree ? prev : migrateCanvasWorkspaceV2ToV3(prev);
+  const currentSettings = resolveCanvasStudySettings(migrated);
+  const nextSettings = sanitizeCanvasStudySettings({ ...currentSettings, ...patch }, migrated);
+
+  // Extract raw splits BEFORE changing splitMode so we know if S3 needs graceful parking
+  const prevRawSplits = (() => {
+    const validTabIds = new Set(migrated.tabs.filter((t) => t.kind !== 'launchpad').map((t) => t.id));
+    const floatingIds = new Set((migrated.floatingWindows || []).map((f) => f.tabId));
+    const ordered: string[] = [];
+    const pushUnique = (id: string | null | undefined) => {
+      if (!id || !validTabIds.has(id) || floatingIds.has(id) || ordered.includes(id)) return;
+      ordered.push(id);
+    };
+    if (migrated.splitTree) {
+      for (const leaf of collectSplitLeaves(migrated.splitTree)) pushUnique(leaf.tabId);
+    }
+    for (const id of migrated.paneTabIds || []) pushUnique(id);
+    return ordered.slice(0, 3);
+  })();
+
+  let nextSplits = [...prevRawSplits];
+  const nextDocked = [...extractOrderedDockedTabIds(migrated)];
+  let parkedThirdTitle: string | undefined;
+
+  if (nextSettings.splitMode === 'two-split-dock' && nextSplits.length > 2) {
+    const thirdId = nextSplits[2];
+    nextSplits = nextSplits.slice(0, 2);
+    if (thirdId && !nextDocked.includes(thirdId)) {
+      nextDocked.unshift(thirdId);
+      const thirdTab = migrated.tabs.find((t) => t.id === thirdId);
+      if (thirdTab) parkedThirdTitle = thirdTab.title;
+    }
+  }
+
+  const nextHibernated = new Set(migrated.hibernatedTabIds || []);
+  while (nextDocked.length > nextSettings.dockMaxParked) {
+    const overflowId = nextDocked.pop();
+    if (overflowId) nextHibernated.add(overflowId);
+  }
+
+  const updatedBase: CanvasWorkspaceState = {
+    ...migrated,
+    canvasSettings: nextSettings,
+    openCanvasEdgeDockSide: nextSettings.edgeRailSide,
+    videoAudioPolicy: nextSettings.videoAudioPolicy,
+    autoFloatPlayingVideo: nextSettings.autoFloatPlayingVideo,
+    hibernatedTabIds: Array.from(nextHibernated),
+  };
+
+  return {
+    parkedThirdTitle,
+    nextState: applySplitOrderToWorkspace(updatedBase, nextSplits, {
+      dockedTabIds: nextDocked,
+      activeSlot: Math.min(migrated.activePaneIndex ?? 0, Math.max(0, nextSplits.length - 1)) as 0 | 1 | 2,
+    }),
   };
 }
 
@@ -597,33 +960,46 @@ function createFloatingWindowEntry(
 }
 
 /**
- * Transitions any open tab cleanly between Split Stage (0/1/2/max-3), Focus Solo, and Floating Window.
- * Strict 3-Split cap:
- * - Moving a Floating tab into Split when 3 Splits already exist replaces targetSlot (default Slot 2)
- *   and shifts the displaced tab cleanly into Floating so zero playback/work is lost.
+ * Transitions any open tab cleanly between Split Stage, Bottom Dock, Focus Solo, and Floating Window.
+ * - Default `two-split-dock`: moving a 3rd tab into Split swaps cleanly with targetSlot (or dockSwapPolicy)
+ *   and parks the displaced tab in the Bottom Dock.
+ * - Fallback `three-split-classic`: preserves strict 3-Split cap, shifting overflow to Floating.
  */
 export function moveTabBetweenSplitAndFloatPure(
   prev: CanvasWorkspaceState,
   tabId: string,
-  targetMode: 'split' | 'floating' | 'focus',
+  targetMode: 'split' | 'floating' | 'focus' | 'dock',
   opts?: {
     slotIndex?: 0 | 1 | 2;
     virtual2?: boolean;
     bounds?: WorkspaceBounds;
     floatingPosition?: { x: number; y: number };
   }
-): { nextState: CanvasWorkspaceState; displacedToFloatTitle?: string } {
+): {
+  nextState: CanvasWorkspaceState;
+  displacedToFloatTitle?: string;
+  displacedToDockTitle?: string;
+} {
   const migrated = prev.splitTree ? prev : migrateCanvasWorkspaceV2ToV3(prev);
   const tab = migrated.tabs.find((t) => t.id === tabId);
   if (!tab) return { nextState: migrated };
 
+  if (targetMode === 'dock') {
+    const res = parkTabToBottomDockPure(migrated, tabId);
+    return { nextState: res.nextState };
+  }
+
+  const settings = resolveCanvasStudySettings(migrated);
+  const maxSlots = resolveMaxSplitSlots(migrated);
   const bounds = opts?.bounds || { width: 1100, height: 680 };
   const currentSplitIds = extractOrderedSplitTabIds(migrated);
+  const currentDockedIds = extractOrderedDockedTabIds(migrated);
   let nextFloats = [...(migrated.floatingWindows || [])];
   const nextHibernated = (migrated.hibernatedTabIds || []).filter((id) => id !== tabId);
 
   if (targetMode === 'floating') {
     const nextSplitIds = currentSplitIds.filter((id) => id !== tabId);
+    const nextDocked = currentDockedIds.filter((id) => id !== tabId);
     const existing = nextFloats.find((f) => f.tabId === tabId);
     const maxZ = Math.max(40, ...nextFloats.map((f) => f.zIndex));
     if (existing) {
@@ -639,6 +1015,7 @@ export function moveTabBetweenSplitAndFloatPure(
         { ...migrated, floatingWindows: nextFloats, hibernatedTabIds: nextHibernated },
         nextSplitIds,
         {
+          dockedTabIds: nextDocked,
           virtual2: nextSplitIds.length === 2 ? migrated.openCanvasVirtual2 : false,
           split3Focus: 'top-pair',
           soloFullTabId:
@@ -649,15 +1026,22 @@ export function moveTabBetweenSplitAndFloatPure(
     return { nextState };
   }
 
-  // Remove target from floating if it was floating
+  // Remove target from floating and dock if it was there
   nextFloats = nextFloats.filter((f) => f.tabId !== tabId);
+  const nextDocked = currentDockedIds.filter((id) => id !== tabId);
 
   if (targetMode === 'focus') {
     const others = currentSplitIds.filter((id) => id !== tabId);
-    for (const oid of others) {
-      const oTab = migrated.tabs.find((t) => t.id === oid);
-      if (oTab && !nextFloats.some((f) => f.tabId === oid)) {
-        nextFloats.push(createFloatingWindowEntry(oTab, nextFloats, bounds));
+    if (settings.splitMode === 'two-split-dock') {
+      for (const oid of others) {
+        if (!nextDocked.includes(oid)) nextDocked.unshift(oid);
+      }
+    } else {
+      for (const oid of others) {
+        const oTab = migrated.tabs.find((t) => t.id === oid);
+        if (oTab && !nextFloats.some((f) => f.tabId === oid)) {
+          nextFloats.push(createFloatingWindowEntry(oTab, nextFloats, bounds));
+        }
       }
     }
     const nextState = pushFluidHistory(
@@ -665,7 +1049,14 @@ export function moveTabBetweenSplitAndFloatPure(
       applySplitOrderToWorkspace(
         { ...migrated, floatingWindows: nextFloats, hibernatedTabIds: nextHibernated },
         [tabId],
-        { activeSlot: 0, focusSlot: 0, virtual2: false, soloFullTabId: null, liveFullView: false }
+        {
+          dockedTabIds: nextDocked,
+          activeSlot: 0,
+          focusSlot: 0,
+          virtual2: false,
+          soloFullTabId: null,
+          liveFullView: false,
+        }
       )
     );
     return { nextState };
@@ -697,15 +1088,27 @@ export function moveTabBetweenSplitAndFloatPure(
 
   const nextSplitIds = [...currentSplitIds];
   let displacedToFloatTitle: string | undefined;
+  let displacedToDockTitle: string | undefined;
 
-  if (nextSplitIds.length < MAX_OPEN_CANVAS_SPLITS) {
+  if (nextSplitIds.length < maxSlots) {
     if (opts?.slotIndex !== undefined && opts.slotIndex <= nextSplitIds.length) {
       nextSplitIds.splice(opts.slotIndex, 0, tabId);
     } else {
       nextSplitIds.push(tabId);
     }
+  } else if (settings.splitMode === 'two-split-dock') {
+    const replaceSlot = resolveDockSwapTargetSlot(migrated, nextSplitIds.length, opts?.slotIndex);
+    const displacedId = nextSplitIds[replaceSlot];
+    nextSplitIds[replaceSlot] = tabId;
+    if (displacedId && displacedId !== tabId) {
+      const dTab = migrated.tabs.find((t) => t.id === displacedId);
+      if (dTab) {
+        displacedToDockTitle = dTab.title;
+        nextDocked.push(displacedId);
+      }
+    }
   } else {
-    // Strictly 3 splits: replace requested slot or slot 2 (bottom/offscreen), floating the displaced tab
+    // 3-Split Classic: replace requested slot or slot 2, floating the displaced tab
     const replaceSlot = opts?.slotIndex ?? 2;
     const displacedId = nextSplitIds[replaceSlot];
     nextSplitIds[replaceSlot] = tabId;
@@ -720,10 +1123,15 @@ export function moveTabBetweenSplitAndFloatPure(
     }
   }
 
+  const hibernatedSet = new Set(nextHibernated);
+  while (nextDocked.length > settings.dockMaxParked) {
+    const oldest = nextDocked.shift();
+    if (oldest) hibernatedSet.add(oldest);
+  }
+
   const placedIdx = Math.max(0, nextSplitIds.indexOf(tabId)) as 0 | 1 | 2;
   const focusSlot: 0 | 1 =
     placedIdx === 1 ? 1 : placedIdx === 0 ? 0 : migrated.openCanvasFocusSlot === 1 ? 1 : 0;
-  // When opening/replacing slot 2 directly while 3 splits exist, show top-pair by default unless explicitly targeting bottom
   const nextSplit3Focus: Split3FocusMode =
     nextSplitIds.length === 3
       ? opts?.slotIndex === 2
@@ -733,12 +1141,14 @@ export function moveTabBetweenSplitAndFloatPure(
 
   return {
     displacedToFloatTitle,
+    displacedToDockTitle,
     nextState: pushFluidHistory(
       migrated,
       applySplitOrderToWorkspace(
-        { ...migrated, floatingWindows: nextFloats, hibernatedTabIds: nextHibernated },
+        { ...migrated, floatingWindows: nextFloats, hibernatedTabIds: Array.from(hibernatedSet) },
         nextSplitIds,
         {
+          dockedTabIds: nextDocked,
           focusSlot,
           activeSlot: placedIdx,
           split3Focus: nextSplit3Focus,
@@ -753,15 +1163,18 @@ export function moveTabBetweenSplitAndFloatPure(
 }
 
 /**
- * In-slot Switch Material ("Switch app"): swaps a specific split slot cleanly with another open tab,
- * placing any displaced split window into Floating rather than discarding it.
+ * In-slot Switch Material ("Switch app"): swaps a specific split slot cleanly with another open tab.
  */
 export function switchSlotMaterialPure(
   prev: CanvasWorkspaceState,
   slotIndex: 0 | 1 | 2,
   targetTabId: string,
   bounds: WorkspaceBounds = { width: 1100, height: 680 }
-): { nextState: CanvasWorkspaceState; displacedToFloatTitle?: string } {
+): {
+  nextState: CanvasWorkspaceState;
+  displacedToFloatTitle?: string;
+  displacedToDockTitle?: string;
+} {
   return moveTabBetweenSplitAndFloatPure(prev, targetTabId, 'split', { slotIndex, bounds });
 }
 
@@ -780,6 +1193,7 @@ export interface OpenInOpenCanvasInput {
     | 'split-left'
     | 'split-right'
     | 'split-bottom'
+    | 'dock'
     | 'floating'
     | 'replace-slot';
   slotIndex?: 0 | 1 | 2;
@@ -789,8 +1203,8 @@ export interface OpenInOpenCanvasInput {
 
 /**
  * Opens (or focuses/moves) a material in Open Canvas while keeping top Chrome tab strip synchronized.
- * Strictly enforces MAX_OPEN_CANVAS_SPLITS = 3; if 3 splits are full and destination is generic 'auto'/'split',
- * cleanly opens as a Floating Window.
+ * - Default `two-split-dock`: fills S1 -> S2, then parks 3rd+ screens cleanly into Bottom Dock.
+ * - Optional `three-split-classic`: fills S1 -> S2 -> S3, then overflows 4th+ to Floating.
  */
 export function openMaterialInOpenCanvasPure(
   prev: CanvasWorkspaceState,
@@ -799,9 +1213,14 @@ export function openMaterialInOpenCanvasPure(
   nextState: CanvasWorkspaceState;
   tab: CanvasTab;
   overflowedToFloat: boolean;
+  overflowedToDock?: boolean;
   displacedToFloatTitle?: string;
+  displacedToDockTitle?: string;
 } {
   const migrated = prev.splitTree ? prev : migrateCanvasWorkspaceV2ToV3(prev);
+  const settings = resolveCanvasStudySettings(migrated);
+  const maxSlots = resolveMaxSplitSlots(migrated);
+
   let tabs = [...migrated.tabs];
   let tab = tabs.find(
     (t) =>
@@ -850,31 +1269,54 @@ export function openMaterialInOpenCanvasPure(
   const currentSplits = extractOrderedSplitTabIds(baseState);
   const alreadyInSplit = currentSplits.includes(tab.id);
 
-  if (params.destination === 'floating') {
+  // Resolve effective destination using user's defaultLaunchTarget when 'auto'
+  const effectiveDestination =
+    params.destination === 'auto' && settings.defaultLaunchTarget !== 'auto'
+      ? settings.defaultLaunchTarget
+      : params.destination;
+
+  if (effectiveDestination === 'floating') {
     const res = moveTabBetweenSplitAndFloatPure(baseState, tab.id, 'floating', { bounds });
     return { nextState: res.nextState, tab, overflowedToFloat: false };
   }
 
-  if (params.destination === 'focus') {
+  if (effectiveDestination === 'dock') {
+    const res = parkTabToBottomDockPure(baseState, tab.id);
+    return { nextState: res.nextState, tab, overflowedToFloat: false, overflowedToDock: false };
+  }
+
+  if (effectiveDestination === 'focus') {
     const res = moveTabBetweenSplitAndFloatPure(baseState, tab.id, 'focus', { bounds });
     return { nextState: res.nextState, tab, overflowedToFloat: false };
   }
 
   if (
-    (params.destination === 'auto' || params.destination === 'split') &&
+    (effectiveDestination === 'auto' || effectiveDestination === 'split') &&
     !alreadyInSplit &&
-    currentSplits.length >= MAX_OPEN_CANVAS_SPLITS &&
+    currentSplits.length >= maxSlots &&
     params.slotIndex === undefined
   ) {
+    if (settings.splitMode === 'two-split-dock') {
+      const res = parkTabToBottomDockPure(baseState, tab.id);
+      return { nextState: res.nextState, tab, overflowedToFloat: false, overflowedToDock: true };
+    }
     const res = moveTabBetweenSplitAndFloatPure(baseState, tab.id, 'floating', { bounds });
     return { nextState: res.nextState, tab, overflowedToFloat: true };
   }
 
   let resolvedSlot: 0 | 1 | 2 | undefined = params.slotIndex;
   if (resolvedSlot === undefined) {
-    if (params.destination === 'split-left') resolvedSlot = 0;
-    else if (params.destination === 'split-right') resolvedSlot = currentSplits.length === 0 ? 0 : 1;
-    else if (params.destination === 'split-bottom') resolvedSlot = currentSplits.length >= 2 ? 2 : 1;
+    if (effectiveDestination === 'split-left') resolvedSlot = 0;
+    else if (effectiveDestination === 'split-right') resolvedSlot = currentSplits.length === 0 ? 0 : 1;
+    else if (effectiveDestination === 'split-bottom') {
+      if (maxSlots === 3) {
+        resolvedSlot = currentSplits.length >= 2 ? 2 : 1;
+      } else {
+        // In 2-Split + Dock mode, bottom drop parks into the Bottom Dock
+        const res = parkTabToBottomDockPure(baseState, tab.id);
+        return { nextState: res.nextState, tab, overflowedToFloat: false, overflowedToDock: false };
+      }
+    }
   }
 
   const res = moveTabBetweenSplitAndFloatPure(baseState, tab.id, 'split', {
@@ -883,13 +1325,14 @@ export function openMaterialInOpenCanvasPure(
     bounds,
   });
 
-  // Opening a 3rd item generically puts Top Pair [0, 1] active and newly added [2] tucked at Bottom Peek!
+  // In 3-Split Classic mode, opening a 3rd item generically puts Top Pair [0, 1] active and [2] tucked at Bottom Peek
   let finalState = res.nextState;
   if (
+    maxSlots === 3 &&
     !alreadyInSplit &&
     currentSplits.length === 2 &&
     params.slotIndex === undefined &&
-    params.destination !== 'split-bottom'
+    effectiveDestination !== 'split-bottom'
   ) {
     finalState = { ...finalState, openCanvasSplit3Focus: 'top-pair' };
   }
@@ -898,13 +1341,15 @@ export function openMaterialInOpenCanvasPure(
     nextState: finalState,
     tab,
     overflowedToFloat: false,
+    overflowedToDock: false,
     displacedToFloatTitle: res.displacedToFloatTitle,
+    displacedToDockTitle: res.displacedToDockTitle,
   };
 }
 
 /**
- * Closes a tab strictly from Chrome Tab Bar and automatically collapses split geometry (3->2->1->0)
- * or closes Floating window seamlessly.
+ * Closes a tab strictly from Chrome Tab Bar and automatically collapses split geometry
+ * or removes from Bottom Dock / Floating window seamlessly.
  */
 export function closeTabOpenCanvasPure(
   prev: CanvasWorkspaceState,
@@ -917,6 +1362,7 @@ export function closeTabOpenCanvasPure(
   const remainingTabs = migrated.tabs.filter((t) => t.id !== tabId);
   const nextFloating = (migrated.floatingWindows || []).filter((f) => f.tabId !== tabId);
   const nextSplits = extractOrderedSplitTabIds(migrated).filter((id) => id !== tabId);
+  const nextDocked = extractOrderedDockedTabIds(migrated).filter((id) => id !== tabId);
   const closedTabs = [closing, ...(migrated.closedTabs || []).filter((c) => c.id !== tabId)].slice(0, 15);
 
   return pushFluidHistory(
@@ -931,6 +1377,7 @@ export function closeTabOpenCanvasPure(
       },
       nextSplits,
       {
+        dockedTabIds: nextDocked,
         virtual2: nextSplits.length === 2 ? migrated.openCanvasVirtual2 : false,
         split3Focus: 'top-pair',
         soloFullTabId:
@@ -941,7 +1388,7 @@ export function closeTabOpenCanvasPure(
 }
 
 /**
- * Removes a resource window from the active Split / Floating stage while keeping
+ * Removes a resource window from the active Split / Dock / Floating stage while keeping
  * its tab alive & idle inside the Chrome top tab bar (so clicking the idle tab restores it).
  */
 export function hideTabToIdleOpenCanvasPure(
@@ -954,6 +1401,7 @@ export function hideTabToIdleOpenCanvasPure(
 
   const nextFloating = (migrated.floatingWindows || []).filter((f) => f.tabId !== tabId);
   const nextSplits = extractOrderedSplitTabIds(migrated).filter((id) => id !== tabId);
+  const nextDocked = extractOrderedDockedTabIds(migrated).filter((id) => id !== tabId);
   const hibernatedSet = new Set(migrated.hibernatedTabIds || []);
   hibernatedSet.add(tabId);
 
@@ -967,6 +1415,7 @@ export function hideTabToIdleOpenCanvasPure(
       },
       nextSplits,
       {
+        dockedTabIds: nextDocked,
         virtual2: nextSplits.length === 2 ? migrated.openCanvasVirtual2 : false,
         split3Focus: 'top-pair',
         soloFullTabId:
@@ -994,4 +1443,3 @@ export function resolveFloatingSplitDropTarget(params: {
   if (params.viaExplicitDockChip) return params.candidateZone;
   return params.dwellMs >= 160 ? params.candidateZone : null;
 }
-

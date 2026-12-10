@@ -4,25 +4,40 @@ import {
   Bookmark,
   BookOpen,
   Check,
+  CheckSquare,
   CloudOff,
+  Columns2,
   Copy,
   Download,
   ExternalLink,
   FilePlus2,
+  FolderInput,
   FolderOpen,
+  FolderPlus,
+  HardDriveDownload,
   History,
   Home,
+  Image as ImageIcon,
+  KeyRound,
   Layers,
+  Library,
   Loader2,
   Monitor,
+  MoreVertical,
+  Pencil,
   Plus,
   Search,
   Settings,
   Shield,
+  ShieldAlert,
+  ShieldCheck,
   ShieldOff,
   Smartphone,
   Sparkles,
+  Square,
   Trash2,
+  UserCheck,
+  X,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
@@ -35,6 +50,26 @@ import {
   type BrowserTabGroup,
   type OfflineWebArticle,
 } from '../../lib/canvasBrowserEngine';
+import {
+  BOOKMARK_GROUP_COLORS,
+  classifyBrowserDownload,
+  extractDomainHost,
+  isHostAllowlisted,
+  SHIELD_MODE_PRESETS,
+  type AccountAuthMethod,
+  type AccountProviderId,
+  type AccountStatus,
+  type BookmarkGroupColor,
+  type BrowserAccountRecord,
+  type BrowserBookmarkGroup,
+  type BrowserSavedPassword,
+  type BrowserShieldCategories,
+  type BrowserShieldConfig,
+  type BrowserShieldMode,
+  type PasswordEntryCategory,
+} from '../../lib/browserVaultEngine';
+import { AccountManagerPanel, PasswordManagerPanel } from './CanvasBrowserVaults';
+import type { BrowserContextTarget } from './CanvasBrowserContextMenu';
 
 export type BrowserDrawerPanel =
   | 'none'
@@ -44,7 +79,10 @@ export type BrowserDrawerPanel =
   | 'reader'
   | 'offline'
   | 'downloads'
-  | 'tabgroups';
+  | 'tabgroups'
+  | 'shield'
+  | 'passwords'
+  | 'accounts';
 
 export interface ActiveReaderArticle {
   title: string;
@@ -61,11 +99,20 @@ interface CanvasBrowserDrawersProps {
   // Menu / Settings Controls
   isHomePage: boolean;
   effectiveUrl: string;
+  currentTitle: string;
   desktopMode: boolean;
   onToggleDesktopMode: () => void;
   adBlockEnabled: boolean;
   blockedCount: number;
   onToggleAdBlock: () => void;
+  // Expanded Ad & Tracker Shield
+  shieldConfig: BrowserShieldConfig;
+  onChangeShieldMode: (mode: BrowserShieldMode) => void;
+  onToggleShieldCategory: (category: keyof BrowserShieldCategories) => void;
+  onToggleShieldAllowlistHost: (hostOrUrl: string) => void;
+  onAddShieldCustomBlockHost: (hostOrUrl: string) => void;
+  onRemoveShieldCustomBlockHost: (host: string) => void;
+  // Zoom & Search
   zoomPercent: number;
   canZoomOut: boolean;
   canZoomIn: boolean;
@@ -78,11 +125,29 @@ interface CanvasBrowserDrawersProps {
   onGoHome: () => void;
   onOpenExternalCurrent: () => void;
   onClearCookiesAndData: () => void;
-  // Bookmarks
+  // Bookmarks + Groups + Batch Actions
   bookmarks: BrowserBookmark[];
+  bookmarkGroups: BrowserBookmarkGroup[];
   onNavigateUrl: (url: string) => void;
   onOpenNewTab: (url: string, title?: string) => void;
   onRemoveBookmark: (url: string) => void;
+  onUpsertBookmark: (entry: {
+    id?: string;
+    url: string;
+    title: string;
+    groupId?: string;
+    notes?: string;
+  }) => void;
+  onCreateBookmarkGroup: (name: string, color: BookmarkGroupColor) => BrowserBookmarkGroup | null;
+  onUpdateBookmarkGroup: (groupId: string, patch: { name?: string; color?: BookmarkGroupColor }) => void;
+  onDeleteBookmarkGroup: (groupId: string, deleteContained: boolean) => void;
+  onBatchMoveBookmarks: (bookmarkIds: string[], groupId?: string) => void;
+  onBatchDeleteBookmarks: (bookmarkIds: string[]) => void;
+  onBatchOpenBookmarksInTabs: (items: BrowserBookmark[]) => void;
+  onBatchOpenBookmarksInSplit: (items: BrowserBookmark[]) => void;
+  onBatchClipBookmarksToNote: (items: BrowserBookmark[]) => void;
+  onBatchExportBookmarks: (bookmarkIds: string[]) => void;
+  onOpenContextMenu?: (target: BrowserContextTarget) => void;
   // History
   historyItems: BrowserHistoryEntry[];
   onDeleteHistoryItem: (id: string) => void;
@@ -101,10 +166,13 @@ interface CanvasBrowserDrawersProps {
   onTriggerSaveCurrentOffline: () => void;
   onOpenOfflineArticle: (article: OfflineWebArticle) => void;
   onDeleteOfflineArticle: (id: string) => void;
-  // Downloads Vault
+  // Downloads Vault (App Library + Device Gallery/Files)
   downloads: BrowserDownloadRecord[];
   onOpenDownloadInCanvas: (record: BrowserDownloadRecord) => void;
   onOpenDownloadExternal: (url: string) => void;
+  onSendDownloadToLibrary: (record: BrowserDownloadRecord) => void;
+  onSaveDownloadToDevice: (record: BrowserDownloadRecord) => void;
+  onSendAllDownloadsToLibrary: () => void;
   onRemoveDownload: (id: string) => void;
   onClearAllDownloads: () => void;
   onSaveManualDownloadLink: (url: string, filename: string) => void;
@@ -114,6 +182,52 @@ interface CanvasBrowserDrawersProps {
   onSaveCurrentTabGroup: (name: string) => void;
   onRestoreTabGroup: (group: BrowserTabGroup) => void;
   onDeleteTabGroup: (id: string) => void;
+  // Password Manager & Account Manager
+  passwords: BrowserSavedPassword[];
+  askToSavePasswords: boolean;
+  neverSaveDomains: string[];
+  isPasswordVaultLocked: boolean;
+  hasPasswordVaultPasscode: boolean;
+  onToggleAskToSavePasswords: () => void;
+  onRemoveNeverSaveDomain: (domain: string) => void;
+  onSavePasswordEntry: (draft: {
+    id?: string;
+    siteName: string;
+    url: string;
+    username: string;
+    password: string;
+    category: PasswordEntryCategory;
+    linkedAccountId?: string;
+    notes?: string;
+  }) => void;
+  onDeletePasswordEntry: (id: string) => void;
+  onQuickLoginPassword: (entry: BrowserSavedPassword) => void;
+  onCopySecret: (value: string, label: string) => void;
+  onSetVaultPasscode: (passcode: string) => Promise<boolean>;
+  onLockPasswordVault: () => Promise<void>;
+  onUnlockPasswordVault: (passcode: string) => Promise<boolean>;
+  onRemoveVaultPasscode: () => void;
+  accounts: BrowserAccountRecord[];
+  onSaveAccountRecord: (draft: {
+    id?: string;
+    provider: AccountProviderId;
+    customProviderName?: string;
+    displayName: string;
+    emailOrHandle: string;
+    roleLabel?: string;
+    status: AccountStatus;
+    twoFactorEnabled: boolean;
+    portalUrl?: string;
+    recoveryHint?: string;
+    notes?: string;
+  }) => void;
+  onDeleteAccountRecord: (id: string) => void;
+  onToggleAccountStatus: (id: string) => void;
+  onAddConnectedSite: (
+    accountId: string,
+    site: { siteName?: string; url: string; authMethod: AccountAuthMethod }
+  ) => void;
+  onRemoveConnectedSite: (accountId: string, siteId: string) => void;
 }
 
 function formatBytes(bytes?: number): string {
@@ -130,11 +244,18 @@ export function CanvasBrowserDrawers({
   onClose,
   isHomePage,
   effectiveUrl,
+  currentTitle,
   desktopMode,
   onToggleDesktopMode,
   adBlockEnabled,
   blockedCount,
   onToggleAdBlock,
+  shieldConfig,
+  onChangeShieldMode,
+  onToggleShieldCategory,
+  onToggleShieldAllowlistHost,
+  onAddShieldCustomBlockHost,
+  onRemoveShieldCustomBlockHost,
   zoomPercent,
   canZoomOut,
   canZoomIn,
@@ -148,9 +269,21 @@ export function CanvasBrowserDrawers({
   onOpenExternalCurrent,
   onClearCookiesAndData,
   bookmarks,
+  bookmarkGroups,
   onNavigateUrl,
   onOpenNewTab,
   onRemoveBookmark,
+  onUpsertBookmark,
+  onCreateBookmarkGroup,
+  onUpdateBookmarkGroup,
+  onDeleteBookmarkGroup,
+  onBatchMoveBookmarks,
+  onBatchDeleteBookmarks,
+  onBatchOpenBookmarksInTabs,
+  onBatchOpenBookmarksInSplit,
+  onBatchClipBookmarksToNote,
+  onBatchExportBookmarks,
+  onOpenContextMenu,
   historyItems,
   onDeleteHistoryItem,
   onClearAllHistory,
@@ -169,6 +302,9 @@ export function CanvasBrowserDrawers({
   downloads,
   onOpenDownloadInCanvas,
   onOpenDownloadExternal,
+  onSendDownloadToLibrary,
+  onSaveDownloadToDevice,
+  onSendAllDownloadsToLibrary,
   onRemoveDownload,
   onClearAllDownloads,
   onSaveManualDownloadLink,
@@ -177,12 +313,57 @@ export function CanvasBrowserDrawers({
   onSaveCurrentTabGroup,
   onRestoreTabGroup,
   onDeleteTabGroup,
+  passwords,
+  askToSavePasswords,
+  neverSaveDomains,
+  isPasswordVaultLocked,
+  hasPasswordVaultPasscode,
+  onToggleAskToSavePasswords,
+  onRemoveNeverSaveDomain,
+  onSavePasswordEntry,
+  onDeletePasswordEntry,
+  onQuickLoginPassword,
+  onCopySecret,
+  onSetVaultPasscode,
+  onLockPasswordVault,
+  onUnlockPasswordVault,
+  onRemoveVaultPasscode,
+  accounts,
+  onSaveAccountRecord,
+  onDeleteAccountRecord,
+  onToggleAccountStatus,
+  onAddConnectedSite,
+  onRemoveConnectedSite,
 }: CanvasBrowserDrawersProps) {
   const [readerFontSize, setReaderFontSize] = useState(16);
   const [readerTheme, setReaderTheme] = useState<'auto' | 'sepia' | 'dark'>('auto');
   const [offlineQuery, setOfflineQuery] = useState('');
   const [groupNameInput, setGroupNameInput] = useState('');
   const [manualDlUrl, setManualDlUrl] = useState('');
+
+  // Bookmarks Manager state (Groups, Free Edit, Multi-Select Batch Actions)
+  const [bmFilterGroup, setBmFilterGroup] = useState<'all' | 'ungrouped' | string>('all');
+  const [bmSearch, setBmSearch] = useState('');
+  const [bmSelectMode, setBmSelectMode] = useState(false);
+  const [bmSelectedIds, setBmSelectedIds] = useState<string[]>([]);
+  const [bmBatchMenuOpen, setBmBatchMenuOpen] = useState(false);
+  const [bmBatchMoveTarget, setBmBatchMoveTarget] = useState<string>('');
+  const [bmNewGroupOpen, setBmNewGroupOpen] = useState(false);
+  const [bmNewGroupName, setBmNewGroupName] = useState('');
+  const [bmNewGroupColor, setBmNewGroupColor] = useState<BookmarkGroupColor>('indigo');
+  const [bmEditingGroupId, setBmEditingGroupId] = useState<string | null>(null);
+  const [bmEditGroupName, setBmEditGroupName] = useState('');
+  const [bmEditingItem, setBmEditingItem] = useState<{
+    id?: string;
+    title: string;
+    url: string;
+    groupId: string;
+    notes: string;
+  } | null>(null);
+
+  // Shield custom domain inputs
+  const [customBlockDraft, setCustomBlockDraft] = useState('');
+  const [customAllowDraft, setCustomAllowDraft] = useState('');
 
   const filteredOffline = useMemo(() => {
     const q = offlineQuery.trim().toLowerCase();
@@ -194,6 +375,339 @@ export function CanvasBrowserDrawers({
         a.excerpt.toLowerCase().includes(q)
     );
   }, [offlineArticles, offlineQuery]);
+
+  const groupMap = useMemo(
+    () => new Map(bookmarkGroups.map((g) => [g.id, g])),
+    [bookmarkGroups]
+  );
+
+  const filteredBookmarks = useMemo(() => {
+    const q = bmSearch.trim().toLowerCase();
+    return bookmarks.filter((bm) => {
+      if (bmFilterGroup === 'ungrouped' && bm.groupId) return false;
+      if (bmFilterGroup !== 'all' && bmFilterGroup !== 'ungrouped' && bm.groupId !== bmFilterGroup) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        bm.title.toLowerCase().includes(q) ||
+        bm.url.toLowerCase().includes(q) ||
+        (bm.notes || '').toLowerCase().includes(q)
+      );
+    });
+  }, [bookmarks, bmFilterGroup, bmSearch]);
+
+  const selectedBookmarkObjects = useMemo(() => {
+    const set = new Set(bmSelectedIds);
+    return bookmarks.filter((b) => set.has(b.id));
+  }, [bookmarks, bmSelectedIds]);
+
+  const toggleSelectBookmark = (id: string) => {
+    setBmSelectedIds((prev) =>
+      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
+    );
+  };
+
+  // Delegate Password Manager & Account Manager Panels
+  if (drawerPanel === 'passwords') {
+    return (
+      <PasswordManagerPanel
+        tabId={tabId}
+        currentUrl={isHomePage ? '' : effectiveUrl}
+        currentTitle={currentTitle}
+        entries={passwords}
+        accounts={accounts}
+        askToSave={askToSavePasswords}
+        neverSaveDomains={neverSaveDomains}
+        isVaultLocked={isPasswordVaultLocked}
+        hasPasscodeSet={hasPasswordVaultPasscode}
+        onBack={() => onSelectPanel('menu')}
+        onClose={onClose}
+        onToggleAskToSave={onToggleAskToSavePasswords}
+        onRemoveNeverSaveDomain={onRemoveNeverSaveDomain}
+        onSavePassword={onSavePasswordEntry}
+        onDeletePassword={onDeletePasswordEntry}
+        onQuickLogin={onQuickLoginPassword}
+        onCopySecret={onCopySecret}
+        onSetVaultPasscode={onSetVaultPasscode}
+        onLockVault={onLockPasswordVault}
+        onUnlockVault={onUnlockPasswordVault}
+        onRemoveVaultPasscode={onRemoveVaultPasscode}
+        onOpenAccountsPanel={() => onSelectPanel('accounts')}
+      />
+    );
+  }
+
+  if (drawerPanel === 'accounts') {
+    return (
+      <AccountManagerPanel
+        tabId={tabId}
+        currentUrl={isHomePage ? '' : effectiveUrl}
+        currentTitle={currentTitle}
+        accounts={accounts}
+        passwords={passwords}
+        onBack={() => onSelectPanel('menu')}
+        onClose={onClose}
+        onSaveAccount={onSaveAccountRecord}
+        onDeleteAccount={onDeleteAccountRecord}
+        onToggleAccountStatus={onToggleAccountStatus}
+        onAddConnectedSite={onAddConnectedSite}
+        onRemoveConnectedSite={onRemoveConnectedSite}
+        onOpenSiteUrl={(url) => {
+          onNavigateUrl(url);
+          onClose();
+        }}
+        onOpenPasswordsPanel={() => onSelectPanel('passwords')}
+      />
+    );
+  }
+
+  // Expanded Ad & Tracker Shield Panel
+  if (drawerPanel === 'shield') {
+    const currentHost = !isHomePage && effectiveUrl ? extractDomainHost(effectiveUrl) : '';
+    const currentAllowlisted = currentHost ? isHostAllowlisted(shieldConfig, currentHost) : false;
+
+    return (
+      <div
+        data-testid={`browser-shield-panel-${tabId}`}
+        className="flex-1 overflow-y-auto p-4 bg-[var(--theme-bg-surface)]"
+      >
+        <div className="max-w-xl mx-auto space-y-4">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => onSelectPanel('menu')}
+                className="p-1 rounded-lg border border-[var(--theme-border)] hover:bg-[var(--theme-bg-elevated)] cursor-pointer"
+                title="Back to Browser Menu"
+              >
+                <ArrowLeft className="w-3.5 h-3.5" />
+              </button>
+              <h3 className="text-xs font-bold uppercase tracking-wider text-[var(--theme-text-muted)] inline-flex items-center gap-1.5">
+                <ShieldCheck className="w-4 h-4 text-emerald-500" />
+                Ad &amp; Tracker Shield
+              </h3>
+            </div>
+            <button
+              type="button"
+              onClick={onClose}
+              className="px-2.5 py-1 rounded-lg border border-[var(--theme-border)] text-xs font-medium hover:bg-[var(--theme-bg-elevated)] cursor-pointer"
+            >
+              Done
+            </button>
+          </div>
+
+          {/* Stats + Current Site Per-Site Control */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            <div className="p-3 rounded-xl border border-[var(--theme-border)] bg-[var(--theme-bg-elevated)] flex items-center justify-between">
+              <div>
+                <div className="text-[10px] font-bold uppercase text-[var(--theme-text-muted)]">
+                  Blocked (Session / Total)
+                </div>
+                <div className="text-base font-bold font-mono tabular-nums mt-0.5 text-emerald-600 dark:text-emerald-400">
+                  {blockedCount} / {shieldConfig.totalBlockedLifetime + blockedCount}
+                </div>
+              </div>
+              <Shield className="w-6 h-6 text-emerald-500/75" />
+            </div>
+
+            <div className="p-3 rounded-xl border border-[var(--theme-border)] bg-[var(--theme-bg-elevated)] flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <div className="text-[10px] font-bold uppercase text-[var(--theme-text-muted)]">
+                  Current Website
+                </div>
+                <div className="text-xs font-mono font-semibold truncate mt-0.5">
+                  {currentHost || 'Browser Start Page'}
+                </div>
+              </div>
+              {currentHost && (
+                <button
+                  type="button"
+                  data-testid={`shield-site-allowlist-btn-${tabId}`}
+                  onClick={() => onToggleShieldAllowlistHost(currentHost)}
+                  className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border cursor-pointer shrink-0 ${
+                    currentAllowlisted
+                      ? 'border-amber-500/40 bg-amber-500/12 text-amber-600 dark:text-amber-300'
+                      : 'border-emerald-500/40 bg-emerald-500/12 text-emerald-600 dark:text-emerald-300'
+                  }`}
+                >
+                  {currentAllowlisted ? 'Paused Here' : 'Active Here'}
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* Protection Mode Presets */}
+          <div className="space-y-2">
+            <div className="text-[11px] font-bold uppercase tracking-wider text-[var(--theme-text-muted)]">
+              Protection Mode
+            </div>
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+              {(['off', 'standard', 'strict', 'study-focus'] as BrowserShieldMode[]).map((modeId) => {
+                const preset = SHIELD_MODE_PRESETS[modeId];
+                const active = shieldConfig.mode === modeId;
+                return (
+                  <button
+                    key={modeId}
+                    type="button"
+                    data-testid={`shield-mode-${modeId}-${tabId}`}
+                    onClick={() => onChangeShieldMode(modeId)}
+                    className={`p-2.5 rounded-xl border text-left cursor-pointer transition-colors ${
+                      active
+                        ? 'border-emerald-500 bg-emerald-500/12 text-[var(--theme-text-primary)]'
+                        : 'border-[var(--theme-border)] bg-[var(--theme-bg-elevated)] text-[var(--theme-text-secondary)] hover:border-emerald-500/40'
+                    }`}
+                  >
+                    <div className="text-xs font-bold">{preset.label}</div>
+                    <div className="text-[10px] text-[var(--theme-text-muted)] mt-0.5 leading-snug">
+                      {preset.shortDesc}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Granular Category Filters */}
+          <div className="p-3.5 rounded-xl border border-[var(--theme-border)] bg-[var(--theme-bg-elevated)] space-y-2">
+            <div className="text-[11px] font-bold uppercase tracking-wider text-[var(--theme-text-muted)]">
+              Filter Categories
+            </div>
+            {(
+              [
+                { key: 'ads', label: 'Ads & Sponsored Banners', desc: 'Blocks ad networks, banners, and interstitials' },
+                { key: 'trackers', label: 'Cross-Site Trackers & Analytics', desc: 'Blocks tracking pixels and behavioral analytics' },
+                { key: 'popups', label: 'Pop-ups & Forced Redirects', desc: 'Prevents unwanted ad tabs and pop-unders' },
+                { key: 'cookieBanners', label: 'Cookie Consent Overlays', desc: 'Suppresses repetitive cookie walls while reading' },
+                { key: 'distractions', label: 'Study Distraction Blocker', desc: 'Blocks social feed domains during Study Focus' },
+              ] as Array<{ key: keyof BrowserShieldCategories; label: string; desc: string }>
+            ).map(({ key, label, desc }) => {
+              const enabled = shieldConfig.categories[key] && shieldConfig.mode !== 'off';
+              return (
+                <label
+                  key={key}
+                  className="flex items-center justify-between gap-3 py-1.5 border-b last:border-b-0 border-[var(--theme-border)]/60 cursor-pointer"
+                >
+                  <div>
+                    <div className="text-xs font-semibold">{label}</div>
+                    <div className="text-[10.5px] text-[var(--theme-text-muted)]">{desc}</div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    data-testid={`shield-cat-${key}-${tabId}`}
+                    checked={enabled}
+                    onChange={() => onToggleShieldCategory(key)}
+                    className="w-4 h-4 accent-emerald-600 cursor-pointer shrink-0"
+                  />
+                </label>
+              );
+            })}
+          </div>
+
+          {/* Custom Blocked Domains & Allowlist */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div className="p-3 rounded-xl border border-[var(--theme-border)] bg-[var(--theme-bg-elevated)] space-y-2">
+              <div className="text-[11px] font-bold inline-flex items-center gap-1.5">
+                <ShieldAlert className="w-3.5 h-3.5 text-rose-500" />
+                Custom Blocklist ({shieldConfig.customBlockedHosts.length})
+              </div>
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  if (!customBlockDraft.trim()) return;
+                  onAddShieldCustomBlockHost(customBlockDraft.trim());
+                  setCustomBlockDraft('');
+                }}
+                className="flex items-center gap-1.5"
+              >
+                <input
+                  type="text"
+                  data-testid={`shield-custom-block-input-${tabId}`}
+                  value={customBlockDraft}
+                  onChange={(e) => setCustomBlockDraft(e.target.value)}
+                  placeholder="domain.com"
+                  className="flex-1 min-w-0 px-2 py-1 rounded-lg border border-[var(--theme-border)] bg-[var(--theme-bg-surface)] text-xs font-mono focus:outline-none focus:border-rose-500"
+                />
+                <button
+                  type="submit"
+                  data-testid={`shield-custom-block-add-${tabId}`}
+                  className="px-2.5 py-1 rounded-lg bg-rose-600 text-white text-[11px] font-semibold cursor-pointer shrink-0"
+                >
+                  Block
+                </button>
+              </form>
+              <div className="flex flex-wrap gap-1">
+                {shieldConfig.customBlockedHosts.map((host) => (
+                  <span
+                    key={host}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-rose-500/30 bg-rose-500/10 text-rose-600 dark:text-rose-300 text-[10.5px] font-mono"
+                  >
+                    {host}
+                    <button
+                      type="button"
+                      onClick={() => onRemoveShieldCustomBlockHost(host)}
+                      aria-label={`Unblock ${host}`}
+                      className="cursor-pointer"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  </span>
+                ))}
+              </div>
+            </div>
+
+            <div className="p-3 rounded-xl border border-[var(--theme-border)] bg-[var(--theme-bg-elevated)] space-y-2">
+              <div className="text-[11px] font-bold inline-flex items-center gap-1.5">
+                <Check className="w-3.5 h-3.5 text-emerald-500" />
+                Trusted Allowlist ({shieldConfig.allowlistedHosts.length})
+              </div>
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  if (!customAllowDraft.trim()) return;
+                  onToggleShieldAllowlistHost(customAllowDraft.trim());
+                  setCustomAllowDraft('');
+                }}
+                className="flex items-center gap-1.5"
+              >
+                <input
+                  type="text"
+                  value={customAllowDraft}
+                  onChange={(e) => setCustomAllowDraft(e.target.value)}
+                  placeholder="trusted-site.edu"
+                  className="flex-1 min-w-0 px-2 py-1 rounded-lg border border-[var(--theme-border)] bg-[var(--theme-bg-surface)] text-xs font-mono focus:outline-none focus:border-emerald-500"
+                />
+                <button
+                  type="submit"
+                  className="px-2.5 py-1 rounded-lg bg-emerald-600 text-white text-[11px] font-semibold cursor-pointer shrink-0"
+                >
+                  Allow
+                </button>
+              </form>
+              <div className="flex flex-wrap gap-1">
+                {shieldConfig.allowlistedHosts.map((host) => (
+                  <span
+                    key={host}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 text-[10.5px] font-mono"
+                  >
+                    {host}
+                    <button
+                      type="button"
+                      onClick={() => onToggleShieldAllowlistHost(host)}
+                      aria-label={`Remove ${host} from allowlist`}
+                      className="cursor-pointer"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  </span>
+                ))}
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   // Dedicated Browser Menu & Settings Panel
   if (drawerPanel === 'menu') {
@@ -336,7 +850,59 @@ export function CanvasBrowserDrawers({
                 <Bookmark className="w-4 h-4 text-amber-500" />
                 <div className="text-xs font-semibold">Bookmarks</div>
                 <div className="text-[10px] text-[var(--theme-text-muted)] tabular-nums">
-                  {bookmarks.length} saved
+                  {bookmarks.length} · {bookmarkGroups.length} groups
+                </div>
+              </button>
+
+              <button
+                type="button"
+                data-testid={`browser-passwords-btn-${tabId}`}
+                onClick={() => onSelectPanel('passwords')}
+                className="flex flex-col items-start gap-1 p-2.5 rounded-xl border border-[var(--theme-border)] bg-[var(--theme-bg-elevated)] hover:border-indigo-500 text-left cursor-pointer"
+              >
+                <KeyRound className="w-4 h-4 text-indigo-500" />
+                <div className="text-xs font-semibold">Passwords</div>
+                <div className="text-[10px] text-[var(--theme-text-muted)] tabular-nums">
+                  {isPasswordVaultLocked ? 'Locked' : `${passwords.length} saved`}
+                </div>
+              </button>
+
+              <button
+                type="button"
+                data-testid={`browser-accounts-btn-${tabId}`}
+                onClick={() => onSelectPanel('accounts')}
+                className="flex flex-col items-start gap-1 p-2.5 rounded-xl border border-[var(--theme-border)] bg-[var(--theme-bg-elevated)] hover:border-sky-500 text-left cursor-pointer"
+              >
+                <UserCheck className="w-4 h-4 text-sky-500" />
+                <div className="text-xs font-semibold">Accounts</div>
+                <div className="text-[10px] text-[var(--theme-text-muted)] tabular-nums">
+                  {accounts.length} profiles
+                </div>
+              </button>
+
+              <button
+                type="button"
+                data-testid={`browser-shield-btn-${tabId}`}
+                onClick={() => onSelectPanel('shield')}
+                className="flex flex-col items-start gap-1 p-2.5 rounded-xl border border-[var(--theme-border)] bg-[var(--theme-bg-elevated)] hover:border-emerald-500 text-left cursor-pointer"
+              >
+                <ShieldCheck className="w-4 h-4 text-emerald-500" />
+                <div className="text-xs font-semibold">Ad Shield</div>
+                <div className="text-[10px] text-[var(--theme-text-muted)]">
+                  {SHIELD_MODE_PRESETS[shieldConfig.mode].label}
+                </div>
+              </button>
+
+              <button
+                type="button"
+                data-testid={`browser-downloads-btn-${tabId}`}
+                onClick={() => onSelectPanel('downloads')}
+                className="flex flex-col items-start gap-1 p-2.5 rounded-xl border border-[var(--theme-border)] bg-[var(--theme-bg-elevated)] hover:border-[var(--theme-accent)] text-left cursor-pointer"
+              >
+                <Download className="w-4 h-4 text-sky-500" />
+                <div className="text-xs font-semibold">Downloads</div>
+                <div className="text-[10px] text-[var(--theme-text-muted)] tabular-nums">
+                  {downloads.length} files
                 </div>
               </button>
 
@@ -363,19 +929,6 @@ export function CanvasBrowserDrawers({
                 <div className="text-xs font-semibold">Offline Read</div>
                 <div className="text-[10px] text-[var(--theme-text-muted)] tabular-nums">
                   {offlineArticles.length} articles
-                </div>
-              </button>
-
-              <button
-                type="button"
-                data-testid={`browser-downloads-btn-${tabId}`}
-                onClick={() => onSelectPanel('downloads')}
-                className="flex flex-col items-start gap-1 p-2.5 rounded-xl border border-[var(--theme-border)] bg-[var(--theme-bg-elevated)] hover:border-[var(--theme-accent)] text-left cursor-pointer"
-              >
-                <Download className="w-4 h-4 text-sky-500" />
-                <div className="text-xs font-semibold">Downloads</div>
-                <div className="text-[10px] text-[var(--theme-text-muted)] tabular-nums">
-                  {downloads.length} files
                 </div>
               </button>
 
@@ -427,7 +980,7 @@ export function CanvasBrowserDrawers({
               >
                 <Home className="w-4 h-4 text-[var(--theme-accent)]" />
                 <div className="text-xs font-semibold">Start Page</div>
-                <div className="text-[10px] text-[var(--theme-text-muted)]">Speed Dial</div>
+                <div className="text-[10px] text-[var(--theme-text-muted)]">Clean Home</div>
               </button>
             </div>
           </div>
@@ -496,13 +1049,19 @@ export function CanvasBrowserDrawers({
   }
 
   if (drawerPanel === 'bookmarks') {
+    const activeGroupObj =
+      bmFilterGroup !== 'all' && bmFilterGroup !== 'ungrouped'
+        ? groupMap.get(bmFilterGroup)
+        : undefined;
+
     return (
       <div
         data-testid={`browser-bookmarks-panel-${tabId}`}
         className="flex-1 overflow-y-auto p-4 bg-[var(--theme-bg-surface)]"
       >
-        <div className="max-w-xl mx-auto space-y-3">
-          <div className="flex items-center justify-between gap-2">
+        <div className="max-w-2xl mx-auto space-y-3">
+          {/* Header */}
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <button
                 type="button"
@@ -514,56 +1073,591 @@ export function CanvasBrowserDrawers({
               </button>
               <h3 className="text-xs font-bold uppercase tracking-wider text-[var(--theme-text-muted)] inline-flex items-center gap-1.5">
                 <Bookmark className="w-3.5 h-3.5 text-amber-500" />
-                Browser Bookmarks ({bookmarks.length})
+                Bookmarks &amp; Groups ({bookmarks.length})
               </h3>
             </div>
+
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                data-testid={`bm-new-group-toggle-${tabId}`}
+                onClick={() => setBmNewGroupOpen((v) => !v)}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-[var(--theme-border)] bg-[var(--theme-bg-elevated)] hover:border-[var(--theme-accent)] text-xs font-semibold cursor-pointer"
+              >
+                <FolderPlus className="w-3.5 h-3.5 text-amber-500" />
+                <span>New Group</span>
+              </button>
+              <button
+                type="button"
+                data-testid={`bm-add-new-btn-${tabId}`}
+                onClick={() =>
+                  setBmEditingItem({
+                    title: !isHomePage && effectiveUrl ? currentTitle : '',
+                    url: !isHomePage && effectiveUrl ? effectiveUrl : '',
+                    groupId:
+                      bmFilterGroup !== 'all' && bmFilterGroup !== 'ungrouped'
+                        ? bmFilterGroup
+                        : '',
+                    notes: '',
+                  })
+                }
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[var(--theme-accent)] text-white text-xs font-semibold cursor-pointer"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>Add</span>
+              </button>
+              <button
+                type="button"
+                data-testid={`bm-batch-select-toggle-${tabId}`}
+                onClick={() => {
+                  setBmSelectMode((v) => {
+                    if (v) {
+                      setBmSelectedIds([]);
+                      setBmBatchMenuOpen(false);
+                    }
+                    return !v;
+                  });
+                }}
+                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-xs font-semibold cursor-pointer ${
+                  bmSelectMode || bmSelectedIds.length > 0
+                    ? 'border-indigo-500 bg-indigo-600 text-white'
+                    : 'border-[var(--theme-border)] bg-[var(--theme-bg-elevated)] text-[var(--theme-text-secondary)]'
+                }`}
+              >
+                <CheckSquare className="w-3.5 h-3.5" />
+                <span>{bmSelectMode ? 'Selecting' : 'Select'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={onClose}
+                className="px-2.5 py-1 rounded-lg border border-[var(--theme-border)] text-xs font-medium hover:bg-[var(--theme-bg-elevated)] cursor-pointer"
+              >
+                Done
+              </button>
+            </div>
+          </div>
+
+          {/* Inline Create Group Form */}
+          {bmNewGroupOpen && (
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (!bmNewGroupName.trim()) return;
+                const created = onCreateBookmarkGroup(bmNewGroupName.trim(), bmNewGroupColor);
+                if (created) setBmFilterGroup(created.id);
+                setBmNewGroupName('');
+                setBmNewGroupOpen(false);
+              }}
+              data-testid={`bm-new-group-form-${tabId}`}
+              className="p-3 rounded-xl border border-amber-500/40 bg-[var(--theme-bg-elevated)] space-y-2"
+            >
+              <div className="flex items-center gap-2">
+                <input
+                  type="text"
+                  autoFocus
+                  data-testid={`bm-new-group-input-${tabId}`}
+                  value={bmNewGroupName}
+                  onChange={(e) => setBmNewGroupName(e.target.value)}
+                  placeholder="Group name (e.g. Taxation, Research, Portals...)"
+                  className="flex-1 px-2.5 py-1.5 rounded-lg border border-[var(--theme-border)] bg-[var(--theme-bg-surface)] text-xs focus:outline-none focus:border-amber-500"
+                />
+                <button
+                  type="submit"
+                  data-testid={`bm-new-group-submit-${tabId}`}
+                  className="px-3 py-1.5 rounded-lg bg-amber-600 text-white text-xs font-semibold cursor-pointer shrink-0"
+                >
+                  Create Group
+                </button>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-[10px] font-bold uppercase text-[var(--theme-text-muted)] mr-1">
+                  Color:
+                </span>
+                {BOOKMARK_GROUP_COLORS.map((c) => (
+                  <button
+                    key={c.id}
+                    type="button"
+                    onClick={() => setBmNewGroupColor(c.id)}
+                    aria-label={c.label}
+                    className={`w-4 h-4 rounded-full ${c.swatchClass} cursor-pointer ${
+                      bmNewGroupColor === c.id ? 'ring-2 ring-offset-1 ring-[var(--theme-accent)]' : 'opacity-70'
+                    }`}
+                  />
+                ))}
+              </div>
+            </form>
+          )}
+
+          {/* Group Filter Strip */}
+          <div className="flex items-center gap-1.5 overflow-x-auto scrollbar-none pb-0.5">
             <button
               type="button"
-              onClick={onClose}
-              className="px-2.5 py-1 rounded-lg border border-[var(--theme-border)] text-xs font-medium hover:bg-[var(--theme-bg-elevated)] cursor-pointer"
+              onClick={() => setBmFilterGroup('all')}
+              className={`px-2.5 py-1 rounded-lg border text-[11px] font-semibold cursor-pointer whitespace-nowrap ${
+                bmFilterGroup === 'all'
+                  ? 'border-[var(--theme-accent)] bg-[var(--theme-accent)]/12 text-[var(--theme-accent)]'
+                  : 'border-[var(--theme-border)] bg-[var(--theme-bg-elevated)] text-[var(--theme-text-secondary)]'
+              }`}
             >
-              Done
+              All ({bookmarks.length})
             </button>
+            <button
+              type="button"
+              onClick={() => setBmFilterGroup('ungrouped')}
+              className={`px-2.5 py-1 rounded-lg border text-[11px] font-semibold cursor-pointer whitespace-nowrap ${
+                bmFilterGroup === 'ungrouped'
+                  ? 'border-[var(--theme-accent)] bg-[var(--theme-accent)]/12 text-[var(--theme-accent)]'
+                  : 'border-[var(--theme-border)] bg-[var(--theme-bg-elevated)] text-[var(--theme-text-secondary)]'
+              }`}
+            >
+              Ungrouped ({bookmarks.filter((b) => !b.groupId).length})
+            </button>
+            {bookmarkGroups.map((grp) => {
+              const colorMeta =
+                BOOKMARK_GROUP_COLORS.find((c) => c.id === grp.color) || BOOKMARK_GROUP_COLORS[0];
+              const count = bookmarks.filter((b) => b.groupId === grp.id).length;
+              const selected = bmFilterGroup === grp.id;
+              return (
+                <button
+                  key={grp.id}
+                  type="button"
+                  data-testid={`bm-group-tab-${grp.id}`}
+                  onClick={() => setBmFilterGroup(grp.id)}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] font-semibold cursor-pointer whitespace-nowrap ${
+                    selected
+                      ? 'border-[var(--theme-accent)] bg-[var(--theme-accent)]/12 text-[var(--theme-accent)]'
+                      : 'border-[var(--theme-border)] bg-[var(--theme-bg-elevated)] text-[var(--theme-text-secondary)]'
+                  }`}
+                >
+                  <span className={`w-2 h-2 rounded-full ${colorMeta.swatchClass}`} />
+                  <span>{grp.name}</span>
+                  <span className="text-[10px] font-mono opacity-75">({count})</span>
+                </button>
+              );
+            })}
           </div>
-          {bookmarks.length === 0 ? (
+
+          {/* Active Group Rename / Delete Strip */}
+          {activeGroupObj && (
+            <div className="px-3 py-2 rounded-xl border border-[var(--theme-border)] bg-[var(--theme-bg-elevated)] flex flex-wrap items-center justify-between gap-2 text-xs">
+              {bmEditingGroupId === activeGroupObj.id ? (
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    onUpdateBookmarkGroup(activeGroupObj.id, { name: bmEditGroupName });
+                    setBmEditingGroupId(null);
+                  }}
+                  className="flex items-center gap-1.5 flex-1"
+                >
+                  <input
+                    type="text"
+                    value={bmEditGroupName}
+                    onChange={(e) => setBmEditGroupName(e.target.value)}
+                    className="flex-1 px-2 py-1 rounded border border-[var(--theme-border)] bg-[var(--theme-bg-surface)] text-xs"
+                  />
+                  <button
+                    type="submit"
+                    className="px-2.5 py-1 rounded bg-[var(--theme-accent)] text-white text-[11px] font-semibold cursor-pointer"
+                  >
+                    Save
+                  </button>
+                </form>
+              ) : (
+                <span className="font-semibold">Group: {activeGroupObj.name}</span>
+              )}
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setBmEditingGroupId(activeGroupObj.id);
+                    setBmEditGroupName(activeGroupObj.name);
+                  }}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-[var(--theme-border)] bg-[var(--theme-bg-surface)] text-[11px] font-medium cursor-pointer"
+                >
+                  <Pencil className="w-3 h-3" /> Rename
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onDeleteBookmarkGroup(activeGroupObj.id, false);
+                    setBmFilterGroup('all');
+                  }}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-rose-500/30 text-rose-500 text-[11px] font-medium hover:bg-rose-500/10 cursor-pointer"
+                  title="Delete group and keep bookmarks ungrouped"
+                >
+                  <Trash2 className="w-3 h-3" /> Delete Group
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Search Bar */}
+          <div className="flex items-center gap-2 px-2.5 py-1.5 rounded-xl border border-[var(--theme-border)] bg-[var(--theme-bg-elevated)]">
+            <Search className="w-3.5 h-3.5 text-[var(--theme-text-muted)] shrink-0" />
+            <input
+              type="text"
+              value={bmSearch}
+              onChange={(e) => setBmSearch(e.target.value)}
+              placeholder="Search bookmarks by title, URL, or note..."
+              className="flex-1 bg-transparent text-xs focus:outline-none"
+            />
+          </div>
+
+          {/* Inline Add / Edit Bookmark Form */}
+          {bmEditingItem && (
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (!bmEditingItem.url.trim()) return;
+                onUpsertBookmark({
+                  id: bmEditingItem.id,
+                  title: bmEditingItem.title.trim() || extractDomainHost(bmEditingItem.url),
+                  url: bmEditingItem.url.trim(),
+                  groupId: bmEditingItem.groupId || undefined,
+                  notes: bmEditingItem.notes,
+                });
+                setBmEditingItem(null);
+              }}
+              data-testid={`bm-edit-form-${tabId}`}
+              className="p-3.5 rounded-xl border border-[var(--theme-accent)]/45 bg-[var(--theme-bg-elevated)] space-y-2.5 shadow-sm"
+            >
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-bold">
+                  {bmEditingItem.id ? 'Edit Bookmark' : 'Add Bookmark'}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setBmEditingItem(null)}
+                  className="p-1 text-[var(--theme-text-muted)] cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <input
+                  type="text"
+                  data-testid={`bm-edit-title-${tabId}`}
+                  value={bmEditingItem.title}
+                  onChange={(e) =>
+                    setBmEditingItem((prev) => (prev ? { ...prev, title: e.target.value } : prev))
+                  }
+                  placeholder="Bookmark title"
+                  className="px-2.5 py-1.5 rounded-lg border border-[var(--theme-border)] bg-[var(--theme-bg-surface)] text-xs focus:outline-none focus:border-[var(--theme-accent)]"
+                />
+                <input
+                  type="text"
+                  data-testid={`bm-edit-url-${tabId}`}
+                  value={bmEditingItem.url}
+                  onChange={(e) =>
+                    setBmEditingItem((prev) => (prev ? { ...prev, url: e.target.value } : prev))
+                  }
+                  placeholder="https://example.com"
+                  className="px-2.5 py-1.5 rounded-lg border border-[var(--theme-border)] bg-[var(--theme-bg-surface)] text-xs font-mono focus:outline-none focus:border-[var(--theme-accent)]"
+                />
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <select
+                  data-testid={`bm-edit-group-${tabId}`}
+                  value={bmEditingItem.groupId}
+                  onChange={(e) =>
+                    setBmEditingItem((prev) => (prev ? { ...prev, groupId: e.target.value } : prev))
+                  }
+                  aria-label="Bookmark group"
+                  className="px-2.5 py-1.5 rounded-lg border border-[var(--theme-border)] bg-[var(--theme-bg-surface)] text-xs"
+                >
+                  <option value="">Ungrouped</option>
+                  {bookmarkGroups.map((g) => (
+                    <option key={g.id} value={g.id}>
+                      Group: {g.name}
+                    </option>
+                  ))}
+                </select>
+                <input
+                  type="text"
+                  value={bmEditingItem.notes}
+                  onChange={(e) =>
+                    setBmEditingItem((prev) => (prev ? { ...prev, notes: e.target.value } : prev))
+                  }
+                  placeholder="Optional note..."
+                  className="px-2.5 py-1.5 rounded-lg border border-[var(--theme-border)] bg-[var(--theme-bg-surface)] text-xs focus:outline-none focus:border-[var(--theme-accent)]"
+                />
+              </div>
+              <div className="flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setBmEditingItem(null)}
+                  className="px-3 py-1 rounded-lg border border-[var(--theme-border)] text-xs cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  data-testid={`bm-edit-save-${tabId}`}
+                  className="px-3 py-1 rounded-lg bg-[var(--theme-accent)] text-white text-xs font-semibold cursor-pointer"
+                >
+                  Save Bookmark
+                </button>
+              </div>
+            </form>
+          )}
+
+          {/* Multiple Batch Actions Bar & Menu */}
+          {(bmSelectMode || bmSelectedIds.length > 0) && (
+            <div
+              data-testid={`bm-batch-bar-${tabId}`}
+              className="p-2.5 rounded-xl border border-indigo-500/40 bg-indigo-500/10 space-y-2"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs font-bold text-indigo-700 dark:text-indigo-300">
+                  <span>{bmSelectedIds.length} selected</span>
+                  <button
+                    type="button"
+                    data-testid={`bm-batch-select-all-${tabId}`}
+                    onClick={() =>
+                      setBmSelectedIds(
+                        bmSelectedIds.length === filteredBookmarks.length
+                          ? []
+                          : filteredBookmarks.map((b) => b.id)
+                      )
+                    }
+                    className="px-2 py-0.5 rounded-md border border-indigo-500/35 bg-[var(--theme-bg-surface)] text-[11px] font-semibold cursor-pointer"
+                  >
+                    {bmSelectedIds.length === filteredBookmarks.length ? 'Clear All' : 'Select All'}
+                  </button>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={bmSelectedIds.length === 0}
+                    data-testid={`bm-batch-actions-menu-btn-${tabId}`}
+                    onClick={() => setBmBatchMenuOpen((v) => !v)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-40 text-white text-xs font-semibold cursor-pointer"
+                  >
+                    <Layers className="w-3.5 h-3.5" />
+                    <span>Batch Actions ({bmSelectedIds.length})</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={bmSelectedIds.length === 0}
+                    data-testid={`bm-batch-delete-btn-${tabId}`}
+                    onClick={() => {
+                      onBatchDeleteBookmarks(bmSelectedIds);
+                      setBmSelectedIds([]);
+                      setBmBatchMenuOpen(false);
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-rose-500/40 bg-rose-500/10 hover:bg-rose-500 text-rose-600 dark:text-rose-300 hover:text-white disabled:opacity-40 text-xs font-semibold cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" /> Delete
+                  </button>
+                </div>
+              </div>
+
+              {bmBatchMenuOpen && bmSelectedIds.length > 0 && (
+                <div
+                  data-testid={`bm-batch-actions-menu-${tabId}`}
+                  className="pt-2 border-t border-indigo-500/25 flex flex-wrap items-center gap-1.5"
+                >
+                  <div className="inline-flex items-center gap-1 bg-[var(--theme-bg-surface)] border border-[var(--theme-border)] rounded-lg px-2 py-1">
+                    <FolderInput className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+                    <select
+                      data-testid={`bm-batch-move-select-${tabId}`}
+                      value={bmBatchMoveTarget}
+                      onChange={(e) => setBmBatchMoveTarget(e.target.value)}
+                      aria-label="Target bookmark group"
+                      className="bg-transparent text-[11px] font-semibold focus:outline-none"
+                    >
+                      <option value="">Ungrouped</option>
+                      {bookmarkGroups.map((g) => (
+                        <option key={g.id} value={g.id}>
+                          {g.name}
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      data-testid={`bm-batch-move-apply-${tabId}`}
+                      onClick={() => {
+                        onBatchMoveBookmarks(bmSelectedIds, bmBatchMoveTarget || undefined);
+                        setBmSelectedIds([]);
+                        setBmBatchMenuOpen(false);
+                      }}
+                      className="px-2 py-0.5 rounded bg-amber-600 text-white text-[10.5px] font-bold cursor-pointer"
+                    >
+                      Move
+                    </button>
+                  </div>
+
+                  <button
+                    type="button"
+                    data-testid={`bm-batch-open-tabs-${tabId}`}
+                    onClick={() => {
+                      onBatchOpenBookmarksInTabs(selectedBookmarkObjects);
+                      setBmSelectedIds([]);
+                      setBmBatchMenuOpen(false);
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-[var(--theme-border)] bg-[var(--theme-bg-surface)] hover:border-[var(--theme-accent)] text-[11px] font-semibold cursor-pointer"
+                  >
+                    <Plus className="w-3 h-3" /> Open in Tabs
+                  </button>
+
+                  <button
+                    type="button"
+                    data-testid={`bm-batch-open-split-${tabId}`}
+                    onClick={() => {
+                      onBatchOpenBookmarksInSplit(selectedBookmarkObjects);
+                      setBmSelectedIds([]);
+                      setBmBatchMenuOpen(false);
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-[var(--theme-border)] bg-[var(--theme-bg-surface)] hover:border-[var(--theme-accent)] text-[11px] font-semibold cursor-pointer"
+                  >
+                    <Columns2 className="w-3 h-3" /> Open in Split
+                  </button>
+
+                  <button
+                    type="button"
+                    data-testid={`bm-batch-clip-note-${tabId}`}
+                    onClick={() => {
+                      onBatchClipBookmarksToNote(selectedBookmarkObjects);
+                      setBmSelectedIds([]);
+                      setBmBatchMenuOpen(false);
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-[var(--theme-border)] bg-[var(--theme-bg-surface)] hover:border-emerald-500 text-[11px] font-semibold cursor-pointer"
+                  >
+                    <FilePlus2 className="w-3 h-3 text-emerald-500" /> Clip to Note
+                  </button>
+
+                  <button
+                    type="button"
+                    data-testid={`bm-batch-export-${tabId}`}
+                    onClick={() => {
+                      onBatchExportBookmarks(bmSelectedIds);
+                      setBmBatchMenuOpen(false);
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-[var(--theme-border)] bg-[var(--theme-bg-surface)] hover:border-sky-500 text-[11px] font-semibold cursor-pointer"
+                  >
+                    <Download className="w-3 h-3 text-sky-500" /> Export JSON
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Bookmarks List */}
+          {filteredBookmarks.length === 0 ? (
             <div className="rounded-xl border border-dashed border-[var(--theme-border)] p-6 text-center text-xs text-[var(--theme-text-muted)]">
-              No bookmarks yet. Tap the star icon in the address bar on any page to save it here.
+              No bookmarks in this view. Tap the star in the address bar to save pages into groups.
             </div>
           ) : (
             <div className="space-y-1.5">
-              {bookmarks.map((bm) => (
-                <div
-                  key={bm.id}
-                  className="flex items-center gap-2 px-3 py-2 rounded-xl border border-[var(--theme-border)] bg-[var(--theme-bg-elevated)] hover:border-[var(--theme-accent)]"
-                >
-                  <button
-                    type="button"
-                    onClick={() => onNavigateUrl(bm.url)}
-                    className="flex-1 min-w-0 text-left cursor-pointer"
+              {filteredBookmarks.map((bm) => {
+                const isSelected = bmSelectedIds.includes(bm.id);
+                const grp = bm.groupId ? groupMap.get(bm.groupId) : undefined;
+                const grpColor = grp
+                  ? BOOKMARK_GROUP_COLORS.find((c) => c.id === grp.color) || BOOKMARK_GROUP_COLORS[0]
+                  : null;
+
+                return (
+                  <div
+                    key={bm.id}
+                    data-testid={`bm-row-${bm.id}`}
+                    onContextMenu={(e) => {
+                      if (!onOpenContextMenu) return;
+                      e.preventDefault();
+                      onOpenContextMenu({ url: bm.url, title: bm.title, source: 'bookmark' });
+                    }}
+                    className={`flex items-center gap-2 px-3 py-2 rounded-xl border transition-colors ${
+                      isSelected
+                        ? 'border-indigo-500 bg-indigo-500/10'
+                        : 'border-[var(--theme-border)] bg-[var(--theme-bg-elevated)] hover:border-[var(--theme-accent)]'
+                    }`}
                   >
-                    <div className="text-xs font-semibold truncate">{bm.title}</div>
-                    <div className="text-[10px] font-mono text-[var(--theme-text-muted)] truncate">
-                      {bm.url}
-                    </div>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => onOpenNewTab(bm.url, bm.title)}
-                    title="Open in new tab"
-                    className="p-1.5 rounded-lg text-[var(--theme-text-secondary)] hover:bg-[var(--theme-bg-surface)] hover:text-[var(--theme-accent)] cursor-pointer shrink-0"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => onRemoveBookmark(bm.url)}
-                    title="Delete bookmark"
-                    className="p-1.5 rounded-lg text-[var(--theme-text-muted)] hover:text-rose-500 hover:bg-rose-500/10 cursor-pointer shrink-0"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              ))}
+                    <button
+                      type="button"
+                      aria-label={isSelected ? `Deselect ${bm.title}` : `Select ${bm.title}`}
+                      data-testid={`bm-check-${bm.id}`}
+                      onClick={() => {
+                        if (!bmSelectMode) setBmSelectMode(true);
+                        toggleSelectBookmark(bm.id);
+                      }}
+                      className={`p-0.5 rounded cursor-pointer shrink-0 ${
+                        isSelected ? 'text-indigo-500' : 'text-[var(--theme-text-muted)] hover:text-[var(--theme-text-primary)]'
+                      }`}
+                    >
+                      {isSelected ? <CheckSquare className="w-4 h-4" /> : <Square className="w-4 h-4" />}
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (bmSelectMode) {
+                          toggleSelectBookmark(bm.id);
+                        } else {
+                          onNavigateUrl(bm.url);
+                        }
+                      }}
+                      className="flex-1 min-w-0 text-left cursor-pointer"
+                    >
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="text-xs font-semibold truncate">{bm.title}</span>
+                        {grp && grpColor && (
+                          <span
+                            className={`text-[10px] px-1.5 py-0.5 rounded border font-semibold ${grpColor.badgeClass}`}
+                          >
+                            {grp.name}
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-[10px] font-mono text-[var(--theme-text-muted)] truncate">
+                        {bm.url}
+                      </div>
+                      {bm.notes && (
+                        <div className="text-[10.5px] text-[var(--theme-text-secondary)] truncate mt-0.5">
+                          {bm.notes}
+                        </div>
+                      )}
+                    </button>
+
+                    <button
+                      type="button"
+                      data-testid={`bm-edit-btn-${bm.id}`}
+                      onClick={() =>
+                        setBmEditingItem({
+                          id: bm.id,
+                          title: bm.title,
+                          url: bm.url,
+                          groupId: bm.groupId || '',
+                          notes: bm.notes || '',
+                        })
+                      }
+                      title="Edit bookmark & group"
+                      className="p-1.5 rounded-lg text-[var(--theme-text-secondary)] hover:bg-[var(--theme-bg-surface)] hover:text-[var(--theme-accent)] cursor-pointer shrink-0"
+                    >
+                      <Pencil className="w-3.5 h-3.5" />
+                    </button>
+                    {onOpenContextMenu && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onOpenContextMenu({ url: bm.url, title: bm.title, source: 'bookmark' })
+                        }
+                        title="More actions"
+                        className="p-1.5 rounded-lg text-[var(--theme-text-secondary)] hover:bg-[var(--theme-bg-surface)] cursor-pointer shrink-0"
+                      >
+                        <MoreVertical className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => onRemoveBookmark(bm.url)}
+                      title="Delete bookmark"
+                      className="p-1.5 rounded-lg text-[var(--theme-text-muted)] hover:text-rose-500 hover:bg-rose-500/10 cursor-pointer shrink-0"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                );
+              })}
             </div>
           )}
         </div>
@@ -936,12 +2030,13 @@ export function CanvasBrowserDrawers({
   }
 
   if (drawerPanel === 'downloads') {
+    const unsavedLibraryCount = downloads.filter((d) => !d.savedToLibrary).length;
     return (
       <div
         data-testid={`browser-downloads-panel-${tabId}`}
         className="flex-1 overflow-y-auto p-4 bg-[var(--theme-bg-surface)]"
       >
-        <div className="max-w-xl mx-auto space-y-3">
+        <div className="max-w-2xl mx-auto space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <button
@@ -958,6 +2053,15 @@ export function CanvasBrowserDrawers({
               </h3>
             </div>
             <div className="flex items-center gap-1.5">
+              {unsavedLibraryCount > 1 && (
+                <button
+                  type="button"
+                  onClick={onSendAllDownloadsToLibrary}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-600 text-white text-xs font-semibold cursor-pointer"
+                >
+                  <Library className="w-3 h-3" /> Send All to Library ({unsavedLibraryCount})
+                </button>
+              )}
               {downloads.length > 0 && (
                 <button
                   type="button"
@@ -988,16 +2092,18 @@ export function CanvasBrowserDrawers({
           >
             <input
               type="url"
+              data-testid={`dl-manual-url-input-${tabId}`}
               value={manualDlUrl}
               onChange={(e) => setManualDlUrl(e.target.value)}
-              placeholder="Pin a direct PDF or study file URL to Downloads Vault..."
+              placeholder="Paste a PDF, image, or study file URL to save to Library or Device..."
               className="flex-1 px-3 py-1.5 rounded-xl border border-[var(--theme-border)] bg-[var(--theme-bg-elevated)] text-xs focus:outline-none focus:border-[var(--theme-accent)]"
             />
             <button
               type="submit"
+              data-testid={`dl-manual-pin-btn-${tabId}`}
               className="px-3 py-1.5 rounded-xl bg-[var(--theme-accent)] text-white text-xs font-semibold cursor-pointer shrink-0"
             >
-              Pin File
+              Add File
             </button>
           </form>
 
@@ -1007,28 +2113,37 @@ export function CanvasBrowserDrawers({
                 Downloads Vault is empty
               </div>
               <p>
-                PDFs, question papers, and files downloaded inside BELIVER Browser appear here for 1-tap opening in Canvas Study.
+                Files downloaded in the browser appear here so you can send them directly to your Application Library or save them to Device Gallery / Files.
               </p>
             </div>
           ) : (
             <div className="space-y-2">
               {downloads.map((rec) => {
-                const isPdf =
-                  rec.mimeType.toLowerCase().includes('pdf') ||
-                  rec.filename.toLowerCase().endsWith('.pdf') ||
-                  rec.url.toLowerCase().includes('.pdf');
+                const info = classifyBrowserDownload(rec);
+                const isGallery = info.deviceTarget === 'gallery';
                 return (
                   <div
                     key={rec.id}
+                    data-testid={`dl-item-${rec.id}`}
                     className="p-3 rounded-xl border border-[var(--theme-border)] bg-[var(--theme-bg-elevated)] flex flex-col gap-2"
                   >
                     <div className="flex items-start justify-between gap-2">
                       <div className="min-w-0">
-                        <div className="flex items-center gap-1.5">
-                          <span className="text-[10px] font-mono font-bold px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-500 uppercase">
-                            {isPdf ? 'PDF' : 'FILE'}
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="text-[10px] font-mono font-bold px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-600 dark:text-sky-300 uppercase">
+                            {info.extension}
                           </span>
                           <span className="text-xs font-bold truncate">{rec.filename}</span>
+                          {rec.savedToLibrary && (
+                            <span className="inline-flex items-center gap-0.5 text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-600 dark:text-emerald-300 font-semibold">
+                              <Check className="w-2.5 h-2.5" /> In Library
+                            </span>
+                          )}
+                          {rec.deviceSavedTarget && (
+                            <span className="inline-flex items-center gap-0.5 text-[10px] px-1.5 py-0.5 rounded bg-indigo-500/15 text-indigo-600 dark:text-indigo-300 font-semibold">
+                              <Check className="w-2.5 h-2.5" /> Saved to {rec.deviceSavedTarget === 'gallery' ? 'Gallery' : 'Files'}
+                            </span>
+                          )}
                         </div>
                         <div className="text-[10px] font-mono text-[var(--theme-text-muted)] truncate mt-0.5">
                           {formatBytes(rec.sizeBytes) ? `${formatBytes(rec.sizeBytes)} · ` : ''}
@@ -1052,17 +2167,43 @@ export function CanvasBrowserDrawers({
                     <div className="flex flex-wrap items-center gap-1.5">
                       <button
                         type="button"
-                        onClick={() => onOpenDownloadInCanvas(rec)}
-                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[var(--theme-accent)] text-white text-[11px] font-semibold cursor-pointer"
+                        data-testid={`dl-send-library-${rec.id}`}
+                        onClick={() => onSendDownloadToLibrary(rec)}
+                        className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-semibold cursor-pointer ${
+                          rec.savedToLibrary
+                            ? 'border border-emerald-500/40 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+                            : 'bg-emerald-600 hover:bg-emerald-700 text-white'
+                        }`}
                       >
-                        <FolderOpen className="w-3 h-3" /> Open in Canvas Study
+                        <Library className="w-3 h-3" />
+                        {rec.savedToLibrary ? 'Saved in Library' : 'Send to Library'}
+                      </button>
+                      <button
+                        type="button"
+                        data-testid={`dl-save-device-${rec.id}`}
+                        onClick={() => onSaveDownloadToDevice(rec)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-indigo-500/40 bg-indigo-500/10 hover:bg-indigo-600 text-indigo-600 dark:text-indigo-300 hover:text-white text-[11px] font-semibold cursor-pointer transition-colors"
+                      >
+                        {isGallery ? (
+                          <ImageIcon className="w-3 h-3" />
+                        ) : (
+                          <HardDriveDownload className="w-3 h-3" />
+                        )}
+                        {info.deviceLabel}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onOpenDownloadInCanvas(rec)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-[var(--theme-border)] bg-[var(--theme-bg-surface)] hover:border-[var(--theme-accent)] text-[11px] font-semibold cursor-pointer"
+                      >
+                        <FolderOpen className="w-3 h-3" /> Open in Canvas
                       </button>
                       <button
                         type="button"
                         onClick={() => onOpenDownloadExternal(rec.url)}
-                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-[var(--theme-border)] text-[11px] font-semibold hover:bg-[var(--theme-bg-surface)] cursor-pointer"
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-[var(--theme-border)] text-[11px] font-medium hover:bg-[var(--theme-bg-surface)] cursor-pointer"
                       >
-                        <ExternalLink className="w-3 h-3" /> Chrome
+                        <ExternalLink className="w-3 h-3" /> External
                       </button>
                     </div>
                   </div>

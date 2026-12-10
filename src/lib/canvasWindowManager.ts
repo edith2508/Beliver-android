@@ -29,7 +29,8 @@ export type LegacyOrModernDestination =
   | 'focus'
   | 'active'
   | 'split'
-  | 'triple';
+  | 'triple'
+  | 'dock';
 
 export interface WorkspaceBounds {
   width: number;
@@ -335,6 +336,15 @@ export function normalizeCanvasWorkspace(
     topicQuests: raw?.topicQuests || {},
     layoutHistory: Array.isArray(raw?.layoutHistory) ? raw!.layoutHistory.slice(-20) : [],
     layoutFuture: Array.isArray(raw?.layoutFuture) ? raw!.layoutFuture.slice(0, 20) : [],
+    openCanvasVirtual2: raw?.openCanvasVirtual2,
+    openCanvasFocusSlot: raw?.openCanvasFocusSlot,
+    openCanvasTopRowRatio: raw?.openCanvasTopRowRatio,
+    openCanvasSplit3Focus: raw?.openCanvasSplit3Focus,
+    openCanvasSoloFullTabId: raw?.openCanvasSoloFullTabId ?? null,
+    openCanvasLiveFullView: raw?.openCanvasLiveFullView,
+    openCanvasEdgeDockSide: raw?.openCanvasEdgeDockSide,
+    dockedTabIds: Array.isArray(raw?.dockedTabIds) ? raw!.dockedTabIds : [],
+    canvasSettings: raw?.canvasSettings,
   };
 
   if (Array.isArray(raw?.boards) && raw!.boards.length === 0) {
@@ -377,6 +387,23 @@ export function clampFloatingRect(
   const x = Math.max(6, Math.min(safeBoundsW - w - 6, Math.round(rect.x)));
   const y = Math.max(6, Math.min(safeBoundsH - h - 6, Math.round(rect.y)));
   return { x, y, w, h };
+}
+
+export function computeDefaultLaunchpadFloatRect(
+  bounds: WorkspaceBounds
+): { x: number; y: number; w: number; h: number } {
+  const safeW = Math.max(320, bounds.width || 1000);
+  const safeH = Math.max(260, bounds.height || 640);
+  const targetW = Math.min(Math.max(340, Math.round(safeW * 0.66)), 740, safeW - 24);
+  const targetH = Math.min(Math.max(320, Math.round(safeH * 0.82)), 620, safeH - 24);
+  const targetX = Math.max(12, safeW - targetW - 18);
+  const targetY = Math.max(12, Math.round((safeH - targetH) / 2));
+  return clampFloatingRect(
+    { x: targetX, y: targetY, w: targetW, h: targetH },
+    { width: safeW, height: safeH },
+    320,
+    280
+  );
 }
 
 export function snapFloatingRect(

@@ -653,6 +653,9 @@ export function CanvasDocPane({
   const [thumbnailsOpen, setThumbnailsOpen] = useState(false);
   const [relatedOpen, setRelatedOpen] = useState(false);
   const [textQuery, setTextQuery] = useState('');
+  const [inlineSearchOpen, setInlineSearchOpen] = useState(false);
+  const [docTheme, setDocTheme] = useState<'paper' | 'sepia' | 'night'>('paper');
+  const [docLayoutMode, setDocLayoutMode] = useState<'single' | 'two-page' | 'continuous'>('single');
   const [selectedExcerpt, setSelectedExcerpt] = useState('');
   const [flipDirection, setFlipDirection] = useState<'prev' | 'next' | null>(null);
   const [swipeHint, setSwipeHint] = useState<{ dir: 'prev' | 'next'; progress: number } | null>(null);
@@ -1464,14 +1467,44 @@ export function CanvasDocPane({
       ? 100
       : Math.min(100, Math.max(1, Math.round((currentPage / effectiveTotalPages) * 100)));
 
+  const matchingPageNumbers = useMemo(() => {
+    const q = textQuery.trim().toLowerCase();
+    if (!q) return [];
+    const pages = ttsPlainTextPages;
+    const matches: number[] = [];
+    pages.forEach((txt, idx) => {
+      if ((txt || '').toLowerCase().includes(q)) {
+        matches.push(idx + 1);
+      }
+    });
+    return matches;
+  }, [textQuery, ttsPlainTextPages]);
+
+  const stageThemeBgClass =
+    docTheme === 'sepia'
+      ? 'bg-[#f4ecd8] dark:bg-[#2b241b] text-[#3a2f24] dark:text-[#eadcc7]'
+      : docTheme === 'night'
+        ? 'bg-slate-950 text-slate-100'
+        : 'bg-slate-100/95 dark:bg-slate-950';
+
+  const pageSurfaceFilterClass =
+    docTheme === 'sepia'
+      ? 'sepia-[0.28] contrast-[0.97]'
+      : docTheme === 'night'
+        ? 'invert-[0.88] hue-rotate-180 contrast-[1.04]'
+        : '';
+
   return (
     <div
       ref={viewerRootRef}
       data-testid={`doc-viewer-${tabId || resource.id}`}
+      data-doc-version="v2"
+      data-doc-theme={docTheme}
+      data-doc-layout={docLayoutMode}
       data-disable-browser-zoom="true"
-      className="flex flex-col h-full min-h-0 bg-slate-100 dark:bg-slate-950 relative"
+      className={`flex flex-col h-full min-h-0 ${stageThemeBgClass} relative transition-colors`}
     >
-      {/* Unified Adaptive Single-Line Horizontal-Scroll Document Header Toolbar */}
+      {/* Upgraded v2 Glassmorphic Studio Single-Line Horizontal-Scroll Document Header Toolbar */}
       <div
         data-testid={`doc-header-toolbar-${tabId || resource.id}`}
         onWheel={(e) => {
@@ -1482,10 +1515,19 @@ export function CanvasDocPane({
           }
         }}
         style={{ touchAction: 'pan-x', WebkitOverflowScrolling: 'touch', overscrollBehaviorX: 'contain' }}
-        className="px-2.5 py-1.5 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex flex-nowrap items-center gap-1.5 overflow-x-auto scrollbar-none min-w-0 w-full max-w-full shrink-0"
+        className="px-2.5 py-1.5 border-b border-slate-200/90 dark:border-slate-800 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md flex flex-nowrap items-center justify-between gap-2 overflow-x-auto scrollbar-none min-w-0 w-full max-w-full shrink-0 shadow-2xs"
       >
         <div className="flex items-center gap-1.5 flex-nowrap shrink-0">
-          <div className="inline-flex p-0.5 rounded-lg bg-slate-100 dark:bg-slate-800 shrink-0">
+          {/* Studio v2 Identifier Pill */}
+          <span
+            data-testid="doc-studio-v2-badge"
+            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg border border-indigo-500/30 bg-indigo-500/10 text-[10px] font-extrabold uppercase tracking-wider text-indigo-600 dark:text-indigo-300 shrink-0"
+          >
+            {driveBanner ? `${driveBanner.label} · v2` : `${sourceKindLabel || 'Doc'} Studio`}
+          </span>
+
+          {/* Segmented View Tab Switcher (Doc | Text | Marks) */}
+          <div className="inline-flex p-0.5 rounded-lg bg-slate-100 dark:bg-slate-800 border border-slate-200/70 dark:border-slate-700/70 shrink-0">
             {(
               [
                 { id: 'viewer', label: 'Doc' },
@@ -1497,10 +1539,10 @@ export function CanvasDocPane({
                 key={t.id}
                 type="button"
                 onClick={() => setViewTab(t.id)}
-                className={`px-2 py-1 rounded-md text-xs font-medium cursor-pointer whitespace-nowrap shrink-0 ${
+                className={`px-2 py-0.5 rounded-md text-xs font-semibold cursor-pointer whitespace-nowrap shrink-0 transition-colors ${
                   viewTab === t.id
-                    ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs'
-                    : 'text-slate-600 dark:text-slate-300'
+                    ? 'bg-indigo-600 text-white shadow-xs'
+                    : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
                 }`}
               >
                 {t.label}
@@ -1510,13 +1552,13 @@ export function CanvasDocPane({
 
           {/* Page Flip Navigation */}
           {viewTab === 'viewer' && effectiveTotalPages >= 1 && (
-            <div className="inline-flex items-center gap-1 text-xs border border-slate-200 dark:border-slate-700 rounded-lg px-1.5 py-0.5 bg-slate-50 dark:bg-slate-800 shrink-0">
+            <div className="inline-flex items-center gap-1 text-xs border border-slate-200 dark:border-slate-700 rounded-lg px-1.5 py-0.5 bg-slate-50 dark:bg-slate-800/90 shrink-0">
               <button
                 type="button"
                 aria-label="Previous document page"
                 disabled={currentPage <= 1}
                 onClick={() => goToPage(currentPage - 1)}
-                className="p-0.5 disabled:opacity-35 cursor-pointer shrink-0"
+                className="p-0.5 disabled:opacity-35 hover:text-indigo-600 cursor-pointer shrink-0"
                 title="Previous Page (or swipe right)"
               >
                 <ChevronLeft className="w-3.5 h-3.5" />
@@ -1536,7 +1578,7 @@ export function CanvasDocPane({
                   value={jumpDraft}
                   onChange={(e) => setJumpDraft(e.target.value)}
                   onBlur={() => goToPage(Number(jumpDraft) || currentPage)}
-                  className="w-9 text-center font-mono text-[11px] bg-transparent focus:outline-none tabular-nums"
+                  className="w-9 text-center font-mono text-[11px] font-bold bg-transparent focus:outline-none tabular-nums"
                 />
                 <span className="text-[11px] font-mono text-slate-400 whitespace-nowrap">/ {effectiveTotalPages}</span>
               </form>
@@ -1545,7 +1587,7 @@ export function CanvasDocPane({
                 aria-label="Next document page"
                 disabled={currentPage >= effectiveTotalPages}
                 onClick={() => goToPage(currentPage + 1)}
-                className="p-0.5 disabled:opacity-35 cursor-pointer shrink-0"
+                className="p-0.5 disabled:opacity-35 hover:text-indigo-600 cursor-pointer shrink-0"
                 title="Next Page (or swipe left)"
               >
                 <ChevronRight className="w-3.5 h-3.5" />
@@ -1567,7 +1609,7 @@ export function CanvasDocPane({
 
           {/* Smooth Scrollbar Zoom Slider */}
           {viewTab === 'viewer' && (
-            <div className="inline-flex items-center gap-1.5 text-xs border border-slate-200 dark:border-slate-700 rounded-lg px-2 py-0.5 bg-slate-50 dark:bg-slate-800 shrink-0">
+            <div className="inline-flex items-center gap-1.5 text-xs border border-slate-200 dark:border-slate-700 rounded-lg px-2 py-0.5 bg-slate-50 dark:bg-slate-800/90 shrink-0">
               <button
                 type="button"
                 aria-label="Zoom out document"
@@ -1623,15 +1665,86 @@ export function CanvasDocPane({
               </button>
             </div>
           )}
+
+          {/* v2 Layout Mode Switcher (1P | 2P | Scroll) */}
+          {viewTab === 'viewer' && effectiveTotalPages > 1 && (
+            <div
+              data-testid="doc-layout-switcher"
+              className="inline-flex p-0.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 shrink-0"
+            >
+              {(
+                [
+                  { id: 'single', label: '1P', title: 'Single-Page Flip View' },
+                  { id: 'two-page', label: '2P', title: 'Two-Page Book Spread View' },
+                  { id: 'continuous', label: 'Scroll', title: 'Continuous Vertical Scroll View' },
+                ] as const
+              ).map((m) => (
+                <button
+                  key={m.id}
+                  type="button"
+                  data-testid={`doc-layout-${m.id}`}
+                  onClick={() => setDocLayoutMode(m.id)}
+                  title={m.title}
+                  className={`px-1.5 py-0.5 rounded text-[10.5px] font-bold cursor-pointer whitespace-nowrap ${
+                    docLayoutMode === m.id
+                      ? 'bg-indigo-600 text-white'
+                      : 'text-slate-600 dark:text-slate-300 hover:text-indigo-600'
+                  }`}
+                >
+                  {m.label}
+                </button>
+              ))}
+            </div>
+          )}
+
+          {/* v2 Reading Comfort Theme Switcher (Paper | Sepia | Night) */}
+          {viewTab === 'viewer' && (
+            <div
+              data-testid="doc-theme-switcher"
+              className="inline-flex p-0.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 shrink-0"
+            >
+              {(
+                [
+                  { id: 'paper', label: 'Paper' },
+                  { id: 'sepia', label: 'Sepia' },
+                  { id: 'night', label: 'Night' },
+                ] as const
+              ).map((th) => (
+                <button
+                  key={th.id}
+                  type="button"
+                  data-testid={`doc-theme-${th.id}`}
+                  onClick={() => setDocTheme(th.id)}
+                  title={`${th.label} reading theme`}
+                  className={`px-1.5 py-0.5 rounded text-[10.5px] font-bold cursor-pointer whitespace-nowrap ${
+                    docTheme === th.id
+                      ? 'bg-indigo-600 text-white'
+                      : 'text-slate-600 dark:text-slate-300 hover:text-indigo-600'
+                  }`}
+                >
+                  {th.label}
+                </button>
+              ))}
+            </div>
+          )}
         </div>
 
-        {/* Compact Primary Controls: Listen (5-Voice TTS) + Collapsible Tools + Move to Note + Bookmark */}
+        {/* Compact Primary Controls: Search + Listen (5-Voice TTS) + Collapsible Tools + Move to Note + Bookmark */}
         <div className="flex items-center gap-1 flex-nowrap shrink-0">
-          {driveBanner && (
-            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-sky-300/60 dark:border-sky-800/60 bg-sky-50 dark:bg-sky-950/30 text-[10.5px] font-bold text-sky-700 dark:text-sky-300 whitespace-nowrap shrink-0">
-              {driveBanner.label}
-            </span>
-          )}
+          <button
+            type="button"
+            data-testid="doc-inline-search-btn"
+            onClick={() => setInlineSearchOpen((v) => !v)}
+            className={`inline-flex items-center gap-1 px-2 py-1 rounded-md border text-[11px] font-semibold cursor-pointer whitespace-nowrap shrink-0 ${
+              inlineSearchOpen
+                ? 'bg-indigo-600 text-white border-indigo-600'
+                : 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:border-indigo-400'
+            }`}
+            title="Search text across document pages"
+          >
+            <Search className="w-3 h-3" />
+            <span className="hidden sm:inline">Find</span>
+          </button>
 
           <button
             type="button"
@@ -1733,6 +1846,57 @@ export function CanvasDocPane({
           )}
         </div>
       </div>
+
+      {/* Inline Document Search & Page Jump Bar */}
+      {inlineSearchOpen && (
+        <div
+          data-testid="doc-inline-search-bar"
+          className="px-3 py-1.5 border-b border-slate-200 dark:border-slate-800 bg-slate-50/95 dark:bg-slate-900/95 flex flex-wrap items-center justify-between gap-2 text-xs shrink-0"
+        >
+          <div className="flex items-center gap-1.5 flex-1 min-w-[180px]">
+            <Search className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+            <input
+              type="text"
+              autoFocus
+              value={textQuery}
+              onChange={(e) => setTextQuery(e.target.value)}
+              placeholder="Find keywords across document pages..."
+              className="flex-1 bg-transparent text-xs focus:outline-none text-slate-800 dark:text-slate-100"
+            />
+            {textQuery && (
+              <span className="text-[11px] font-mono text-indigo-600 dark:text-indigo-300 shrink-0">
+                {matchingPageNumbers.length} page{matchingPageNumbers.length === 1 ? '' : 's'}
+              </span>
+            )}
+          </div>
+          {matchingPageNumbers.length > 0 && (
+            <div className="flex items-center gap-1 overflow-x-auto max-w-[320px] scrollbar-none">
+              {matchingPageNumbers.slice(0, 12).map((p) => (
+                <button
+                  key={p}
+                  type="button"
+                  onClick={() => goToPage(p)}
+                  className={`px-1.5 py-0.5 rounded font-mono text-[10.5px] font-bold cursor-pointer ${
+                    currentPage === p
+                      ? 'bg-indigo-600 text-white'
+                      : 'bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200'
+                  }`}
+                >
+                  P{p}
+                </button>
+              ))}
+            </div>
+          )}
+          <button
+            type="button"
+            onClick={() => setInlineSearchOpen(false)}
+            aria-label="Close document search"
+            className="p-0.5 text-slate-400 hover:text-slate-700 dark:hover:text-white cursor-pointer"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
 
       {/* Collapsible Study-Notes-Style Single-Line Tools Drawer */}
       {viewTab === 'viewer' && toolsBarOpen && (
@@ -2057,7 +2221,7 @@ export function CanvasDocPane({
               )}
 
               <div
-                className={`min-w-full min-h-full flex items-center justify-center transition-transform duration-200 ${
+                className={`min-w-full min-h-full flex items-center justify-center transition-transform duration-200 ${pageSurfaceFilterClass} ${
                   flipDirection === 'next'
                     ? 'translate-x-1'
                     : flipDirection === 'prev'
@@ -2066,19 +2230,73 @@ export function CanvasDocPane({
                 }`}
               >
                 {resource.kind === 'pdf' && pdfDoc && !pdfLoadError ? (
-                  <PdfSinglePageSurface
-                    key={`${resource.id}-single-p${currentPage}`}
-                    pdfDoc={pdfDoc}
-                    pageNumber={currentPage}
-                    zoom={zoom}
-                    onPageIntrinsicDims={handlePageIntrinsicDims}
-                    annotations={pageAnnotations}
-                    annotationsVisible={annotationsVisible}
-                    tool={tool}
-                    activeColor={activeColor}
-                    onSaveAnnotation={saveNewAnnotation}
-                    onSelectSticky={handleSelectStickyPin}
-                  />
+                  docLayoutMode === 'two-page' && effectiveTotalPages > 1 ? (
+                    <div className="flex flex-wrap items-start justify-center gap-4">
+                      <PdfSinglePageSurface
+                        key={`${resource.id}-spread-p${currentPage}`}
+                        pdfDoc={pdfDoc}
+                        pageNumber={currentPage}
+                        zoom={zoom * 0.85}
+                        onPageIntrinsicDims={handlePageIntrinsicDims}
+                        annotations={annotations.filter((a) => a.page === currentPage)}
+                        annotationsVisible={annotationsVisible}
+                        tool={tool}
+                        activeColor={activeColor}
+                        onSaveAnnotation={saveNewAnnotation}
+                        onSelectSticky={handleSelectStickyPin}
+                      />
+                      {currentPage + 1 <= effectiveTotalPages && (
+                        <PdfSinglePageSurface
+                          key={`${resource.id}-spread-p${currentPage + 1}`}
+                          pdfDoc={pdfDoc}
+                          pageNumber={currentPage + 1}
+                          zoom={zoom * 0.85}
+                          onPageIntrinsicDims={handlePageIntrinsicDims}
+                          annotations={annotations.filter((a) => a.page === currentPage + 1)}
+                          annotationsVisible={annotationsVisible}
+                          tool={tool}
+                          activeColor={activeColor}
+                          onSaveAnnotation={saveNewAnnotation}
+                          onSelectSticky={handleSelectStickyPin}
+                        />
+                      )}
+                    </div>
+                  ) : docLayoutMode === 'continuous' && effectiveTotalPages > 1 ? (
+                    <div className="flex flex-col items-center gap-5 py-2">
+                      {Array.from(
+                        { length: Math.min(effectiveTotalPages, 12) },
+                        (_, idx) => idx + 1
+                      ).map((pageNum) => (
+                        <PdfSinglePageSurface
+                          key={`${resource.id}-cont-p${pageNum}`}
+                          pdfDoc={pdfDoc}
+                          pageNumber={pageNum}
+                          zoom={zoom}
+                          onPageIntrinsicDims={pageNum === 1 ? handlePageIntrinsicDims : () => {}}
+                          annotations={annotations.filter((a) => a.page === pageNum)}
+                          annotationsVisible={annotationsVisible}
+                          tool={tool}
+                          activeColor={activeColor}
+                          onSaveAnnotation={saveNewAnnotation}
+                          onSelectSticky={handleSelectStickyPin}
+                        />
+                      ))}
+                    </div>
+                  ) : (
+                    <PdfSinglePageSurface
+                      key={`${resource.id}-single-p${currentPage}`}
+                      pdfDoc={pdfDoc}
+                      pageNumber={currentPage}
+                      zoom={zoom}
+                      onPageIntrinsicDims={handlePageIntrinsicDims}
+                      annotations={pageAnnotations}
+                      annotationsVisible={annotationsVisible}
+                      tool={tool}
+                      activeColor={activeColor}
+                      onSaveAnnotation={saveNewAnnotation}
+                      onSelectSticky={handleSelectStickyPin}
+                    />
+                  )
                 ) : resource.kind === 'pdf' && pdfLoadError && resource.dataUrl ? (
                   <div className="w-full h-full flex flex-col gap-2">
                     <div className="px-3 py-2 rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 flex flex-wrap items-center justify-between gap-2 text-xs">

@@ -106,6 +106,7 @@ import { NoteTtsControlBar } from '../notes/NoteTtsControlBar';
 import { CanvasBrowserHome } from './CanvasBrowserHome';
 import { CanvasDedicatedBrowserPane } from './CanvasDedicatedBrowserPane';
 import { CanvasDocPane } from './CanvasDocPane';
+import { CanvasDriveViewer } from './CanvasDriveViewer';
 import {
   getWebDriveController,
   notifyWebDriveSlotsLayoutMoved,
@@ -1296,6 +1297,7 @@ export function CanvasWebBrowserPane({
   const [editingSticky, setEditingSticky] = useState<DriveSessionAnnotation | null>(null);
   const [stickyTextDraft, setStickyTextDraft] = useState('');
   const [forceInteractiveFrame, setForceInteractiveFrame] = useState(false);
+  const [driveComfortTheme, setDriveComfortTheme] = useState<'normal' | 'sepia' | 'dim'>('normal');
   const [webTtsOpen, setWebTtsOpen] = useState(false);
   const [proxyState, setProxyState] = useState<CachedDriveProxy | null>(null);
   const [driveDocAnnots, setDriveDocAnnots] = useState<PdfHighlightAnnotation[]>([]);
@@ -2323,29 +2325,64 @@ export function CanvasWebBrowserPane({
         }
       }}
       data-testid={parsed?.kind === 'drive' ? `drive-pane-${tab.id}` : `web-browser-pane-${tab.id}`}
+      data-drive-version="v2"
+      data-drive-comfort={driveComfortTheme}
       data-disable-browser-zoom="true"
       className="flex flex-col h-full min-h-0 bg-[var(--theme-bg-surface)] text-[var(--theme-text-primary)] relative focus:outline-none"
     >
-      {/* Strict Single-Line Horizontal-Scroll Drive & Web Header Bar */}
+      {/* Upgraded v2 Drive Studio Single-Line Horizontal-Scroll Header Bar */}
       <div
         data-testid={`drive-header-bar-${tab.id}`}
-        className="px-2 py-1.5 border-b border-[var(--theme-border)] bg-[var(--theme-bg-elevated)] flex flex-nowrap items-center justify-between gap-1.5 overflow-x-auto scrollbar-none shrink-0 min-w-0"
+        className="px-2.5 py-1.5 border-b border-[var(--theme-border)] bg-[var(--theme-bg-elevated)]/95 backdrop-blur-md flex flex-nowrap items-center justify-between gap-2 overflow-x-auto scrollbar-none shrink-0 min-w-0 shadow-2xs"
       >
         <div className="flex items-center gap-1.5 flex-nowrap shrink-0">
-          {/* Type Identifier Badge + Address Toggle */}
+          {/* v2 Drive Studio Badge + Address Toggle */}
           <button
             type="button"
             onClick={() => isDocLikeDrive && setAddressExpanded((v) => !v)}
             title={isDocLikeDrive ? 'Toggle Drive URL bar' : isHomeView ? 'Study Browser Home' : driveInfo.displayLabel}
-            className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md border border-[var(--theme-border)] bg-[var(--theme-bg-surface)] text-[11px] font-bold cursor-pointer shrink-0 whitespace-nowrap"
+            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-sky-500/35 bg-sky-500/10 text-[11px] font-extrabold text-sky-600 dark:text-sky-300 cursor-pointer shrink-0 whitespace-nowrap"
           >
             {driveInfo.isDrive ? (
               <HardDrive className="w-3.5 h-3.5 text-sky-500 shrink-0" />
             ) : (
               <Globe className="w-3.5 h-3.5 text-cyan-500 shrink-0" />
             )}
-            <span>{isHomeView ? 'Browser' : driveInfo.displayLabel}</span>
+            <span>{isHomeView ? 'Browser' : `${driveInfo.displayLabel} · v2`}</span>
           </button>
+
+          {/* v2 Drive Studio Mode Switcher (Doc Studio vs Drive Frame) when proxied Doc Studio is available */}
+          {driveInfo.isDrive && proxyState?.status === 'ready' && (
+            <div
+              data-testid={`drive-mode-switcher-${tab.id}`}
+              className="inline-flex p-0.5 rounded-lg border border-[var(--theme-border)] bg-[var(--theme-bg-surface)] shrink-0"
+            >
+              <button
+                type="button"
+                onClick={() => setForceInteractiveFrame(false)}
+                className={`px-2 py-0.5 rounded text-[10.5px] font-bold cursor-pointer whitespace-nowrap ${
+                  !forceInteractiveFrame
+                    ? 'bg-indigo-600 text-white'
+                    : 'text-[var(--theme-text-secondary)] hover:text-[var(--theme-accent)]'
+                }`}
+                title="Switch to Native Document Studio v2"
+              >
+                Doc Studio
+              </button>
+              <button
+                type="button"
+                onClick={() => setForceInteractiveFrame(true)}
+                className={`px-2 py-0.5 rounded text-[10.5px] font-bold cursor-pointer whitespace-nowrap ${
+                  forceInteractiveFrame
+                    ? 'bg-indigo-600 text-white'
+                    : 'text-[var(--theme-text-secondary)] hover:text-[var(--theme-accent)]'
+                }`}
+                title="Interactive Google Drive Embedded Frame"
+              >
+                Drive Frame
+              </button>
+            </div>
+          )}
 
           {/* Back / Forward / Reload / Home */}
           <div className="inline-flex items-center gap-0.5 shrink-0">
@@ -2505,6 +2542,37 @@ export function CanvasWebBrowserPane({
                 <MousePointerClick className="w-3 h-3 shrink-0" />
                 <span>Interact</span>
               </button>
+            </div>
+          )}
+
+          {/* v2 Drive Reading Comfort Filter (Normal | Sepia | Dim) */}
+          {!showFallback && !isHomeView && driveInfo.isDrive && (
+            <div
+              data-testid={`drive-comfort-filter-${tab.id}`}
+              className="inline-flex p-0.5 rounded-lg bg-[var(--theme-bg-surface)] border border-[var(--theme-border)] shrink-0"
+            >
+              {(
+                [
+                  { id: 'normal', label: 'Paper' },
+                  { id: 'sepia', label: 'Sepia' },
+                  { id: 'dim', label: 'Dim' },
+                ] as const
+              ).map((cf) => (
+                <button
+                  key={cf.id}
+                  type="button"
+                  data-testid={`drive-comfort-${cf.id}-${tab.id}`}
+                  onClick={() => setDriveComfortTheme(cf.id)}
+                  className={`px-1.5 py-0.5 rounded text-[10.5px] font-bold cursor-pointer whitespace-nowrap ${
+                    driveComfortTheme === cf.id
+                      ? 'bg-sky-600 text-white'
+                      : 'text-[var(--theme-text-secondary)] hover:text-sky-500'
+                  }`}
+                  title={`${cf.label} reading comfort filter`}
+                >
+                  {cf.label}
+                </button>
+              ))}
             </div>
           )}
 
@@ -3458,7 +3526,7 @@ export function CanvasDrivePane({
   slotZIndex?: number;
   slotOpacity?: number;
 }) {
-  return <CanvasWebBrowserPane tab={tab} slotZIndex={slotZIndex} slotOpacity={slotOpacity} />;
+  return <CanvasDriveViewer tab={tab} slotZIndex={slotZIndex} slotOpacity={slotOpacity} />;
 }
 
 export function CanvasWebPane({
@@ -3471,11 +3539,12 @@ export function CanvasWebPane({
   slotOpacity?: number;
 }) {
   // Explicit BELIVER Browser windows (entityId starting with "browser-") ALWAYS stay in CanvasDedicatedBrowserPane,
-  // keeping Browser YouTube & Browser Drive cleanly separate from the Canvas Drive Viewer & YouTube Lecture Player.
+  // keeping Browser YouTube & Browser Drive cleanly separate from the dedicated Canvas Drive Viewer & YouTube Player.
   const isExplicitBrowser = Boolean(tab.entityId && tab.entityId.startsWith('browser-'));
+  const isExplicitDrive = Boolean(tab.entityId && tab.entityId.startsWith('drive-'));
   const isDriveUrl = !isExplicitBrowser && Boolean(tab.url && classifyDriveUrl(tab.url).isDrive);
-  if (isDriveUrl) {
-    return <CanvasWebBrowserPane tab={tab} slotZIndex={slotZIndex} slotOpacity={slotOpacity} />;
+  if (isExplicitDrive || isDriveUrl) {
+    return <CanvasDriveViewer tab={tab} slotZIndex={slotZIndex} slotOpacity={slotOpacity} />;
   }
   return <CanvasDedicatedBrowserPane tab={tab} slotZIndex={slotZIndex} slotOpacity={slotOpacity} />;
 }
