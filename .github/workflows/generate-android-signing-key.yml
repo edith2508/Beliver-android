@@ -1,0 +1,172 @@
+name: Generate Android Signing Key (Base64 + Secrets)
+
+on:
+  workflow_dispatch:
+    inputs:
+      key_alias:
+        description: 'Key alias name (required by Android signing)'
+        required: false
+        default: 'beliver-release'
+        type: string
+      validity_days:
+        description: 'Certificate validity in days (default: 10000 ≈ 27 years)'
+        required: false
+        default: '10000'
+        type: string
+      common_name:
+        description: 'Certificate owner name (CN)'
+        required: false
+        default: 'BELIVER Studio'
+        type: string
+      organization:
+        description: 'Certificate organization (O)'
+        required: false
+        default: 'BELIVER'
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  generate-signing-key:
+    name: Generate Keystore, Base64 & Secret Bundle
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Set up JDK 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Generate Android release keystore, passwords & Base64
+        id: keygen
+        env:
+          INPUT_ALIAS: ${{ inputs.key_alias }}
+          INPUT_DAYS: ${{ inputs.validity_days }}
+          INPUT_CN: ${{ inputs.common_name }}
+          INPUT_ORG: ${{ inputs.organization }}
+        run: |
+          set -euo pipefail
+
+          OUT_DIR="${RUNNER_TEMP}/beliver-signing-bundle"
+          mkdir -p "${OUT_DIR}"
+          chmod 700 "${OUT_DIR}"
+
+          # Sanitize inputs safely
+          KEY_ALIAS="$(printf '%s' "${INPUT_ALIAS:-beliver-release}" | tr -cd 'A-Za-z0-9._-')"
+          if [ -z "${KEY_ALIAS}" ]; then
+            KEY_ALIAS="beliver-release"
+          fi
+
+          VALIDITY_DAYS="$(printf '%s' "${INPUT_DAYS:-10000}" | tr -cd '0-9')"
+          if [ -z "${VALIDITY_DAYS}" ] || [ "${VALIDITY_DAYS}" -lt 365 ]; then
+            VALIDITY_DAYS="10000"
+          fi
+
+          CLEAN_CN="$(printf '%s' "${INPUT_CN:-BELIVER Studio}" | tr -cd 'A-Za-z0-9 ._-' | sed 's/^ *//;s/ *$//')"
+          CLEAN_ORG="$(printf '%s' "${INPUT_ORG:-BELIVER}" | tr -cd 'A-Za-z0-9 ._-' | sed 's/^ *//;s/ *$//')"
+          CLEAN_CN="${CLEAN_CN:-BELIVER Studio}"
+          CLEAN_ORG="${CLEAN_ORG:-BELIVER}"
+
+          # Generate a strong cryptographic password inside the runner (never passed as plain workflow input)
+          # PKCS12 keystores use the same password for storepass and keypass.
+          GENERATED_PASS="$(openssl rand -base64 36 | tr -dc 'A-Za-z0-9' | head -c 28)"
+          echo "::add-mask::${GENERATED_PASS}"
+
+          KEYSTORE_PATH="${OUT_DIR}/beliver-release.keystore"
+          BASE64_PATH="${OUT_DIR}/ANDROID_KEYSTORE_BASE64.txt"
+          README_PATH="${OUT_DIR}/GITHUB_SECRETS_SETUP.txt"
+
+          keytool -genkeypair \
+            -v \
+            -storetype PKCS12 \
+            -keystore "${KEYSTORE_PATH}" \
+            -alias "${KEY_ALIAS}" \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity "${VALIDITY_DAYS}" \
+            -storepass "${GENERATED_PASS}" \
+            -keypass "${GENERATED_PASS}" \
+            -dname "CN=${CLEAN_CN}, O=${CLEAN_ORG}, C=IN" >/dev/null 2>&1
+
+          # Encode single-line Base64 (compatible with android-apk.yml)
+          base64 -w 0 "${KEYSTORE_PATH}" > "${BASE64_PATH}"
+          BASE64_VAL="$(cat "${BASE64_PATH}")"
+          echo "::add-mask::${BASE64_VAL}"
+
+          # Verify Base64 round-trip decodes cleanly and unlocks with alias + password
+          VERIFY_PATH="${RUNNER_TEMP}/verify.keystore"
+          tr -d '[:space:]' < "${BASE64_PATH}" | base64 --decode > "${VERIFY_PATH}"
+          FINGERPRINT="$(keytool -list -v -keystore "${VERIFY_PATH}" -alias "${KEY_ALIAS}" -storepass "${GENERATED_PASS}" | grep -m1 'SHA256:' | sed 's/.*SHA256:[[:space:]]*//')"
+          rm -f "${VERIFY_PATH}"
+
+          cat > "${README_PATH}" <<EOF
+          BELIVER Android Release Signing Credentials
+          ===========================================
+
+          KEEP THESE FILES SAFE & PRIVATE!
+          Once you install an APK signed with this key, EVERY future APK signed with this same key
+          will upgrade your installed Android app directly in-place without uninstalling or losing data.
+
+          Add these 4 Repository Secrets in GitHub:
+          Repository -> Settings -> Secrets and variables -> Actions -> New repository secret
+
+          1. ANDROID_KEYSTORE_BASE64
+             Value: Copy the ENTIRE single-line contents of ANDROID_KEYSTORE_BASE64.txt
+
+          2. ANDROID_KEYSTORE_PASSWORD
+             Value: ${GENERATED_PASS}
+
+          3. ANDROID_KEY_ALIAS
+             Value: ${KEY_ALIAS}
+
+          4. ANDROID_KEY_PASSWORD
+             Value: ${GENERATED_PASS}
+
+          Certificate Info
+          ----------------
+          Keystore file backup : beliver-release.keystore (PKCS12)
+          Alias                : ${KEY_ALIAS}
+          Validity             : ${VALIDITY_DAYS} days
+          SHA-256 Fingerprint  : ${FINGERPRINT}
+
+          IMPORTANT SECURITY STEP:
+          After downloading this bundle and saving all 4 secrets in GitHub Settings,
+          DELETE this workflow run's artifact from the GitHub Actions run page!
+          EOF
+
+          {
+            echo "## Android Signing Key Generated"
+            echo ""
+            echo "Your signing bundle has been created, verified, and attached as a **1-day artifact** (\`beliver-android-signing-secrets\`)."
+            echo "Secrets are **never printed to workflow logs**."
+            echo ""
+            echo "### Certificate Metadata"
+            echo "- **Alias**: \`${KEY_ALIAS}\`"
+            echo "- **Validity**: \`${VALIDITY_DAYS}\` days"
+            echo "- **SHA-256 Fingerprint**: \`${FINGERPRINT}\`"
+            echo ""
+            echo "### Next Steps (One-Time Setup)"
+            echo "1. Download the \`beliver-android-signing-secrets\` artifact from this run and keep a backup of \`beliver-release.keystore\` in a safe place."
+            echo "2. Open **Repository Settings → Secrets and variables → Actions → New repository secret** and add all 4 secrets from \`GITHUB_SECRETS_SETUP.txt\`:"
+            echo "   - \`ANDROID_KEYSTORE_BASE64\`"
+            echo "   - \`ANDROID_KEYSTORE_PASSWORD\`"
+            echo "   - \`ANDROID_KEY_ALIAS\`"
+            echo "   - \`ANDROID_KEY_PASSWORD\`"
+            echo "3. **Delete the artifact** from this workflow run once the secrets are saved."
+            echo "4. Run **Build BELIVER Android APK** — every build from now on will be signed with the exact same key and upgrade cleanly in-place."
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Upload private signing bundle artifact (expires in 1 day)
+        uses: actions/upload-artifact@v4
+        with:
+          name: beliver-android-signing-secrets
+          path: ${{ runner.temp }}/beliver-signing-bundle/*
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Wipe temporary signing files from runner
+        if: always()
+        run: rm -rf "${RUNNER_TEMP}/beliver-signing-bundle" "${RUNNER_TEMP}/verify.keystore"

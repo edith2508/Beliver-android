@@ -105,7 +105,7 @@ jobs:
 
           if [ -n "${ANDROID_KEYSTORE_BASE64}" ] && [ -n "${ANDROID_KEYSTORE_PASSWORD}" ] && [ -n "${ANDROID_KEY_ALIAS}" ] && [ -n "${ANDROID_KEY_PASSWORD}" ]; then
             echo "Release signing secrets detected — building production-signed Release APK."
-            printf '%s' "${ANDROID_KEYSTORE_BASE64}" | base64 --decode > app/release.keystore
+            printf '%s' "${ANDROID_KEYSTORE_BASE64}" | tr -d '[:space:]' | base64 --decode > app/release.keystore
             RELEASE_STORE_FILE="$(pwd)/app/release.keystore" \
             RELEASE_STORE_PASSWORD="${ANDROID_KEYSTORE_PASSWORD}" \
             RELEASE_KEY_ALIAS="${ANDROID_KEY_ALIAS}" \
