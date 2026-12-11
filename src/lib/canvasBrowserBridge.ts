@@ -86,6 +86,7 @@ interface BeliverBrowserPluginInterface {
   closeTab(options: { tabId: string }): Promise<void>;
   closeByPrefix(options: { prefix: string }): Promise<void>;
   hideAll(): Promise<void>;
+  trimMemory(options: { keepTabIds: string[]; maxLive: number }): Promise<{ evicted: number }>;
   handleHardwareBack(): Promise<{ handled: boolean }>;
   openCustomTab(options: { url: string }): Promise<void>;
   openExternalBrowser(options: { url: string }): Promise<void>;
@@ -262,6 +263,15 @@ export function nativeBrowserCloseByPrefix(prefix: string): void {
 export function nativeBrowserHideAll(): void {
   if (!isNativeBrowserAvailable()) return;
   void BeliverBrowser.hideAll().catch(() => {});
+}
+
+export function nativeBrowserTrimMemory(keepTabIds: string[], maxLive: number): void {
+  if (!isNativeBrowserAvailable()) return;
+  const safeMax = Math.max(1, Math.min(4, Math.round(maxLive || 2)));
+  void BeliverBrowser.trimMemory({
+    keepTabIds: Array.isArray(keepTabIds) ? keepTabIds : [],
+    maxLive: safeMax,
+  }).catch(() => {});
 }
 
 export async function handleNativeBrowserHardwareBack(): Promise<boolean> {

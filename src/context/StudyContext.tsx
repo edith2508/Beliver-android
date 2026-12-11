@@ -3280,12 +3280,39 @@ export function StudyProvider({ children }: { children: React.ReactNode }) {
 
   const toggleMinimizeFloating = useCallback(
     (tabId: string) => {
-      commitCanvas((prev) => ({
-        ...prev,
-        floatingWindows: (prev.floatingWindows || []).map((fw) =>
-          fw.tabId === tabId ? { ...fw, minimized: !fw.minimized } : fw
-        ),
-      }));
+      commitCanvas((prev) => {
+        const list = prev.floatingWindows || [];
+        const target = list.find((fw) => fw.tabId === tabId);
+        if (!target) return prev;
+        const restoring = Boolean(target.minimized);
+        const maxZ = Math.max(40, ...list.map((f) => f.zIndex));
+        let nextList = list.map((fw) =>
+          fw.tabId === tabId
+            ? { ...fw, minimized: !fw.minimized, zIndex: restoring ? maxZ + 1 : fw.zIndex }
+            : fw
+        );
+        if (restoring) {
+          const profile = prev.canvasSettings?.windowPowerProfile || 'balanced';
+          const cap = profile === 'cool-saver' ? 1 : profile === 'keep-warm' ? 3 : 2;
+          const visible = nextList.filter((f) => !f.minimized);
+          if (visible.length > cap) {
+            const toMin = new Set(
+              visible
+                .filter((f) => f.tabId !== tabId && !f.pinnedOnTop)
+                .sort((a, b) => a.zIndex - b.zIndex)
+                .slice(0, visible.length - cap)
+                .map((f) => f.tabId)
+            );
+            if (toMin.size > 0) {
+              nextList = nextList.map((f) => (toMin.has(f.tabId) ? { ...f, minimized: true } : f));
+            }
+          }
+        }
+        return {
+          ...prev,
+          floatingWindows: nextList,
+        };
+      });
     },
     [commitCanvas]
   );

@@ -26,6 +26,7 @@ import type {
   CanvasDockSwapPolicy,
   CanvasNarrowSplitOrientation,
   CanvasStudySettings,
+  CanvasWindowPowerProfile,
 } from '../../types/study';
 
 interface CanvasSettingsDrawerProps {
@@ -490,11 +491,72 @@ export function CanvasSettingsDrawer({
 
           <hr className="border-[var(--theme-border)]" />
 
-          {/* 5. Internal Window Audio & Memory Rules */}
-          <section className="space-y-2.5">
+          {/* 5. Active Window, Audio & Memory Policy */}
+          <section className="space-y-2.5" data-testid="canvas-settings-window-policy-section">
             <div className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-[var(--theme-text-muted)]">
               <Volume2 className="w-3.5 h-3.5 text-rose-500" />
-              <span>Internal Window Rules</span>
+              <span>Active Window &amp; Battery Policy</span>
+            </div>
+
+            <div className="space-y-1.5">
+              <span className="block text-[11px] font-semibold text-[var(--theme-text-secondary)]">
+                Background Window Sleep Mode
+              </span>
+              <div className="grid grid-cols-3 gap-1.5">
+                {(
+                  [
+                    {
+                      id: 'cool-saver' as CanvasWindowPowerProfile,
+                      label: 'Cool Saver',
+                      hint: '0 hidden live tabs',
+                    },
+                    {
+                      id: 'balanced' as CanvasWindowPowerProfile,
+                      label: 'Balanced',
+                      hint: 'Smart freeze',
+                    },
+                    {
+                      id: 'keep-warm' as CanvasWindowPowerProfile,
+                      label: 'Multi-Task',
+                      hint: '2 warm tabs',
+                    },
+                  ] as const
+                ).map((opt) => {
+                  const active = settings.windowPowerProfile === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      data-testid={`canvas-setting-power-${opt.id}`}
+                      onClick={() =>
+                        updateCanvasSettings({
+                          windowPowerProfile: opt.id,
+                          idleMemorySaver: true,
+                          browserBackgroundPolicy:
+                            opt.id === 'cool-saver' ? 'pause-background' : 'keep-warm',
+                        })
+                      }
+                      className={`px-2 py-2 rounded-xl border text-left transition-all cursor-pointer ${
+                        active
+                          ? 'border-[var(--theme-accent)] bg-[var(--theme-accent)]/12 text-[var(--theme-text-primary)] shadow-xs'
+                          : 'border-[var(--theme-border)] bg-[var(--theme-bg-elevated)]/50 text-[var(--theme-text-secondary)] hover:border-[var(--theme-border-strong)]'
+                      }`}
+                    >
+                      <div className="font-bold text-[11px] leading-tight">{opt.label}</div>
+                      <div className="text-[10px] text-[var(--theme-text-muted)] mt-0.5 leading-tight">
+                        {opt.hint}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+              <p className="text-[10.5px] text-[var(--theme-text-muted)] leading-snug">
+                {settings.windowPowerProfile === 'cool-saver'
+                  ? 'Best for tablets & older devices: only windows visible on screen stay turned on. Hidden windows sleep at zero power and resume right where you left off.'
+                  : settings.windowPowerProfile === 'keep-warm'
+                    ? 'Keeps up to 2 recently hidden browser windows frozen for faster switching while idle tabs and paused videos sleep safely.'
+                    : 'Recommended: keeps visible windows active and playing lectures uninterrupted; hidden tabs freeze briefly then sleep at zero power without losing your place.'}
+              </p>
             </div>
 
             <label className="block space-y-1">
@@ -526,7 +588,7 @@ export function CanvasSettingsDrawer({
               />
               <ToggleRow
                 label="Idle Memory Saver"
-                description="Keep Idle Top Bar tabs lightweight until clicked back onto the stage."
+                description="Put Idle Top Bar tabs into zero-resource sleep immediately until reopened."
                 checked={settings.idleMemorySaver}
                 onChange={(checked) => updateCanvasSettings({ idleMemorySaver: checked })}
               />

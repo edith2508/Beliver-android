@@ -16,6 +16,7 @@ import {
   openMaterialInOpenCanvasPure,
   parkTabToBottomDockPure,
   reorderSplitSlotsOpenCanvasPure,
+  resolveFloatingEdgeDockSide,
   resolveFloatingSplitDropTarget,
   resolveSplitDividerDragPure,
   setOpenCanvasSplit3FocusPure,
@@ -627,5 +628,97 @@ test('expanded mode side-switch swaps expanded pane with off-screen peek rail wh
   assert.equal(derived.splitTabIds[1], firstId);
   assert.equal(derived.focusTopSlot, 1);
 });
+
+test('resolveFloatingEdgeDockSide reliably detects right/left edge docking by pointer proximity or window overhang without bezel conflict', () => {
+  // Dragging near right edge (within 56px — well inside Android's 24px system-back bezel!)
+  assert.equal(
+    resolveFloatingEdgeDockSide({
+      dragDistancePx: 140,
+      clientX: 1200,
+      layerLeft: 240,
+      layerRight: 1240,
+      rawWindowLeft: 700,
+      rawWindowRight: 1140,
+      boundsWidth: 1000,
+      overExplicitSplitChip: false,
+    }),
+    'right'
+  );
+
+  // Dragging by CENTER of a 440px floating titlebar: pointer is 150px left of right bezel,
+  // but rawWindowRight overhangs boundsWidth by 80px -> smoothly docks to right rail!
+  assert.equal(
+    resolveFloatingEdgeDockSide({
+      dragDistancePx: 180,
+      clientX: 1090,
+      layerLeft: 240,
+      layerRight: 1240,
+      rawWindowLeft: 640,
+      rawWindowRight: 1080,
+      boundsWidth: 1000,
+      overExplicitSplitChip: false,
+    }),
+    'right'
+  );
+
+  // Left edge docking via pointer or overhang
+  assert.equal(
+    resolveFloatingEdgeDockSide({
+      dragDistancePx: 120,
+      clientX: 285,
+      layerLeft: 240,
+      layerRight: 1240,
+      rawWindowLeft: 10,
+      rawWindowRight: 450,
+      boundsWidth: 1000,
+      overExplicitSplitChip: false,
+    }),
+    'left'
+  );
+  assert.equal(
+    resolveFloatingEdgeDockSide({
+      dragDistancePx: 160,
+      clientX: 400,
+      layerLeft: 240,
+      layerRight: 1240,
+      rawWindowLeft: -80,
+      rawWindowRight: 360,
+      boundsWidth: 1000,
+      overExplicitSplitChip: false,
+    }),
+    'left'
+  );
+
+  // Explicit top split dock chip always wins over edge dock
+  assert.equal(
+    resolveFloatingEdgeDockSide({
+      dragDistancePx: 160,
+      clientX: 1220,
+      layerLeft: 240,
+      layerRight: 1240,
+      rawWindowLeft: 720,
+      rawWindowRight: 1160,
+      boundsWidth: 1000,
+      overExplicitSplitChip: true,
+    }),
+    null
+  );
+
+  // Short drag (< 48px) never triggers mistouch dock
+  assert.equal(
+    resolveFloatingEdgeDockSide({
+      dragDistancePx: 30,
+      clientX: 1225,
+      layerLeft: 240,
+      layerRight: 1240,
+      rawWindowLeft: 720,
+      rawWindowRight: 1160,
+      boundsWidth: 1000,
+      overExplicitSplitChip: false,
+    }),
+    null
+  );
+});
+
 
 

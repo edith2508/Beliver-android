@@ -33,7 +33,9 @@ import { useStudy } from '../../context/StudyContext';
 import { MIN_CONTENT_DIMENSIONS } from '../../lib/canvasFluidEngine';
 import {
   deriveOpenCanvasStageState,
+  resolveFloatingEdgeDockSide,
   resolveFloatingSplitDropTarget,
+  type FloatingEdgeDockSide,
   type FloatingSplitDropTarget,
 } from '../../lib/openCanvasEngine';
 import {
@@ -274,6 +276,7 @@ export function CanvasFloatingWindowLayer({
     togglePinFloatingOnTop,
     toggleFloatingCompact,
     setFloatingGroup,
+    setEdgeDockSide,
   } = useStudy();
 
   const layerRef = useRef<HTMLDivElement | null>(null);
@@ -282,6 +285,7 @@ export function CanvasFloatingWindowLayer({
   const [draggingSplitEligible, setDraggingSplitEligible] = useState(false);
   const [armedSplitDrop, setArmedSplitDrop] = useState<FloatingSplitDropTarget>(null);
   const [hoveredCandidateDrop, setHoveredCandidateDrop] = useState<FloatingSplitDropTarget>(null);
+  const [armedEdgeDock, setArmedEdgeDock] = useState<FloatingEdgeDockSide>(null);
   const [snapGuides, setSnapGuides] = useState<Array<{ axis: 'x' | 'y'; pos: number }>>([]);
   const [isInteracting, setIsInteracting] = useState(false);
   const [menuState, setMenuState] = useState<{
@@ -293,6 +297,7 @@ export function CanvasFloatingWindowLayer({
   const menuAnchorRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   const activePointerCleanupRef = useRef<(() => void) | null>(null);
   const longPressTimerRef = useRef<number | null>(null);
+  const suppressMenuClickRef = useRef(false);
 
   useEffect(() => {
     return () => {
@@ -384,16 +389,20 @@ export function CanvasFloatingWindowLayer({
 
     const r = layerRef.current?.getBoundingClientRect();
     if (!r) return { zone: null, viaExplicitDockChip: false };
-    if (clientX - r.left <= 24) return { zone: 'slot-0', viaExplicitDockChip: false };
-    if (r.right - clientX <= 24) return { zone: 'slot-1', viaExplicitDockChip: false };
-    if (r.bottom - clientY <= 24) return { zone: 'slot-2', viaExplicitDockChip: false };
+    // Left and right edges are cleanly dedicated to Edge-Rail Docking (no collision with Split Left/Right chips)
+    if (r.bottom - clientY <= 28) return { zone: 'slot-2', viaExplicitDockChip: false };
     return { zone: null, viaExplicitDockChip: false };
   };
 
   const startDragMove = (fw: CanvasFloatingWindow, e: React.PointerEvent<HTMLDivElement>) => {
     if (e.button !== 0 && e.pointerType === 'mouse') return;
-    if ((e.target as HTMLElement)?.closest('button') || (e.target as HTMLElement)?.closest('input')) return;
-    e.preventDefault();
+    const targetEl = e.target as HTMLElement | null;
+    const isCenterDragHandle = Boolean(targetEl?.closest('[data-drag-handle="true"]'));
+    if ((!isCenterDragHandle && targetEl?.closest('button')) || targetEl?.closest('input')) return;
+    if (!isCenterDragHandle) {
+      e.preventDefault();
+    }
+    suppressMenuClickRef.current = false;
     bringFloatingWindowFront(fw.tabId);
 
     const tab = tabMap.get(fw.tabId);
@@ -404,11 +413,14 @@ export function CanvasFloatingWindowLayer({
     let lastClientY = startY;
     const origX = fw.x;
     const origY = fw.y;
+    let latestRawLeft = origX;
+    let latestRawRight = origX + fw.w;
     let latestRect = { x: fw.x, y: fw.y, w: fw.w, h: fw.h };
     let moveRafId: number | null = null;
     let pendingSnapHint: 'left' | 'right' | 'top' | 'bottom' | null = null;
     let pendingArmedSplit: FloatingSplitDropTarget = null;
     let pendingCandidateSplit: FloatingSplitDropTarget = null;
+    let pendingEdgeDock: FloatingEdgeDockSide = null;
     let pendingEligible = false;
     let pendingSnapGuides: Array<{ axis: 'x' | 'y'; pos: number }> = [];
     let movedBeyondHold = false;
@@ -428,11 +440,12 @@ export function CanvasFloatingWindowLayer({
 
     const flushDragFrame = () => {
       moveRafId = null;
-      setSnapHint(pendingSnapHint);
+      setSnapHint(pendingEdgeDock ? null : pendingSnapHint);
       setDraggingSplitEligible(pendingEligible);
-      setHoveredCandidateDrop(pendingCandidateSplit);
-      setArmedSplitDrop(pendingArmedSplit);
-      setSnapGuides(pendingSnapGuides);
+      setHoveredCandidateDrop(pendingEdgeDock ? null : pendingCandidateSplit);
+      setArmedSplitDrop(pendingEdgeDock ? null : pendingArmedSplit);
+      setArmedEdgeDock(pendingEdgeDock);
+      setSnapGuides(pendingEdgeDock ? [] : pendingSnapGuides);
       if (!fw.maximized) {
         updateFloatingWindow(fw.tabId, { ...latestRect, autoFloatedVideo: false });
       }
@@ -460,27 +473,45 @@ export function CanvasFloatingWindowLayer({
         }
         if (!movedBeyondHold && dist > 10) {
           movedBeyondHold = true;
+          suppressMenuClickRef.current = true;
           setIsInteracting(true);
         }
         if (!movedBeyondHold || fw.maximized) return;
 
         pendingEligible = dist >= 48;
+        latestRawLeft = origX + dx;
+        latestRawRight = latestRawLeft + fw.w;
+
         const cand = detectCandidateSplitTarget(ev.clientX, ev.clientY);
+        const layerRect = layerRef.current?.getBoundingClientRect();
+        pendingEdgeDock = resolveFloatingEdgeDockSide({
+          dragDistancePx: dist,
+          clientX: ev.clientX,
+          layerLeft: layerRect ? layerRect.left : 0,
+          layerRight: layerRect ? layerRect.right : bounds.width,
+          rawWindowLeft: latestRawLeft,
+          rawWindowRight: latestRawRight,
+          boundsWidth: bounds.width,
+          overExplicitSplitChip: cand.viaExplicitDockChip,
+        });
+
         if (cand.zone !== edgeHoldZone) {
           edgeHoldZone = cand.zone;
           edgeHoldEnteredAt = cand.zone ? performance.now() : 0;
         }
         const dwellMs = edgeHoldZone ? performance.now() - edgeHoldEnteredAt : 0;
         pendingCandidateSplit = pendingEligible ? cand.zone : null;
-        pendingArmedSplit = resolveFloatingSplitDropTarget({
-          dragDistancePx: dist,
-          dwellMs,
-          candidateZone: cand.zone,
-          viaExplicitDockChip: cand.viaExplicitDockChip,
-        });
+        pendingArmedSplit = pendingEdgeDock
+          ? null
+          : resolveFloatingSplitDropTarget({
+              dragDistancePx: dist,
+              dwellMs,
+              candidateZone: cand.zone,
+              viaExplicitDockChip: cand.viaExplicitDockChip,
+            });
 
         const clamped = clampFloatingRect(
-          { x: origX + dx, y: origY + dy, w: fw.w, h: fw.h },
+          { x: latestRawLeft, y: origY + dy, w: fw.w, h: fw.h },
           bounds,
           mins.minW,
           mins.minH
@@ -511,24 +542,46 @@ export function CanvasFloatingWindowLayer({
         setDraggingSplitEligible(false);
         setHoveredCandidateDrop(null);
         setArmedSplitDrop(null);
+        setArmedEdgeDock(null);
         setSnapGuides([]);
 
-        if (!movedBeyondHold || fw.maximized) return;
+        if (!movedBeyondHold) {
+          if (isCenterDragHandle) {
+            suppressMenuClickRef.current = true;
+            const anchor = menuAnchorRefs.current[fw.tabId];
+            setMenuState((prev) =>
+              prev?.tabId === fw.tabId ? null : { tabId: fw.tabId, anchor }
+            );
+          }
+          return;
+        }
+        if (fw.maximized) return;
 
-        // OnePlus Open feature: Dragging floating window pointer to extreme left or right stage edge minimizes it
+        const finalDist = Math.hypot(lastClientX - startX, lastClientY - startY);
+        const finalCand = detectCandidateSplitTarget(lastClientX, lastClientY);
         const layerRect = layerRef.current?.getBoundingClientRect();
-        const minEdgeLeft = layerRect ? layerRect.left + 20 : 20;
-        const maxEdgeRight = layerRect ? layerRect.right - 20 : bounds.width - 20;
-        if (lastClientX <= minEdgeLeft || lastClientX >= maxEdgeRight) {
+
+        // Reliable Left/Right Edge Sidebar Rail Dock Gesture (supports both edge-pointer AND window-overhang!)
+        const finalEdgeDock = resolveFloatingEdgeDockSide({
+          dragDistancePx: finalDist,
+          clientX: lastClientX,
+          layerLeft: layerRect ? layerRect.left : 0,
+          layerRight: layerRect ? layerRect.right : bounds.width,
+          rawWindowLeft: latestRawLeft,
+          rawWindowRight: latestRawRight,
+          boundsWidth: bounds.width,
+          overExplicitSplitChip: finalCand.viaExplicitDockChip,
+        });
+        if (finalEdgeDock) {
+          setEdgeDockSide(finalEdgeDock);
           toggleMinimizeFloating(fw.tabId);
           return;
         }
 
-        const finalDist = Math.hypot(lastClientX - startX, lastClientY - startY);
-        const finalCand = detectCandidateSplitTarget(lastClientX, lastClientY);
-        const finalDwell = finalCand.zone === edgeHoldZone && edgeHoldEnteredAt > 0
-          ? performance.now() - edgeHoldEnteredAt
-          : 0;
+        const finalDwell =
+          finalCand.zone === edgeHoldZone && edgeHoldEnteredAt > 0
+            ? performance.now() - edgeHoldEnteredAt
+            : 0;
         const committedSplit = resolveFloatingSplitDropTarget({
           dragDistancePx: finalDist,
           dwellMs: finalDwell,
@@ -912,8 +965,33 @@ export function CanvasFloatingWindowLayer({
         </div>
       )}
 
+      {/* Armed Left / Right Edge-Rail Dock Preview */}
+      {armedEdgeDock && (
+        <div
+          data-testid={`floating-edge-dock-preview-${armedEdgeDock}`}
+          aria-hidden="true"
+          className={`absolute top-2 bottom-2 z-[88] w-16 rounded-2xl border-2 border-[var(--theme-accent)] bg-[var(--theme-accent)]/20 backdrop-blur-xs flex flex-col items-center justify-center gap-2 shadow-2xl pointer-events-none transition-all ${
+            armedEdgeDock === 'right' ? 'right-1.5' : 'left-1.5'
+          }`}
+        >
+          <span className="w-8 h-8 rounded-xl bg-[var(--theme-accent)] text-white flex items-center justify-center shadow-md">
+            {armedEdgeDock === 'right' ? (
+              <ArrowRight className="w-4 h-4" />
+            ) : (
+              <ArrowLeft className="w-4 h-4" />
+            )}
+          </span>
+          <span
+            style={{ writingMode: 'vertical-rl' }}
+            className="text-[10.5px] font-bold tracking-wide text-white bg-slate-950/85 px-1.5 py-2 rounded-lg border border-white/15"
+          >
+            {armedEdgeDock === 'right' ? 'Dock Right Rail' : 'Dock Left Rail'}
+          </span>
+        </div>
+      )}
+
       {/* Viewport Edge Alignment Hint */}
-      {snapHint && !armedSplitDrop && (
+      {snapHint && !armedSplitDrop && !armedEdgeDock && (
         <div
           aria-hidden="true"
           className={`absolute bg-indigo-500/15 border-2 border-indigo-500/60 pointer-events-none transition-all ${
@@ -1029,10 +1107,9 @@ export function CanvasFloatingWindowLayer({
                 )}
               </div>
 
-              {/* Centered Three-Dots Menu Trigger */}
+              {/* Centered Three-Dots Menu & Drag Handle (Tap opens menu, Drag moves & docks window) */}
               <div
                 className="flex items-center justify-center shrink-0"
-                onPointerDown={(e) => e.stopPropagation()}
                 onClick={(e) => e.stopPropagation()}
               >
                 <button
@@ -1040,16 +1117,21 @@ export function CanvasFloatingWindowLayer({
                     menuAnchorRefs.current[fw.tabId] = el;
                   }}
                   type="button"
+                  data-drag-handle="true"
                   data-testid={`floating-menu-btn-${fw.tabId}`}
                   aria-label={`Window options for ${tab.title}`}
                   onClick={() => {
+                    if (suppressMenuClickRef.current) {
+                      suppressMenuClickRef.current = false;
+                      return;
+                    }
                     const anchor = menuAnchorRefs.current[fw.tabId];
                     setMenuState((prev) =>
                       prev?.tabId === fw.tabId ? null : { tabId: fw.tabId, anchor }
                     );
                   }}
-                  className="px-2 py-0.5 rounded-full text-[var(--theme-text-secondary)] hover:text-[var(--theme-accent)] hover:bg-[var(--theme-bg-surface)] cursor-pointer transition-colors"
-                  title="Window options, sidebar dock & opacity"
+                  className="px-2 py-0.5 rounded-full text-[var(--theme-text-secondary)] hover:text-[var(--theme-accent)] hover:bg-[var(--theme-bg-surface)] cursor-grab active:cursor-grabbing transition-colors"
+                  title="Tap for window options, drag to move or dock to edge rail"
                 >
                   <MoreHorizontal className="w-3.5 h-3.5" />
                 </button>

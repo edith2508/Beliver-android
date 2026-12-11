@@ -1,13 +1,20 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { ExternalLink, Youtube } from 'lucide-react';
 import { useStudy } from '../../context/StudyContext';
+import { isNativeAndroid } from '../../lib/androidBridge';
 import { loadPreferredYouTubeQuality, resolveVideoProgressKey } from '../../lib/canvasHelpers';
 import { parseStudyUrl } from '../../lib/urlHelpers';
+import {
+  evaluateWindowLifecyclePlan,
+  type WindowLifecycleTier,
+} from '../../lib/windowLifecycleEngine';
 import type { CanvasTab } from '../../types/study';
 import {
   getRegisteredVideoSlot,
+  getVideoRuntimeSnapshot,
   publishVideoRuntimeSnapshot,
   registerVideoCommandController,
+  subscribeVideoRuntime,
   subscribeVideoSlots,
   type VideoRuntimeSnapshot,
 } from './youtubeSessionRegistry';
@@ -94,12 +101,14 @@ function loadYoutubeIframeApi(): Promise<YTGlobal | null> {
 
 function SinglePersistentYoutubeHost({
   tab,
+  lifecycleTier,
   occludedByModal,
-  dividerDragActive,
+  layoutTransformActive,
 }: {
   tab: CanvasTab;
+  lifecycleTier: WindowLifecycleTier;
   occludedByModal: boolean;
-  dividerDragActive: boolean;
+  layoutTransformActive: boolean;
 }) {
   const {
     canvasWorkspace,
@@ -189,9 +198,10 @@ function SinglePersistentYoutubeHost({
     }
   };
 
-  // Follow registered visible DOM slot geometry smoothly across splits, drags, resizes & scrolls
+  // Follow registered visible DOM slot geometry ONLY when foreground or cross-section audio-exempt
   useEffect(() => {
-    if (occludedByModal) {
+    const canShow = !occludedByModal && (lifecycleTier === 'foreground' || lifecycleTier === 'audio-exempt');
+    if (!canShow) {
       setSlotRect(null);
       return;
     }
@@ -279,7 +289,10 @@ function SinglePersistentYoutubeHost({
     window.addEventListener('scroll', onScrollOrResize, { capture: true, passive: true });
     const tickGeom = window.setInterval(() => {
       if (document.visibilityState === 'hidden') return;
-      if (!getRegisteredVideoSlot(tab.id)) return;
+      if (!getRegisteredVideoSlot(tab.id)) {
+        setSlotRect(null);
+        return;
+      }
       measure();
     }, 2000);
 
@@ -291,7 +304,7 @@ function SinglePersistentYoutubeHost({
       window.removeEventListener('scroll', onScrollOrResize, true);
       window.clearInterval(tickGeom);
     };
-  }, [tab.id, occludedByModal]);
+  }, [tab.id, lifecycleTier, occludedByModal]);
 
   // Listen to global quality preference changes so live players switch quality immediately
   useEffect(() => {
@@ -561,10 +574,27 @@ function SinglePersistentYoutubeHost({
 
     return () => {
       cancelled = true;
-      // Flush last non-zero progress before destroying host on genuine tab close
-      if (snapshotRef.current.currentSec > 0) {
-        saveVideoProgress(progressKey, snapshotRef.current.currentSec);
+      // Flush exact last known playback timestamp, speed, mute & volume before sleeping/closing
+      let finalSec = snapshotRef.current.currentSec;
+      if (playerRef.current) {
+        try {
+          const liveRead = Math.floor(playerRef.current.getCurrentTime?.() || 0);
+          if (liveRead > 0) finalSec = liveRead;
+        } catch {
+          // ignore
+        }
       }
+      if (finalSec > 0) {
+        saveVideoProgress(progressKey, finalSec);
+      }
+      updateVideoSession(progressKey, {
+        tabId: tab.id,
+        seconds: finalSec,
+        playbackRate: snapshotRef.current.playbackRate,
+        muted: snapshotRef.current.muted,
+        volume: snapshotRef.current.volume,
+        playbackState: 'paused',
+      });
       setYtApiReady(false);
       playerRef.current = null;
       if (instance && typeof instance.destroy === 'function') {
@@ -578,9 +608,10 @@ function SinglePersistentYoutubeHost({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [videoId, tab.id]);
 
-  // Poll live playback timestamp, native rate & quality when YT API is running
+  // Poll live playback timestamp, native rate & quality ONLY while foreground or actively playing (zero CPU when warm-cached!)
   useEffect(() => {
     if (!ytApiReady) return;
+    if (lifecycleTier === 'warm-cached') return;
     let tickCount = 0;
 
     const timer = window.setInterval(() => {
@@ -626,13 +657,14 @@ function SinglePersistentYoutubeHost({
 
     return () => window.clearInterval(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [ytApiReady, progressKey]);
+  }, [ytApiReady, progressKey, lifecycleTier]);
 
   const isVisible = Boolean(slotRect);
 
   return (
     <div
       data-testid={`persistent-yt-host-${tab.id}`}
+      data-lifecycle-tier={lifecycleTier}
       style={
         isVisible && slotRect
           ? {
@@ -645,7 +677,7 @@ function SinglePersistentYoutubeHost({
               clipPath: slotRect.clipPath,
               opacity: slotRect.opacity,
               visibility: 'visible',
-              pointerEvents: dividerDragActive ? 'none' : 'auto',
+              pointerEvents: layoutTransformActive ? 'none' : 'auto',
               contain: 'layout style paint',
             }
           : {
@@ -720,8 +752,7 @@ export function PersistentYouTubeLayer() {
     canvasOverlayOpen,
   } = useStudy();
 
-  const occluded =
-    activeSection !== 'canvas' ||
+  const modalOccluded =
     aiDrawerOpen ||
     settingsModalOpen ||
     backupModalOpen ||
@@ -732,14 +763,37 @@ export function PersistentYouTubeLayer() {
     launchpadMode !== 'closed';
 
   const [dividerDragActive, setDividerDragActive] = useState(false);
+  const [windowTransformActive, setWindowTransformActive] = useState(false);
+  const [appBackgrounded, setAppBackgrounded] = useState<boolean>(
+    () => typeof document !== 'undefined' && document.visibilityState === 'hidden'
+  );
+  const [lifecycleClockMs, setLifecycleClockMs] = useState<number>(() => Date.now());
+  const [livePlayingTabIds, setLivePlayingTabIds] = useState<string[]>([]);
+  const lastActiveAtMapRef = useRef<Record<string, number>>({});
+
+  const layoutTransformActive = dividerDragActive || windowTransformActive;
 
   useEffect(() => {
     const onDragState = (ev: Event) => {
       const ce = ev as CustomEvent<boolean>;
       setDividerDragActive(Boolean(ce.detail));
     };
+    const onWindowTransform = (ev: Event) => {
+      const ce = ev as CustomEvent<boolean>;
+      setWindowTransformActive(Boolean(ce.detail));
+    };
+    const onVisChange = () => {
+      setAppBackgrounded(document.visibilityState === 'hidden');
+      setLifecycleClockMs(Date.now());
+    };
     window.addEventListener('canvas:divider-drag', onDragState);
-    return () => window.removeEventListener('canvas:divider-drag', onDragState);
+    window.addEventListener('canvas:window-transform', onWindowTransform);
+    document.addEventListener('visibilitychange', onVisChange);
+    return () => {
+      window.removeEventListener('canvas:divider-drag', onDragState);
+      window.removeEventListener('canvas:window-transform', onWindowTransform);
+      document.removeEventListener('visibilitychange', onVisChange);
+    };
   }, []);
 
   const youtubeTabs = useMemo(
@@ -747,18 +801,95 @@ export function PersistentYouTubeLayer() {
     [canvasWorkspace.tabs]
   );
 
-  if (youtubeTabs.length === 0) return null;
+  // Track real-time playing video IDs so active lectures are always audio-exempt immediately
+  useEffect(() => {
+    const playingSet = new Set<string>();
+    for (const tab of youtubeTabs) {
+      const initialSnap = getVideoRuntimeSnapshot(tab.id);
+      if (initialSnap.playbackState === 'playing') {
+        playingSet.add(tab.id);
+      }
+    }
+    setLivePlayingTabIds(Array.from(playingSet));
+
+    const unsubs = youtubeTabs.map((tab) =>
+      subscribeVideoRuntime(tab.id, () => {
+        const snap = getVideoRuntimeSnapshot(tab.id);
+        const wasPlaying = playingSet.has(tab.id);
+        const nowPlaying = snap.playbackState === 'playing';
+        if (wasPlaying !== nowPlaying) {
+          if (nowPlaying) playingSet.add(tab.id);
+          else playingSet.delete(tab.id);
+          setLivePlayingTabIds(Array.from(playingSet));
+        }
+      })
+    );
+    return () => {
+      unsubs.forEach((fn) => fn());
+    };
+  }, [youtubeTabs]);
+
+  const lifecyclePlan = useMemo(
+    () =>
+      evaluateWindowLifecyclePlan({
+        workspace: canvasWorkspace,
+        inCanvasSection: activeSection === 'canvas',
+        appBackgrounded,
+        isNativeAndroid: isNativeAndroid(),
+        lastActiveAtMap: lastActiveAtMapRef.current,
+        nowMs: lifecycleClockMs,
+        livePlayingVideoTabIds: livePlayingTabIds,
+      }),
+    [canvasWorkspace, activeSection, appBackgrounded, lifecycleClockMs, livePlayingTabIds]
+  );
+
+  useEffect(() => {
+    const now = Date.now();
+    for (const tab of youtubeTabs) {
+      const tier = lifecyclePlan.tierByTabId[tab.id];
+      if (tier === 'foreground' || tier === 'audio-exempt') {
+        lastActiveAtMapRef.current[tab.id] = now;
+      }
+    }
+  }, [youtubeTabs, lifecyclePlan.tierByTabId]);
+
+  const hasWarmVideoTabs = useMemo(
+    () => youtubeTabs.some((t) => lifecyclePlan.tierByTabId[t.id] === 'warm-cached'),
+    [youtubeTabs, lifecyclePlan.tierByTabId]
+  );
+
+  useEffect(() => {
+    if (!hasWarmVideoTabs || lifecyclePlan.budget.warmSleepAfterMs <= 0) return;
+    const sweepMs = Math.min(15_000, Math.max(5_000, Math.floor(lifecyclePlan.budget.warmSleepAfterMs / 4)));
+    const timer = window.setInterval(() => {
+      setLifecycleClockMs(Date.now());
+    }, sweepMs);
+    return () => window.clearInterval(timer);
+  }, [hasWarmVideoTabs, lifecyclePlan.budget.warmSleepAfterMs]);
+
+  const mountedYoutubeTabs = useMemo(() => {
+    const allowed = new Set(lifecyclePlan.mountedYoutubeTabIds);
+    return youtubeTabs.filter((t) => allowed.has(t.id));
+  }, [youtubeTabs, lifecyclePlan.mountedYoutubeTabIds]);
+
+  if (mountedYoutubeTabs.length === 0) return null;
 
   return (
-    <div aria-hidden={youtubeTabs.length === 0} className="pointer-events-none">
-      {youtubeTabs.map((tab) => (
-        <SinglePersistentYoutubeHost
-          key={tab.id}
-          tab={tab}
-          occludedByModal={occluded}
-          dividerDragActive={dividerDragActive}
-        />
-      ))}
+    <div aria-hidden={mountedYoutubeTabs.length === 0} className="pointer-events-none">
+      {mountedYoutubeTabs.map((tab) => {
+        const tier = lifecyclePlan.tierByTabId[tab.id] || 'foreground';
+        const occludedForTab =
+          modalOccluded || (activeSection !== 'canvas' && tier !== 'audio-exempt');
+        return (
+          <SinglePersistentYoutubeHost
+            key={tab.id}
+            tab={tab}
+            lifecycleTier={tier}
+            occludedByModal={occludedForTab}
+            layoutTransformActive={layoutTransformActive}
+          />
+        );
+      })}
     </div>
   );
 }

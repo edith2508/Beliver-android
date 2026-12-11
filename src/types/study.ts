@@ -857,6 +857,7 @@ export type CanvasBrowserLinkOpenPolicy =
 export type CanvasBrowserClipConnectionPolicy =
   | 'auto-append-companion-note'
   | 'prompt-target';
+export type CanvasWindowPowerProfile = 'cool-saver' | 'balanced' | 'keep-warm';
 
 export interface CanvasStudySettings {
   splitMode: CanvasSplitPolicyMode;
@@ -877,6 +878,7 @@ export interface CanvasStudySettings {
   browserLinkOpenPolicy: CanvasBrowserLinkOpenPolicy;
   browserClipConnectionPolicy: CanvasBrowserClipConnectionPolicy;
   idleMemorySaver: boolean;
+  windowPowerProfile: CanvasWindowPowerProfile;
 }
 
 export interface CanvasWorkspaceState {

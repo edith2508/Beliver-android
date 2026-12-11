@@ -1009,6 +1009,28 @@ export function moveTabBetweenSplitAndFloatPure(
     } else {
       nextFloats.push(createFloatingWindowEntry(tab, nextFloats, bounds, opts?.floatingPosition));
     }
+    const maxVisibleFloating =
+      settings.windowPowerProfile === 'cool-saver'
+        ? 1
+        : settings.windowPowerProfile === 'keep-warm'
+          ? 3
+          : 2;
+    const visibleFloats = nextFloats.filter((f) => !f.minimized);
+    if (visibleFloats.length > maxVisibleFloating) {
+      const excessCount = visibleFloats.length - maxVisibleFloating;
+      const toAutoMinimize = new Set(
+        visibleFloats
+          .filter((f) => f.tabId !== tabId && !f.pinnedOnTop)
+          .sort((a, b) => a.zIndex - b.zIndex)
+          .slice(0, excessCount)
+          .map((f) => f.tabId)
+      );
+      if (toAutoMinimize.size > 0) {
+        nextFloats = nextFloats.map((f) =>
+          toAutoMinimize.has(f.tabId) ? { ...f, minimized: true } : f
+        );
+      }
+    }
     const nextState = pushFluidHistory(
       migrated,
       applySplitOrderToWorkspace(
@@ -1479,4 +1501,50 @@ export function shouldCollapseBottomDockOnOutsideTouch(params: {
   if (params.insideDock || params.insideDockMenu) return false;
   return true;
 }
+
+export type FloatingEdgeDockSide = 'left' | 'right' | null;
+
+/**
+ * Pure gesture resolver for docking a Floating Window into the Left or Right Edge Sidebar Rail.
+ *
+ * Solves two tablet/desktop issues:
+ *  1. Android System Back Gesture hijacks touches in the outermost 20-24px bezel, so pointer
+ *     detection triggers comfortably within 56px of the canvas stage edge.
+ *  2. Users naturally grab the center of a 400-540px floating titlebar; when they push the
+ *     window toward the right/left edge, their finger is still ~200px away from the bezel even
+ *     though the window itself has pushed past the stage edge. Detecting raw window overhang
+ *     (>= 64px past boundsWidth or <= -64px past 0) makes right/left edge docking effortless!
+ */
+export function resolveFloatingEdgeDockSide(params: {
+  dragDistancePx: number;
+  clientX: number;
+  layerLeft: number;
+  layerRight: number;
+  rawWindowLeft: number;
+  rawWindowRight: number;
+  boundsWidth: number;
+  overExplicitSplitChip: boolean;
+}): FloatingEdgeDockSide {
+  if (params.overExplicitSplitChip) return null;
+  if (params.dragDistancePx < 48) return null;
+
+  const pointerTriggerPx = 56;
+  const overhangTriggerPx = 64;
+
+  const hitRight =
+    params.clientX >= params.layerRight - pointerTriggerPx ||
+    params.rawWindowRight >= params.boundsWidth + overhangTriggerPx;
+  const hitLeft =
+    params.clientX <= params.layerLeft + pointerTriggerPx ||
+    params.rawWindowLeft <= -overhangTriggerPx;
+
+  if (hitRight && !hitLeft) return 'right';
+  if (hitLeft && !hitRight) return 'left';
+  if (hitRight && hitLeft) {
+    const mid = (params.layerLeft + params.layerRight) / 2;
+    return params.clientX >= mid ? 'right' : 'left';
+  }
+  return null;
+}
+
 

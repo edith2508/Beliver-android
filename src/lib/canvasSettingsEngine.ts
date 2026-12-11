@@ -10,6 +10,7 @@ import type {
   CanvasSplitPolicyMode,
   CanvasStudySettings,
   CanvasTab,
+  CanvasWindowPowerProfile,
   CanvasWorkspaceState,
 } from '../types/study';
 
@@ -34,6 +35,7 @@ export const DEFAULT_CANVAS_STUDY_SETTINGS: CanvasStudySettings = {
   browserLinkOpenPolicy: 'same-tab',
   browserClipConnectionPolicy: 'auto-append-companion-note',
   idleMemorySaver: true,
+  windowPowerProfile: 'balanced',
 };
 
 function validSplitMode(v: unknown): CanvasSplitPolicyMode {
@@ -91,6 +93,15 @@ function validBrowserClipConnectionPolicy(v: unknown): CanvasBrowserClipConnecti
   return v === 'prompt-target' ? 'prompt-target' : 'auto-append-companion-note';
 }
 
+function validWindowPowerProfile(
+  v: unknown,
+  legacyBgPolicy?: CanvasBrowserBackgroundPolicy
+): CanvasWindowPowerProfile {
+  if (v === 'cool-saver' || v === 'balanced' || v === 'keep-warm') return v;
+  if (legacyBgPolicy === 'keep-warm') return 'balanced';
+  return 'balanced';
+}
+
 export function sanitizeCanvasStudySettings(
   raw?: Partial<CanvasStudySettings> | null,
   fallbackWorkspace?: Partial<CanvasWorkspaceState>
@@ -105,6 +116,10 @@ export function sanitizeCanvasStudySettings(
     : typeof raw?.dockAutoHide === 'boolean'
       ? raw.dockAutoHide
       : base.dockAutoHide;
+
+  const browserBackgroundPolicy = validBrowserBgPolicy(
+    raw?.browserBackgroundPolicy ?? base.browserBackgroundPolicy
+  );
 
   return {
     splitMode: validSplitMode(raw?.splitMode ?? base.splitMode),
@@ -144,9 +159,7 @@ export function sanitizeCanvasStudySettings(
         : typeof fallbackWorkspace?.autoFloatPlayingVideo === 'boolean'
           ? fallbackWorkspace.autoFloatPlayingVideo
           : base.autoFloatPlayingVideo,
-    browserBackgroundPolicy: validBrowserBgPolicy(
-      raw?.browserBackgroundPolicy ?? base.browserBackgroundPolicy
-    ),
+    browserBackgroundPolicy,
     browserYoutubePolicy: validBrowserYoutubePolicy(
       raw?.browserYoutubePolicy ?? base.browserYoutubePolicy
     ),
@@ -158,6 +171,7 @@ export function sanitizeCanvasStudySettings(
     ),
     idleMemorySaver:
       typeof raw?.idleMemorySaver === 'boolean' ? raw.idleMemorySaver : base.idleMemorySaver,
+    windowPowerProfile: validWindowPowerProfile(raw?.windowPowerProfile, browserBackgroundPolicy),
   };
 }
 
