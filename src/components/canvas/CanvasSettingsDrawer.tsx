@@ -1,14 +1,17 @@
-import React, { useEffect } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Columns2,
   Compass,
+  Cpu,
   Dock,
   Globe,
   LayoutGrid,
+  Lock,
   MonitorCog,
   PanelBottom,
   RotateCcw,
   Settings2,
+  ShieldCheck,
   SlidersHorizontal,
   Trash2,
   Undo2,
@@ -16,6 +19,17 @@ import {
   X,
 } from 'lucide-react';
 import { useStudy } from '../../context/StudyContext';
+import { isNativeAndroid } from '../../lib/androidBridge';
+import {
+  getDeviceMemorySnapshot,
+  subscribeDeviceMemoryTelemetry,
+  type DeviceMemorySnapshot,
+} from '../../lib/deviceMemoryTelemetry';
+import {
+  evaluateWindowLifecyclePlan,
+  getWindowActivitySnapshot,
+  subscribeWindowActivity,
+} from '../../lib/windowLifecycleEngine';
 import type {
   CanvasAudioPolicy,
   CanvasBrowserBackgroundPolicy,
@@ -79,6 +93,7 @@ export function CanvasSettingsDrawer({
   floatingCount,
 }: CanvasSettingsDrawerProps) {
   const {
+    canvasWorkspace,
     updateCanvasSettings,
     resetCanvasSettings,
     clearAllDockedCanvasTabsToIdle,
@@ -87,6 +102,41 @@ export function CanvasSettingsDrawer({
     deletePermanentlyFromRecycleBin,
     emptyRecycleBin,
   } = useStudy();
+
+  const [deviceMemory, setDeviceMemory] = useState<DeviceMemorySnapshot>(() =>
+    getDeviceMemorySnapshot()
+  );
+  const [activityVersion, setActivityVersion] = useState(0);
+
+  useEffect(() => {
+    if (!open) return;
+    setDeviceMemory(getDeviceMemorySnapshot());
+    setActivityVersion((v) => v + 1);
+    const unsubMem = subscribeDeviceMemoryTelemetry(() => {
+      setDeviceMemory(getDeviceMemorySnapshot());
+    });
+    const unsubAct = subscribeWindowActivity(() => {
+      setActivityVersion((v) => v + 1);
+    });
+    return () => {
+      unsubMem();
+      unsubAct();
+    };
+  }, [open]);
+
+  const lifecyclePlan = useMemo(
+    () =>
+      evaluateWindowLifecyclePlan({
+        workspace: canvasWorkspace,
+        inCanvasSection: true,
+        isNativeAndroid: isNativeAndroid(),
+        hardwareTier: deviceMemory.hardwareTier,
+        pressureLevel: deviceMemory.pressureLevel,
+        appBackgroundedSinceMs: deviceMemory.appBackgroundedSinceMs,
+        lastActiveAtMap: getWindowActivitySnapshot(),
+      }),
+    [canvasWorkspace, deviceMemory, activityVersion]
+  );
 
   useEffect(() => {
     if (!open) return;
@@ -101,6 +151,9 @@ export function CanvasSettingsDrawer({
   }, [open, onClose]);
 
   if (!open) return null;
+
+  const graceMinutes = Math.max(1, Math.round(lifecyclePlan.budget.warmSleepAfterMs / 60_000));
+  const lockedCount = lifecyclePlan.lockedTabIds.length;
 
   return (
     <div
@@ -498,6 +551,69 @@ export function CanvasSettingsDrawer({
               <span>Active Window &amp; Battery Policy</span>
             </div>
 
+            {/* Clear plain-language device RAM & live protection communication */}
+            <div
+              data-testid="canvas-settings-device-memory-summary"
+              className="rounded-xl border border-[var(--theme-border)] bg-[var(--theme-bg-elevated)]/70 p-3 space-y-2"
+            >
+              <div className="space-y-1">
+                <div className="flex items-center gap-1.5">
+                  <Cpu className="w-3.5 h-3.5 text-[var(--theme-accent)] shrink-0" />
+                  <span className="text-[11.5px] font-bold text-[var(--theme-text-primary)] leading-snug">
+                    {deviceMemory.summaryLabel}
+                  </span>
+                </div>
+                <span
+                  data-testid="canvas-settings-pressure-status"
+                  className={`inline-flex items-center gap-1 text-[10.5px] font-semibold ${
+                    deviceMemory.pressureLevel >= 2
+                      ? 'text-amber-600 dark:text-amber-300'
+                      : 'text-emerald-600 dark:text-emerald-400'
+                  }`}
+                >
+                  <ShieldCheck className="w-3 h-3 shrink-0" />
+                  {deviceMemory.pressureLabel}
+                </span>
+              </div>
+
+              <p className="text-[11px] text-[var(--theme-text-secondary)] leading-snug tabular-nums">
+                Active limits for your device: switched windows stay frozen for{' '}
+                <strong className="text-[var(--theme-text-primary)]">{graceMinutes} min</strong>{' '}
+                before deep sleep · up to{' '}
+                <strong className="text-[var(--theme-text-primary)]">
+                  {lifecyclePlan.budget.maxWarmWeb}
+                </strong>{' '}
+                web/Drive &amp;{' '}
+                <strong className="text-[var(--theme-text-primary)]">
+                  {lifecyclePlan.budget.maxWarmVideo}
+                </strong>{' '}
+                paused video kept ready.
+              </p>
+
+              <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-[var(--theme-border)]/70 text-[10.5px] text-[var(--theme-text-muted)] tabular-nums">
+                <span className="inline-flex items-center gap-1">
+                  <Lock className="w-3 h-3 text-amber-500 shrink-0" />
+                  <span>
+                    Keep-Awake Locked:{' '}
+                    <strong className="text-[var(--theme-text-primary)]">{lockedCount}</strong>{' '}
+                    (recommended up to {lifecyclePlan.budget.recommendedMaxLocks})
+                  </span>
+                </span>
+                <span>
+                  {lifecyclePlan.counts.warmCached} frozen · {lifecyclePlan.counts.coldSleep} sleeping
+                </span>
+              </div>
+
+              {lifecyclePlan.lockAdvisory && (
+                <p
+                  data-testid="canvas-settings-lock-advisory"
+                  className="text-[10.5px] leading-snug text-amber-700 dark:text-amber-300 bg-amber-500/10 border border-amber-500/30 rounded-lg px-2.5 py-1.5"
+                >
+                  {lifecyclePlan.lockAdvisory}
+                </p>
+              )}
+            </div>
+
             <div className="space-y-1.5">
               <span className="block text-[11px] font-semibold text-[var(--theme-text-secondary)]">
                 Background Window Sleep Mode
@@ -506,19 +622,19 @@ export function CanvasSettingsDrawer({
                 {(
                   [
                     {
+                      id: 'adaptive' as CanvasWindowPowerProfile,
+                      label: 'Auto-Adaptive',
+                      hint: 'RAM-aware grace',
+                    },
+                    {
                       id: 'cool-saver' as CanvasWindowPowerProfile,
                       label: 'Cool Saver',
-                      hint: '0 hidden live tabs',
+                      hint: 'Faster sleep',
                     },
                     {
-                      id: 'balanced' as CanvasWindowPowerProfile,
-                      label: 'Balanced',
-                      hint: 'Smart freeze',
-                    },
-                    {
-                      id: 'keep-warm' as CanvasWindowPowerProfile,
-                      label: 'Multi-Task',
-                      hint: '2 warm tabs',
+                      id: 'high-multitask' as CanvasWindowPowerProfile,
+                      label: 'High Multitask',
+                      hint: 'Longer grace',
                     },
                   ] as const
                 ).map((opt) => {
@@ -528,6 +644,7 @@ export function CanvasSettingsDrawer({
                       key={opt.id}
                       type="button"
                       data-testid={`canvas-setting-power-${opt.id}`}
+                      aria-pressed={active}
                       onClick={() =>
                         updateCanvasSettings({
                           windowPowerProfile: opt.id,
@@ -552,10 +669,10 @@ export function CanvasSettingsDrawer({
               </div>
               <p className="text-[10.5px] text-[var(--theme-text-muted)] leading-snug">
                 {settings.windowPowerProfile === 'cool-saver'
-                  ? 'Best for tablets & older devices: only windows visible on screen stay turned on. Hidden windows sleep at zero power and resume right where you left off.'
-                  : settings.windowPowerProfile === 'keep-warm'
-                    ? 'Keeps up to 2 recently hidden browser windows frozen for faster switching while idle tabs and paused videos sleep safely.'
-                    : 'Recommended: keeps visible windows active and playing lectures uninterrupted; hidden tabs freeze briefly then sleep at zero power without losing your place.'}
+                  ? 'Best for cooler battery life & older devices: switched windows freeze briefly so quick switches feel instant, then deep-sleep sooner to save heat and RAM.'
+                  : settings.windowPowerProfile === 'high-multitask'
+                    ? 'Extends the frozen grace period and keeps extra background windows ready for rapid switching while still protecting against RAM crashes.'
+                    : 'Recommended: automatically matches your device RAM. Switched windows stay frozen for 3–5 minutes for instant return, locked windows stay awake, and older tabs deep-sleep without losing your place.'}
               </p>
             </div>
 
@@ -587,8 +704,8 @@ export function CanvasSettingsDrawer({
                 onChange={(checked) => updateCanvasSettings({ autoFloatPlayingVideo: checked })}
               />
               <ToggleRow
-                label="Idle Memory Saver"
-                description="Put Idle Top Bar tabs into zero-resource sleep immediately until reopened."
+                label="Graceful Idle Sleep"
+                description="Let untouched Idle tabs deep-sleep cleanly after the frozen grace period (unless Locked Awake)."
                 checked={settings.idleMemorySaver}
                 onChange={(checked) => updateCanvasSettings({ idleMemorySaver: checked })}
               />

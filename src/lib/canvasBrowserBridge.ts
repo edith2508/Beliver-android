@@ -51,6 +51,24 @@ export interface NativeSlotOccluder {
   radius?: number;
 }
 
+export interface NativeDeviceMemoryInfo {
+  totalRamGb: number;
+  availRamGb: number;
+  totalMemBytes: number;
+  availMemBytes: number;
+  lowMemory: boolean;
+  pressureLevel: 0 | 1 | 2 | 3;
+}
+
+export interface NativeMemoryPressureEvent {
+  level: number;
+  pressureLevel: 0 | 1 | 2 | 3;
+  lowMemory: boolean;
+  availRamGb?: number;
+  totalRamGb?: number;
+  reason?: string;
+}
+
 interface BeliverBrowserPluginInterface {
   syncSlot(options: {
     tabId: string;
@@ -86,7 +104,12 @@ interface BeliverBrowserPluginInterface {
   closeTab(options: { tabId: string }): Promise<void>;
   closeByPrefix(options: { prefix: string }): Promise<void>;
   hideAll(): Promise<void>;
-  trimMemory(options: { keepTabIds: string[]; maxLive: number }): Promise<{ evicted: number }>;
+  trimMemory(options: {
+    keepTabIds: string[];
+    protectedTabIds?: string[];
+    maxLive: number;
+  }): Promise<{ evicted: number }>;
+  getDeviceMemoryInfo(): Promise<NativeDeviceMemoryInfo>;
   handleHardwareBack(): Promise<{ handled: boolean }>;
   openCustomTab(options: { url: string }): Promise<void>;
   openExternalBrowser(options: { url: string }): Promise<void>;
@@ -105,6 +128,10 @@ interface BeliverBrowserPluginInterface {
   addListener(
     eventName: 'browserContextLink',
     listenerFunc: (event: NativeBrowserContextLinkEvent) => void
+  ): Promise<PluginListenerHandle>;
+  addListener(
+    eventName: 'memoryPressure',
+    listenerFunc: (event: NativeMemoryPressureEvent) => void
   ): Promise<PluginListenerHandle>;
 }
 
@@ -265,13 +292,70 @@ export function nativeBrowserHideAll(): void {
   void BeliverBrowser.hideAll().catch(() => {});
 }
 
-export function nativeBrowserTrimMemory(keepTabIds: string[], maxLive: number): void {
+export function nativeBrowserTrimMemory(
+  keepTabIds: string[],
+  maxLive: number,
+  protectedTabIds?: string[]
+): void {
   if (!isNativeBrowserAvailable()) return;
-  const safeMax = Math.max(1, Math.min(4, Math.round(maxLive || 2)));
+  const safeMax = Math.max(1, Math.min(6, Math.round(maxLive || 3)));
   void BeliverBrowser.trimMemory({
     keepTabIds: Array.isArray(keepTabIds) ? keepTabIds : [],
+    protectedTabIds: Array.isArray(protectedTabIds) ? protectedTabIds : [],
     maxLive: safeMax,
   }).catch(() => {});
+}
+
+export async function nativeBrowserGetDeviceMemoryInfo(): Promise<NativeDeviceMemoryInfo | null> {
+  if (!isNativeBrowserAvailable()) return null;
+  try {
+    const info = await BeliverBrowser.getDeviceMemoryInfo();
+    if (!info || typeof info.totalRamGb !== 'number') return null;
+    return info;
+  } catch {
+    return null;
+  }
+}
+
+export function subscribeNativeMemoryPressure(
+  listener: (event: NativeMemoryPressureEvent) => void
+): () => void {
+  if (!isNativeBrowserAvailable()) return () => {};
+  let handle: PluginListenerHandle | null = null;
+  let disposed = false;
+
+  void BeliverBrowser.addListener('memoryPressure', listener).then((h) => {
+    if (disposed) {
+      void h.remove();
+    } else {
+      handle = h;
+    }
+  });
+
+  const onWindowTrim = (ev: Event) => {
+    const detail = (ev as CustomEvent<{ level?: string }>).detail;
+    const isCritical = detail?.level === 'critical';
+    listener({
+      level: isCritical ? 80 : 15,
+      pressureLevel: isCritical ? 3 : 2,
+      lowMemory: isCritical,
+      reason: isCritical ? 'android_trim_critical' : 'android_trim_moderate',
+    });
+  };
+  if (typeof window !== 'undefined') {
+    window.addEventListener('beliver-memory-pressure', onWindowTrim);
+  }
+
+  return () => {
+    disposed = true;
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('beliver-memory-pressure', onWindowTrim);
+    }
+    if (handle) {
+      void handle.remove();
+      handle = null;
+    }
+  };
 }
 
 export async function handleNativeBrowserHardwareBack(): Promise<boolean> {

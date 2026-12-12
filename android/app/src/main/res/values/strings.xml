@@ -6,6 +6,16 @@
     <string name="custom_url_scheme">com.beliver.studio</string>
     <string name="widget_name">BELIVER Study Brief</string>
     <string name="widget_description">Shows today\'s due revisions, exam countdown, streak, and focus minutes.</string>
+    <string name="widget_countdown_name">BELIVER Exam Countdown</string>
+    <string name="widget_countdown_description">Large exam days-left counter, completion %, and required daily pace.</string>
+    <string name="widget_checklist_name">BELIVER Today\'s Checklist</string>
+    <string name="widget_checklist_description">Live list of today\'s overdue/due revisions and study tasks.</string>
+    <string name="widget_sticky_name">BELIVER Sticky Note</string>
+    <string name="widget_sticky_description">Displays your pinned study reminder, formula, or mnemonic on the home screen.</string>
+    <string name="widget_revisions_name">BELIVER Revision Queue</string>
+    <string name="widget_revisions_description">Shows your next overdue and due spaced-revision chapters with cycle tags.</string>
+    <string name="widget_streak_name">BELIVER Streak &amp; Focus</string>
+    <string name="widget_streak_description">Shows your study streak, today\'s focus minutes, and streak protection status.</string>
     <string name="shortcut_revisions_short">Revisions</string>
     <string name="shortcut_revisions_long">Today\'s Revisions</string>
     <string name="shortcut_browser_short">Web Browser</string>

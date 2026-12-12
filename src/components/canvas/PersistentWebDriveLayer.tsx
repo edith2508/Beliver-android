@@ -6,9 +6,12 @@ import {
   clearBrowserPaneTabs,
   computeNativeWebViewOccluders,
   computeNativeWebViewRect,
+  evaluateInnerBrowserTabsLifecycle,
+  getInnerBrowserActivitySnapshot,
   isBrowserHomeUrl,
   makeNativeBrowserTabPrefix,
   readBrowserPaneTabs,
+  subscribeInnerBrowserActivity,
   type NativeWebViewOccluderCandidate,
   type NativeWebViewOccluderRect,
 } from '../../lib/canvasBrowserEngine';
@@ -24,8 +27,17 @@ import {
 } from '../../lib/canvasBrowserBridge';
 import {
   evaluateWindowLifecyclePlan,
+  getWindowActivitySnapshot,
+  pruneWindowActivityRegistry,
+  recordWindowTabsActive,
+  subscribeWindowActivity,
   type WindowLifecycleTier,
 } from '../../lib/windowLifecycleEngine';
+import {
+  getDeviceMemorySnapshot,
+  subscribeDeviceMemoryTelemetry,
+  type DeviceMemorySnapshot,
+} from '../../lib/deviceMemoryTelemetry';
 import {
   getRegisteredWebDriveSlot,
   hasActiveNativeWebViewOverlayLock,
@@ -124,6 +136,7 @@ function SinglePersistentWebDriveHost({
   const restoredForKeyRef = useRef<string>('');
   const wasVisibleRef = useRef<boolean>(false);
   const activeNativeKeyRef = useRef<string | null>(null);
+  const lastNativeSyncSigRef = useRef<string>('');
   const savedView = canvasWorkspace.tabViewStates?.[tab.id];
 
   const fallbackEmbedSrc = useMemo(() => {
@@ -345,8 +358,9 @@ function SinglePersistentWebDriveHost({
       transformLoopRafId = requestAnimationFrame(pump);
     }
 
-    // Gentle fallback layout & occluder sync ONLY for active foreground tabs (ResizeObserver + bus events handle instant moves)
-    const tickMs = isNative ? 450 : 1500;
+    // Low-power fallback layout & occluder sync ONLY for active foreground tabs
+    // (ResizeObserver + scroll/resize + slot bus events handle immediate updates at 0% idle CPU)
+    const tickMs = isNative ? 2200 : 2500;
     const tickGeom = window.setInterval(() => {
       if (document.visibilityState === 'hidden') return;
       if (!getRegisteredWebDriveSlot(tab.id)) {
@@ -389,6 +403,7 @@ function SinglePersistentWebDriveHost({
         nativeBrowserHideTab(activeNativeKeyRef.current);
         activeNativeKeyRef.current = null;
       }
+      lastNativeSyncSigRef.current = '';
       nativeBrowserHideTab(tab.id);
       return;
     }
@@ -409,15 +424,26 @@ function SinglePersistentWebDriveHost({
     // If switching between inner tabs in the same browser pane, immediately hide the previous inner tab's native WebView
     if (activeNativeKeyRef.current && activeNativeKeyRef.current !== effectiveNativeKey) {
       nativeBrowserHideTab(activeNativeKeyRef.current);
+      lastNativeSyncSigRef.current = '';
     }
 
     if (!clipped.visible) {
       nativeBrowserHideTab(effectiveNativeKey);
       activeNativeKeyRef.current = null;
+      lastNativeSyncSigRef.current = '';
       return;
     }
 
     activeNativeKeyRef.current = effectiveNativeKey;
+
+    const textZoom = Math.round(effectiveZoom * 100);
+    const desktopMode = Boolean(slotReg?.desktopMode);
+    const cornerRadius = slotRect.isFloatingSlot ? 14 : 0;
+    const syncSig = `${effectiveNativeKey}|${effectiveEmbedSrc}|${clipped.x},${clipped.y},${clipped.width},${clipped.height}|${window.innerWidth}x${window.innerHeight}|${slotRect.zIndex}|${textZoom}|${desktopMode ? 1 : 0}|${cornerRadius}|${slotRect.occluderSig}`;
+    if (lastNativeSyncSigRef.current === syncSig) {
+      return;
+    }
+    lastNativeSyncSigRef.current = syncSig;
 
     syncNativeBrowserSlot({
       tabId: effectiveNativeKey,
@@ -430,9 +456,9 @@ function SinglePersistentWebDriveHost({
       viewportHeight: window.innerHeight,
       visible: true,
       zIndex: slotRect.zIndex,
-      textZoom: Math.round(effectiveZoom * 100),
-      desktopMode: Boolean(slotReg?.desktopMode),
-      cornerRadius: slotRect.isFloatingSlot ? 14 : 0,
+      textZoom,
+      desktopMode,
+      cornerRadius,
       occluders: slotRect.occluders,
     });
   }, [
@@ -663,11 +689,26 @@ export function PersistentWebDriveLayer() {
   const [appBackgrounded, setAppBackgrounded] = useState<boolean>(
     () => typeof document !== 'undefined' && document.visibilityState === 'hidden'
   );
+  const [deviceMemory, setDeviceMemory] = useState<DeviceMemorySnapshot>(() =>
+    getDeviceMemorySnapshot()
+  );
   const [lifecycleClockMs, setLifecycleClockMs] = useState<number>(() => Date.now());
-  const lastActiveAtMapRef = useRef<Record<string, number>>({});
+  const [activityVersion, setActivityVersion] = useState<number>(0);
+  const [innerActivityVersion, setInnerActivityVersion] = useState<number>(0);
   const prevWebTabIdsRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
+    const syncTelemetry = () => {
+      setDeviceMemory(getDeviceMemorySnapshot());
+      setLifecycleClockMs(Date.now());
+    };
+    const unsubTelemetry = subscribeDeviceMemoryTelemetry(syncTelemetry);
+    const unsubActivity = subscribeWindowActivity(() => {
+      setActivityVersion((v) => v + 1);
+    });
+    const unsubInnerActivity = subscribeInnerBrowserActivity(() => {
+      setInnerActivityVersion((v) => v + 1);
+    });
     const onVisChange = () => {
       const hidden = document.visibilityState === 'hidden';
       setAppBackgrounded(hidden);
@@ -677,7 +718,12 @@ export function PersistentWebDriveLayer() {
       }
     };
     document.addEventListener('visibilitychange', onVisChange);
-    return () => document.removeEventListener('visibilitychange', onVisChange);
+    return () => {
+      unsubTelemetry();
+      unsubActivity();
+      unsubInnerActivity();
+      document.removeEventListener('visibilitychange', onVisChange);
+    };
   }, []);
 
   const webTabs = useMemo(
@@ -695,33 +741,45 @@ export function PersistentWebDriveLayer() {
           nativeBrowserCloseTab(prevId);
         }
         clearBrowserPaneTabs(prevId);
-        delete lastActiveAtMapRef.current[prevId];
       }
     }
     prevWebTabIdsRef.current = currentIds;
-  }, [webTabs]);
+    pruneWindowActivityRegistry(new Set(canvasWorkspace.tabs.map((t) => t.id)));
+  }, [webTabs, canvasWorkspace.tabs]);
 
-  // Evaluate Android-OEM-inspired 4-tier lifecycle policy (foreground / warm-cached / cold-sleep)
+  // Evaluate graceful RAM-adaptive 5-state lifecycle policy (with Cold-Start Lazy Boot)
   const lifecyclePlan = useMemo(
     () =>
       evaluateWindowLifecyclePlan({
         workspace: canvasWorkspace,
         inCanvasSection: activeSection === 'canvas',
         appBackgrounded,
+        appBackgroundedSinceMs: deviceMemory.appBackgroundedSinceMs,
         isNativeAndroid: isNativeBrowserAvailable(),
-        lastActiveAtMap: lastActiveAtMapRef.current,
+        hardwareTier: deviceMemory.hardwareTier,
+        pressureLevel: deviceMemory.pressureLevel,
+        lastActiveAtMap: getWindowActivitySnapshot(),
         nowMs: lifecycleClockMs,
       }),
-    [canvasWorkspace, activeSection, appBackgrounded, lifecycleClockMs]
+    [
+      canvasWorkspace,
+      activeSection,
+      appBackgrounded,
+      deviceMemory.appBackgroundedSinceMs,
+      deviceMemory.hardwareTier,
+      deviceMemory.pressureLevel,
+      lifecycleClockMs,
+      activityVersion,
+    ]
   );
 
-  // Refresh LRU active timestamps for currently foreground web tabs
+  // Refresh shared LRU active timestamps for currently foreground web tabs
   useEffect(() => {
-    const now = Date.now();
-    for (const tab of webTabs) {
-      if (lifecyclePlan.tierByTabId[tab.id] === 'foreground') {
-        lastActiveAtMapRef.current[tab.id] = now;
-      }
+    const fgIds = webTabs
+      .filter((t) => lifecyclePlan.tierByTabId[t.id] === 'foreground')
+      .map((t) => t.id);
+    if (fgIds.length > 0) {
+      recordWindowTabsActive(fgIds);
     }
   }, [webTabs, lifecyclePlan.tierByTabId]);
 
@@ -733,7 +791,7 @@ export function PersistentWebDriveLayer() {
 
   useEffect(() => {
     if (!hasWarmWebTabs || lifecyclePlan.budget.warmSleepAfterMs <= 0) return;
-    const sweepMs = Math.min(15_000, Math.max(5_000, Math.floor(lifecyclePlan.budget.warmSleepAfterMs / 4)));
+    const sweepMs = Math.min(20_000, Math.max(8_000, Math.floor(lifecyclePlan.budget.warmSleepAfterMs / 6)));
     const timer = window.setInterval(() => {
       setLifecycleClockMs(Date.now());
     }, sweepMs);
@@ -745,25 +803,66 @@ export function PersistentWebDriveLayer() {
     return webTabs.filter((t) => allowed.has(t.id));
   }, [webTabs, lifecyclePlan.mountedWebTabIds]);
 
-  // Enforce strict native Android Chromium WebView pool budget whenever lifecycle plan changes
+  // Enforce RAM-adaptive native Android Chromium WebView pool budget across BOTH
+  // outer browser windows AND their internal multi-tab sub-tabs (never leaking 12 WebViews per window!)
   const mountedNativeKeySig = useMemo(
-    () => `${lifecyclePlan.budget.maxNativeWebViews}|${lifecyclePlan.mountedWebTabIds.join(',')}`,
-    [lifecyclePlan.budget.maxNativeWebViews, lifecyclePlan.mountedWebTabIds]
+    () =>
+      `${lifecyclePlan.budget.maxNativeWebViews}|${lifecyclePlan.mountedWebTabIds.join(',')}|${lifecyclePlan.protectedTabIds.join(',')}|${innerActivityVersion}|${deviceMemory.pressureLevel}`,
+    [
+      lifecyclePlan.budget.maxNativeWebViews,
+      lifecyclePlan.mountedWebTabIds,
+      lifecyclePlan.protectedTabIds,
+      innerActivityVersion,
+      deviceMemory.pressureLevel,
+    ]
   );
 
   useEffect(() => {
     if (!isNativeBrowserAvailable()) return;
     if (mountedWebTabs.length === 0) {
-      nativeBrowserTrimMemory([], lifecyclePlan.budget.maxNativeWebViews);
+      nativeBrowserTrimMemory([], lifecyclePlan.budget.maxNativeWebViews, []);
       return;
     }
     const keepTokens: string[] = [];
+    const protectedTokens: string[] = [];
+    const protectedSet = new Set(lifecyclePlan.protectedTabIds);
+    const innerActivity = getInnerBrowserActivitySnapshot();
+    const now = Date.now();
+
     for (const t of mountedWebTabs) {
+      const paneState = readBrowserPaneTabs(t.id, t.url, t.title);
+      const innerPlan = evaluateInnerBrowserTabsLifecycle({
+        tabs: paneState.tabs,
+        activeTabId: paneState.activeTabId,
+        lastActiveAtMap: innerActivity,
+        hardwareTier: deviceMemory.hardwareTier,
+        pressureLevel: deviceMemory.pressureLevel,
+        nowMs: now,
+        warmSleepAfterMs: lifecyclePlan.budget.warmSleepAfterMs,
+      });
+
       keepTokens.push(t.id);
-      keepTokens.push(makeNativeBrowserTabPrefix(t.id));
+      for (const liveInnerId of innerPlan.keepLiveInnerTabIds) {
+        keepTokens.push(liveInnerId);
+      }
+
+      if (protectedSet.has(t.id)) {
+        protectedTokens.push(t.id);
+        for (const protInnerId of innerPlan.protectedInnerTabIds) {
+          protectedTokens.push(protInnerId);
+        }
+      }
     }
-    nativeBrowserTrimMemory(keepTokens, lifecyclePlan.budget.maxNativeWebViews);
-  }, [mountedNativeKeySig, mountedWebTabs, lifecyclePlan.budget.maxNativeWebViews]);
+    nativeBrowserTrimMemory(keepTokens, lifecyclePlan.budget.maxNativeWebViews, protectedTokens);
+  }, [
+    mountedNativeKeySig,
+    mountedWebTabs,
+    lifecyclePlan.budget.maxNativeWebViews,
+    lifecyclePlan.budget.warmSleepAfterMs,
+    lifecyclePlan.protectedTabIds,
+    deviceMemory.hardwareTier,
+    deviceMemory.pressureLevel,
+  ]);
 
   // If all web tabs are closed, guarantee zero lingering native WebViews
   useEffect(() => {

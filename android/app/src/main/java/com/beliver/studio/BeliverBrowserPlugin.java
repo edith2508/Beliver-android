@@ -1,6 +1,7 @@
 package com.beliver.studio;
 
 import android.app.Activity;
+import android.app.ActivityManager;
 import android.app.DownloadManager;
 import android.content.ComponentCallbacks2;
 import android.content.Context;
@@ -68,8 +69,9 @@ import java.util.regex.Pattern;
 
 @CapacitorPlugin(name = "BeliverBrowser")
 public class BeliverBrowserPlugin extends Plugin {
-    private static final int DEFAULT_MAX_LIVE_WEBVIEWS = 3;
+    private static final int DEFAULT_MAX_LIVE_WEBVIEWS = 4;
     private volatile int maxLiveWebViews = DEFAULT_MAX_LIVE_WEBVIEWS;
+    private final Set<String> protectedTabTokens = new HashSet<>();
     private ComponentCallbacks2 memoryCallbacks;
     private static final Pattern CHROME_VERSION_PATTERN = Pattern.compile("Chrome/(\\d+(?:\\.\\d+){0,3})");
     private static final String FALLBACK_CHROME_FULL_VERSION = "135.0.7049.111";
@@ -292,6 +294,50 @@ public class BeliverBrowserPlugin extends Plugin {
     private FrameLayout activePopupHost;
     private WebView activePopupWebView;
 
+    private JSObject buildMemoryInfoPayload(int trimLevel, int overridePressure, String reason) {
+        JSObject payload = new JSObject();
+        long totalBytes = 0L;
+        long availBytes = 0L;
+        boolean lowMemory = false;
+        int computedPressure = 0;
+
+        Activity act = getActivity();
+        if (act != null) {
+            ActivityManager am = (ActivityManager) act.getSystemService(Context.ACTIVITY_SERVICE);
+            if (am != null) {
+                ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
+                am.getMemoryInfo(mi);
+                totalBytes = mi.totalMem;
+                availBytes = mi.availMem;
+                lowMemory = mi.lowMemory;
+                if (lowMemory) {
+                    computedPressure = 3;
+                } else if (totalBytes > 0L) {
+                    double availRatio = (double) availBytes / (double) totalBytes;
+                    if (availRatio < 0.12) computedPressure = 3;
+                    else if (availRatio < 0.18) computedPressure = 2;
+                    else if (availRatio < 0.25) computedPressure = 1;
+                }
+            }
+        }
+
+        int finalPressure = Math.max(computedPressure, overridePressure);
+        double totalGb = totalBytes > 0L ? Math.round((totalBytes / (1024.0 * 1024.0 * 1024.0)) * 10.0) / 10.0 : 0.0;
+        double availGb = availBytes > 0L ? Math.round((availBytes / (1024.0 * 1024.0 * 1024.0)) * 10.0) / 10.0 : 0.0;
+
+        payload.put("level", trimLevel);
+        payload.put("pressureLevel", finalPressure);
+        payload.put("lowMemory", lowMemory);
+        payload.put("totalMemBytes", totalBytes);
+        payload.put("availMemBytes", availBytes);
+        payload.put("totalRamGb", totalGb);
+        payload.put("availRamGb", availGb);
+        if (reason != null) {
+            payload.put("reason", reason);
+        }
+        return payload;
+    }
+
     @Override
     public void load() {
         super.load();
@@ -300,11 +346,57 @@ public class BeliverBrowserPlugin extends Plugin {
             memoryCallbacks = new ComponentCallbacks2() {
                 @Override
                 public void onTrimMemory(int level) {
-                    if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE
-                            || level == ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
+                    // TRIM_MEMORY_UI_HIDDEN (20) happens on every brief app switch — NEVER kill sessions immediately!
+                    if (level == ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
+                        notifyListeners("memoryPressure", buildMemoryInfoPayload(level, 0, "ui_hidden"));
+                        return;
+                    }
+
+                    int mappedPressure = 0;
+                    String reason = "normal";
+                    boolean trimUnlockedHidden = false;
+                    boolean clearCaches = false;
+                    boolean emergencyEvictLocked = false;
+
+                    if (level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE) {
+                        mappedPressure = 1;
+                        reason = "running_moderate";
+                        clearCaches = true;
+                    } else if (level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW
+                            || level == ComponentCallbacks2.TRIM_MEMORY_BACKGROUND) {
+                        mappedPressure = 2;
+                        reason = "running_low";
+                        trimUnlockedHidden = true;
+                        clearCaches = true;
+                    } else if (level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL
+                            || level == ComponentCallbacks2.TRIM_MEMORY_MODERATE) {
+                        mappedPressure = 3;
+                        reason = "critical";
+                        trimUnlockedHidden = true;
+                        clearCaches = true;
+                    } else if (level >= ComponentCallbacks2.TRIM_MEMORY_COMPLETE) {
+                        mappedPressure = 3;
+                        reason = "complete_low_mem";
+                        trimUnlockedHidden = true;
+                        clearCaches = true;
+                        emergencyEvictLocked = true;
+                    }
+
+                    notifyListeners("memoryPressure", buildMemoryInfoPayload(level, mappedPressure, reason));
+
+                    if (trimUnlockedHidden || clearCaches) {
+                        final boolean doEvict = trimUnlockedHidden;
+                        final boolean doCache = clearCaches;
+                        final boolean doEmergency = emergencyEvictLocked;
                         Activity act = getActivity();
                         if (act != null) {
-                            act.runOnUiThread(() -> evictAllHiddenSessions(level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW));
+                            act.runOnUiThread(() -> {
+                                if (doEvict) {
+                                    evictHiddenSessionsGracefully(doCache, doEmergency);
+                                } else if (doCache) {
+                                    clearHiddenRamCaches();
+                                }
+                            });
                         }
                     }
                 }
@@ -316,11 +408,12 @@ public class BeliverBrowserPlugin extends Plugin {
 
                 @Override
                 public void onLowMemory() {
+                    notifyListeners("memoryPressure", buildMemoryInfoPayload(ComponentCallbacks2.TRIM_MEMORY_COMPLETE, 3, "low_memory"));
                     Activity act = getActivity();
                     if (act != null) {
                         act.runOnUiThread(() -> {
                             dismissPopupWebView();
-                            evictAllHiddenSessions(true);
+                            evictHiddenSessionsGracefully(true, true);
                         });
                     }
                 }
@@ -599,6 +692,9 @@ public class BeliverBrowserPlugin extends Plugin {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
             settings.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
         }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            settings.setOffscreenPreRaster(false);
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             settings.setSafeBrowsingEnabled(true);
         }
@@ -836,6 +932,9 @@ public class BeliverBrowserPlugin extends Plugin {
                 ps.setJavaScriptCanOpenWindowsAutomatically(true);
                 ps.setAllowFileAccess(false);
                 ps.setAllowContentAccess(false);
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    ps.setOffscreenPreRaster(false);
+                }
                 stripRequestedWithHeader(ps);
                 // Match popup WebView Client Hints + User-Agent cleanly with zero Android WebView markers
                 boolean popupDesktop = session.authCompatProfile == AUTH_PROFILE_MOBILE_CHROME ? false : session.desktopMode;
@@ -1016,17 +1115,50 @@ public class BeliverBrowserPlugin extends Plugin {
         session.visible = false;
         if (session.container.getVisibility() != View.GONE) {
             session.container.setVisibility(View.GONE);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                try {
+                    // Android Cached Apps Freezer / Samsung Sleeping Apps equivalent for Chromium renderers
+                    session.webView.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_WAIVED, true);
+                } catch (Exception ignored) {
+                    // Ignore OEM WebView quirks
+                }
+            }
             session.webView.onPause();
+            try {
+                // Shed RAM bitmap cache immediately while preserving disk cache, cookies & DOM state
+                session.webView.clearCache(false);
+            } catch (Exception ignored) {
+                // Ignore
+            }
         }
+    }
+
+    private boolean isSessionProtected(String sessionTabId) {
+        if (sessionTabId == null || protectedTabTokens.isEmpty()) return false;
+        for (String tok : protectedTabTokens) {
+            if (sessionTabId.equals(tok) || sessionTabId.startsWith(tok)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private void evictOldestHiddenIfNeeded() {
         int cap = Math.max(1, maxLiveWebViews);
         while (sessions.size() >= cap) {
+            // Prefer evicting unlocked hidden sessions first
             BrowserSession candidate = null;
             for (BrowserSession s : sessions.values()) {
-                if (!s.visible && (candidate == null || s.lastTouchedAt < candidate.lastTouchedAt)) {
+                if (!s.visible && !isSessionProtected(s.tabId)
+                        && (candidate == null || s.lastTouchedAt < candidate.lastTouchedAt)) {
                     candidate = s;
+                }
+            }
+            if (candidate == null) {
+                for (BrowserSession s : sessions.values()) {
+                    if (!s.visible && (candidate == null || s.lastTouchedAt < candidate.lastTouchedAt)) {
+                        candidate = s;
+                    }
                 }
             }
             if (candidate != null) {
@@ -1037,15 +1169,37 @@ public class BeliverBrowserPlugin extends Plugin {
         }
     }
 
-    private void evictAllHiddenSessions(boolean clearRamCaches) {
-        List<String> hiddenIds = new ArrayList<>();
+    private void clearHiddenRamCaches() {
         for (BrowserSession s : sessions.values()) {
-            if (!s.visible || s.container.getVisibility() != View.VISIBLE) {
-                hiddenIds.add(s.tabId);
+            try {
+                if (!s.visible) {
+                    s.webView.clearCache(false);
+                }
+            } catch (Exception ignored) {
+                // Ignore cache trim errors
             }
         }
-        for (String id : hiddenIds) {
+    }
+
+    private void evictHiddenSessionsGracefully(boolean clearRamCaches, boolean includeProtectedInEmergency) {
+        List<String> unlockedHidden = new ArrayList<>();
+        List<String> lockedHidden = new ArrayList<>();
+        for (BrowserSession s : sessions.values()) {
+            if (!s.visible || s.container.getVisibility() != View.VISIBLE) {
+                if (isSessionProtected(s.tabId)) {
+                    lockedHidden.add(s.tabId);
+                } else {
+                    unlockedHidden.add(s.tabId);
+                }
+            }
+        }
+        for (String id : unlockedHidden) {
             destroySession(id);
+        }
+        if (includeProtectedInEmergency) {
+            for (String id : lockedHidden) {
+                destroySession(id);
+            }
         }
         if (clearRamCaches) {
             for (BrowserSession s : sessions.values()) {
@@ -1284,6 +1438,13 @@ public class BeliverBrowserPlugin extends Plugin {
         boolean becameVisible = !session.visible;
         session.visible = true;
         if (session.container.getVisibility() != View.VISIBLE) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                try {
+                    session.webView.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false);
+                } catch (Exception ignored) {
+                    // Ignore OEM WebView quirks
+                }
+            }
             session.webView.onResume();
             session.container.setVisibility(View.VISIBLE);
         }
@@ -1712,10 +1873,16 @@ public class BeliverBrowserPlugin extends Plugin {
     }
 
     @PluginMethod
+    public void getDeviceMemoryInfo(PluginCall call) {
+        call.resolve(buildMemoryInfoPayload(0, 0, "poll"));
+    }
+
+    @PluginMethod
     public void trimMemory(PluginCall call) {
         final JSArray keepArr = call.getArray("keepTabIds");
+        final JSArray protectedArr = call.getArray("protectedTabIds");
         final int requestedMax = call.getInt("maxLive", DEFAULT_MAX_LIVE_WEBVIEWS);
-        final int clampedMax = Math.max(1, Math.min(4, requestedMax));
+        final int clampedMax = Math.max(1, Math.min(6, requestedMax));
         final List<String> keepTokens = new ArrayList<>();
         if (keepArr != null) {
             for (int i = 0; i < keepArr.length(); i++) {
@@ -1725,8 +1892,19 @@ public class BeliverBrowserPlugin extends Plugin {
                 }
             }
         }
+        final List<String> newProtectedTokens = new ArrayList<>();
+        if (protectedArr != null) {
+            for (int i = 0; i < protectedArr.length(); i++) {
+                String tok = protectedArr.optString(i, "");
+                if (tok != null && !tok.trim().isEmpty()) {
+                    newProtectedTokens.add(tok.trim());
+                }
+            }
+        }
         getActivity().runOnUiThread(() -> {
             maxLiveWebViews = clampedMax;
+            protectedTabTokens.clear();
+            protectedTabTokens.addAll(newProtectedTokens);
             int evicted = 0;
             List<String> toDestroy = new ArrayList<>();
             for (BrowserSession session : sessions.values()) {
@@ -1751,8 +1929,16 @@ public class BeliverBrowserPlugin extends Plugin {
             while (sessions.size() > maxLiveWebViews) {
                 BrowserSession oldest = null;
                 for (BrowserSession s : sessions.values()) {
-                    if (!s.visible && (oldest == null || s.lastTouchedAt < oldest.lastTouchedAt)) {
+                    if (!s.visible && !isSessionProtected(s.tabId)
+                            && (oldest == null || s.lastTouchedAt < oldest.lastTouchedAt)) {
                         oldest = s;
+                    }
+                }
+                if (oldest == null) {
+                    for (BrowserSession s : sessions.values()) {
+                        if (!s.visible && (oldest == null || s.lastTouchedAt < oldest.lastTouchedAt)) {
+                            oldest = s;
+                        }
                     }
                 }
                 if (oldest == null) break;

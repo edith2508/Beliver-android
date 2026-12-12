@@ -161,3 +161,24 @@ test('encryptArchiveV2 + decryptArchiveV2 round-trip works and rejects wrong pas
     /Wrong passphrase/i
   );
 });
+
+test('mergeStudyStates merges subjectIntervals and topicIntervals per key without losing local overrides', () => {
+  const current = createSeedDataset();
+  current.scheduleConfig.subjectIntervals = { subA: [1, 2, 4] };
+  current.scheduleConfig.topicIntervals = { topLocal: [1, 3, 5] };
+
+  const incoming = createSeedDataset();
+  incoming.scheduleConfig.subjectIntervals = { subB: [2, 5, 10] };
+  incoming.scheduleConfig.topicIntervals = { topIncoming: [1, 4, 7] };
+
+  const merged = mergeStudyStates(current, incoming, {
+    mode: 'merge',
+    modules: DEFAULT_MODULE_SELECTION,
+  });
+
+  assert.deepEqual(merged.scheduleConfig.subjectIntervals.subA, [1, 2, 4]);
+  assert.deepEqual(merged.scheduleConfig.subjectIntervals.subB, [2, 5, 10]);
+  assert.deepEqual(merged.scheduleConfig.topicIntervals.topLocal, [1, 3, 5]);
+  assert.deepEqual(merged.scheduleConfig.topicIntervals.topIncoming, [1, 4, 7]);
+});
+

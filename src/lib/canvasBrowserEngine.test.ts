@@ -601,3 +601,71 @@ test('browser pinned shortcuts preserve custom badges, normalize legacy/hex acce
   assert.equal(freshPin.shortcuts.length, 2);
 });
 
+test('evaluateInnerBrowserTabsLifecycle enforces cold-start dormant boot, warm-frozen RAM caps, and Keep-Awake locks', async () => {
+  const {
+    addInnerBrowserTab,
+    evaluateInnerBrowserTabsLifecycle,
+    initInnerBrowserPaneState,
+    toggleInnerBrowserTabLock,
+  } = await import('./canvasBrowserEngine');
+
+  let pane = initInnerBrowserPaneState('https://en.wikipedia.org/wiki/Cell', 'Cell');
+  pane = addInnerBrowserTab(pane, 'https://arxiv.org/abs/1', 'Paper 1');
+  pane = addInnerBrowserTab(pane, 'https://ncert.nic.in/textbook.php', 'NCERT');
+  pane = addInnerBrowserTab(pane, 'https://nptel.ac.in', 'NPTEL');
+  const [t1, t2, t3, t4] = pane.tabs; // t4 is active
+
+  // 1) Cold-start lazy boot: untouched restored background tabs boot in deep-sleep (0% RAM/CPU)
+  const coldPlan = evaluateInnerBrowserTabsLifecycle({
+    tabs: pane.tabs,
+    activeTabId: t4.id,
+    lastActiveAtMap: {},
+    hardwareTier: 'flagship',
+    nowMs: 1_000_000,
+  });
+  assert.equal(coldPlan.tierByInnerTabId[t4.id], 'active');
+  assert.equal(coldPlan.tierByInnerTabId[t1.id], 'deep-sleep');
+  assert.equal(coldPlan.tierByInnerTabId[t2.id], 'deep-sleep');
+  assert.equal(coldPlan.tierByInnerTabId[t3.id], 'deep-sleep');
+  assert.deepEqual(coldPlan.keepLiveInnerTabIds, [t4.id]);
+
+  // 2) Active session with RAM-tier cap (compact allows 1 warm-frozen unlocked tab) + user lock on t1
+  pane = toggleInnerBrowserTabLock(pane, t1.id, true);
+  const now = 2_000_000;
+  const compactPlan = evaluateInnerBrowserTabsLifecycle({
+    tabs: pane.tabs,
+    activeTabId: t4.id,
+    lastActiveAtMap: {
+      [t1.id]: now - 400_000, // old, but LOCKED
+      [t2.id]: now - 40_000,  // older unlocked -> deep-sleep under compact cap (1)
+      [t3.id]: now - 10_000,  // most recent unlocked -> warm-frozen
+      [t4.id]: now,
+    },
+    hardwareTier: 'compact',
+    pressureLevel: 0,
+    nowMs: now,
+  });
+  assert.equal(compactPlan.tierByInnerTabId[t4.id], 'active');
+  assert.equal(compactPlan.tierByInnerTabId[t1.id], 'locked');
+  assert.equal(compactPlan.tierByInnerTabId[t3.id], 'warm-frozen');
+  assert.equal(compactPlan.tierByInnerTabId[t2.id], 'deep-sleep');
+
+  // 3) Under Level 2 Low Memory pressure: warm-frozen sleeps immediately, active + locked stay protected
+  const pressurePlan = evaluateInnerBrowserTabsLifecycle({
+    tabs: pane.tabs,
+    activeTabId: t4.id,
+    lastActiveAtMap: {
+      [t1.id]: now - 400_000,
+      [t3.id]: now - 5_000,
+      [t4.id]: now,
+    },
+    hardwareTier: 'flagship',
+    pressureLevel: 2,
+    nowMs: now,
+  });
+  assert.equal(pressurePlan.tierByInnerTabId[t4.id], 'active');
+  assert.equal(pressurePlan.tierByInnerTabId[t1.id], 'locked');
+  assert.equal(pressurePlan.tierByInnerTabId[t3.id], 'deep-sleep');
+});
+
+

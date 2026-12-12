@@ -21,6 +21,8 @@ import {
   Layers,
   Link2,
   ListChecks,
+  Lock,
+  LockOpen,
   Maximize2,
   Minimize2,
   MoreHorizontal,
@@ -109,6 +111,7 @@ export function CanvasFluidStage({
     moveTabBetweenSplitAndFloat,
     parkCanvasTabToDock,
     hideCanvasTabToIdle,
+    toggleCanvasTabLock,
     unhibernateTab,
     showToast,
   } = useStudy();
@@ -152,6 +155,10 @@ export function CanvasFluidStage({
     () => deriveOpenCanvasStageState(canvasWorkspace, bounds),
     [canvasWorkspace, bounds]
   );
+  const lockedTabSet = useMemo(
+    () => new Set(canvasWorkspace.lockedTabIds || []),
+    [canvasWorkspace.lockedTabIds]
+  );
 
   const studyTabs = useMemo(
     () => canvasWorkspace.tabs.filter((t) => t.kind !== 'launchpad'),
@@ -164,7 +171,13 @@ export function CanvasFluidStage({
     [canvasWorkspace.hibernatedTabIds]
   );
 
+  const hasOverlayMediaTabs = useMemo(
+    () => studyTabs.some((t) => t.kind === 'web' || t.kind === 'youtube'),
+    [studyTabs]
+  );
+
   useEffect(() => {
+    if (!hasOverlayMediaTabs) return;
     notifyVideoSlotsLayoutMoved();
     notifyWebDriveSlotsLayoutMoved();
     if (prefersReducedMotion()) return;
@@ -180,6 +193,7 @@ export function CanvasFluidStage({
     frame = window.requestAnimationFrame(pump);
     return () => window.cancelAnimationFrame(frame);
   }, [
+    hasOverlayMediaTabs,
     derived.mode,
     derived.splitTabIds,
     derived.focusTopSlot,
@@ -700,6 +714,33 @@ export function CanvasFluidStage({
             )}
             <button
               type="button"
+              data-testid={`pane-lock-btn-${tab.id}`}
+              aria-pressed={lockedTabSet.has(tab.id)}
+              aria-label={
+                lockedTabSet.has(tab.id)
+                  ? `Unlock ${tab.title} to allow auto-sleep`
+                  : `Lock ${tab.title} awake in memory`
+              }
+              onClick={() => toggleCanvasTabLock(tab.id)}
+              title={
+                lockedTabSet.has(tab.id)
+                  ? 'Locked Awake (won’t auto-sleep) · Tap to unlock'
+                  : 'Lock Awake (keep in memory when switched away)'
+              }
+              className={`p-1 rounded-md cursor-pointer transition-colors ${
+                lockedTabSet.has(tab.id)
+                  ? 'text-amber-600 dark:text-amber-400 bg-amber-500/15 hover:bg-amber-500/25'
+                  : 'text-[var(--theme-text-muted)] hover:text-amber-600 dark:hover:text-amber-400 hover:bg-[var(--theme-bg-surface)]'
+              }`}
+            >
+              {lockedTabSet.has(tab.id) ? (
+                <Lock className="w-3 h-3" />
+              ) : (
+                <LockOpen className="w-3 h-3" />
+              )}
+            </button>
+            <button
+              type="button"
               data-testid={`pane-hide-idle-btn-${tab.id}`}
               aria-label={`Close ${tab.title} from screen (keep idle in top bar)`}
               onClick={() => hideCanvasTabToIdle(tab.id)}
@@ -894,6 +935,19 @@ export function CanvasFluidStage({
       label: 'Park in Bottom Dock',
       icon: <PanelBottom className="w-3.5 h-3.5 text-indigo-500" />,
       onSelect: () => parkCanvasTabToDock(activeMenuTab.id),
+    });
+
+    const isMenuTabLocked = lockedTabSet.has(activeMenuTab.id);
+    list.push({
+      id: 'toggle-keep-awake-lock',
+      label: isMenuTabLocked ? 'Unlock (Allow Smart Auto-Sleep)' : 'Lock Awake (Keep in Memory)',
+      icon: isMenuTabLocked ? (
+        <Lock className="w-3.5 h-3.5 text-amber-500" />
+      ) : (
+        <LockOpen className="w-3.5 h-3.5 text-[var(--theme-text-muted)]" />
+      ),
+      checked: isMenuTabLocked,
+      onSelect: () => toggleCanvasTabLock(activeMenuTab.id),
     });
 
     if (derived.mode === 'split-2' && activeMenuSlotIdx >= 0) {

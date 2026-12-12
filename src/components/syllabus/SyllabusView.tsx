@@ -24,6 +24,7 @@ import {
   Palette,
   Plus,
   RefreshCw,
+  Search,
   SlidersHorizontal,
   Target,
   Trash2,
@@ -40,6 +41,8 @@ import {
   addDaysISO,
   buildExtendedRevisionCalendarTimeline,
   formatLocalDateISO,
+  parseRevisionIntervalsText,
+  resolveEffectiveStopHorizon,
   resolveRevisionRuleForTopic,
 } from '../../lib/scheduler';
 import { getSubjectColorTheme, SUBJECT_COLOR_ORDER, SUBJECT_COLOR_THEMES } from '../../lib/subjectColors';
@@ -61,16 +64,17 @@ import type {
 } from '../../types/study';
 
 const PRESET_LOOPS: Array<{ label: string; intervals: number[] }> = [
-  { label: 'Standard', intervals: [1, 3, 7, 15, 30] },
-  { label: 'Aggressive', intervals: [1, 2, 4, 7, 14, 21] },
-  { label: 'Light', intervals: [2, 7, 21] },
-  { label: 'Exam Crunch', intervals: [1, 2, 3, 5, 7] },
-  { label: 'Long Term', intervals: [1, 5, 15, 30, 60] },
+  { label: 'Standard', intervals: [1, 3, 7, 7] },
+  { label: 'Memory Curve', intervals: [1, 2, 4, 7, 14] },
+  { label: 'Exam Crunch', intervals: [1, 2, 3, 5, 5] },
+  { label: 'Light', intervals: [2, 5, 14, 14] },
+  { label: 'Long Term', intervals: [1, 3, 7, 15, 30] },
 ];
 
 type ConfirmDialogState =
   | { kind: 'clear-topics'; subject: Subject; count: number }
   | { kind: 'delete-subject'; subject: Subject; count: number }
+  | { kind: 'delete-topic'; topic: SyllabusTopic }
   | null;
 
 function TopicSequenceInput({
@@ -152,6 +156,7 @@ export function SyllabusView() {
     addTopic,
     updateTopic,
     deleteTopic,
+    restoreTopic,
     toggleTopicComplete,
     logTopicRevision,
     recalculateCompletedTopicsSchedule,
@@ -190,6 +195,12 @@ export function SyllabusView() {
   const [statusFilter, setStatusFilter] = useState<'all' | 'pending' | 'completed' | 'due'>(
     initialSylMem.statusFilter
   );
+  const [topicSearch, setTopicSearch] = useState('');
+  const [priorityFilter, setPriorityFilter] = useState<'all' | WeightagePriority>('all');
+  const [timelineSubjectScope, setTimelineSubjectScope] = useState<'all' | 'active'>('all');
+  const [editingSubjectId, setEditingSubjectId] = useState<string | null>(null);
+  const [editSubName, setEditSubName] = useState('');
+  const [editSubCode, setEditSubCode] = useState('');
   const [dragTopicId, setDragTopicId] = useState<string | null>(null);
   const [dropIndicator, setDropIndicator] = useState<{ targetId: string; position: 'before' | 'after' } | null>(null);
   const pointerInteractiveRef = useRef(false);
@@ -259,6 +270,23 @@ export function SyllabusView() {
     return () => window.removeEventListener('keydown', onKey);
   }, [colorPickerOpen]);
   const [confirmDialog, setConfirmDialog] = useState<ConfirmDialogState>(null);
+  const [confirmCodeInput, setConfirmCodeInput] = useState('');
+  const [deletedTopicUndo, setDeletedTopicUndo] = useState<{
+    topic: SyllabusTopic;
+    index: number;
+    subjectCode: string;
+  } | null>(null);
+  const undoTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    setConfirmCodeInput('');
+  }, [confirmDialog]);
+
+  useEffect(() => {
+    return () => {
+      if (undoTimerRef.current !== null) window.clearTimeout(undoTimerRef.current);
+    };
+  }, []);
   const [topicLinksModalTopicId, setTopicLinksModalTopicId] = useState<string | null>(() =>
     initialSylMem.openedWindow === 'topic-links' ? initialSylMem.topicLinksModalTopicId : null
   );
@@ -288,9 +316,41 @@ export function SyllabusView() {
   const [horizonCustomDate, setHorizonCustomDate] = useState<string>(
     initialSylMem.revisionDraft?.horizonCustomDate || scheduleConfig.horizonCustomDate || addDaysISO(todayISO, 45)
   );
+  const [skipOffWeekdaysForRevisions, setSkipOffWeekdaysForRevisions] = useState<boolean>(
+    Boolean(scheduleConfig.skipOffWeekdaysForRevisions)
+  );
   const [bundleName, setBundleName] = useState('');
   const [bundleSubjectId, setBundleSubjectId] = useState(subjects[0]?.id || '');
   const [bundleTopicIds, setBundleTopicIds] = useState<string[]>([]);
+  const [editingBundleId, setEditingBundleId] = useState<string | null>(null);
+  const prevRevModalOpenRef = useRef(revisionModalOpen);
+
+  useEffect(() => {
+    const wasOpen = prevRevModalOpenRef.current;
+    prevRevModalOpenRef.current = revisionModalOpen;
+    if (!wasOpen && revisionModalOpen) {
+      setHorizonMode(scheduleConfig.horizonMode || 'exam_date');
+      setHorizonCount(scheduleConfig.horizonCount || 5);
+      setHorizonCustomDate(scheduleConfig.horizonCustomDate || addDaysISO(todayISO, 45));
+      setSkipOffWeekdaysForRevisions(Boolean(scheduleConfig.skipOffWeekdaysForRevisions));
+      if (revScope === 'global') {
+        setRevIntervalsText(scheduleConfig.globalIntervals.join(', '));
+      } else if (revScope === 'subject') {
+        const sid = revSubjectId || subjects[0]?.id || '';
+        setRevSubjectId(sid);
+        setRevIntervalsText((scheduleConfig.subjectIntervals[sid] || scheduleConfig.globalIntervals).join(', '));
+      } else if (revScope === 'topic') {
+        const tid = revTopicId || topics[0]?.id || '';
+        setRevTopicId(tid);
+        const topSubId = topics.find((t) => t.id === tid)?.subjectId || '';
+        const inherited =
+          scheduleConfig.topicIntervals[tid] ||
+          scheduleConfig.subjectIntervals[topSubId] ||
+          scheduleConfig.globalIntervals;
+        setRevIntervalsText(inherited.join(', '));
+      }
+    }
+  }, [revisionModalOpen, revScope, revSubjectId, revTopicId, scheduleConfig, subjects, topics, todayISO]);
 
   useEffect(() => {
     const openedWindow = revisionModalOpen
@@ -382,15 +442,60 @@ export function SyllabusView() {
   const subjectMap = useMemo(() => new Map(subjects.map((s) => [s.id, s])), [subjects]);
   const subjectIndexMap = useMemo(() => new Map(subjects.map((s, i) => [s.id, i])), [subjects]);
 
+  // O(1) pre-indexed lookup maps per topic (avoids O(N*M) scans inside every topic card render)
+  const linkedNoteCountMap = useMemo(() => {
+    const m = new Map<string, number>();
+    for (const n of notes) {
+      if (!n.trashed && n.topicId) m.set(n.topicId, (m.get(n.topicId) || 0) + 1);
+    }
+    return m;
+  }, [notes]);
+
+  const linkedResCountMap = useMemo(() => {
+    const m = new Map<string, number>();
+    for (const r of resources) {
+      if (r.topicId) m.set(r.topicId, (m.get(r.topicId) || 0) + 1);
+    }
+    return m;
+  }, [resources]);
+
+  const linkedFcCountMap = useMemo(() => {
+    const m = new Map<string, number>();
+    for (const f of flashcards) {
+      if (f.topicId) m.set(f.topicId, (m.get(f.topicId) || 0) + 1);
+    }
+    return m;
+  }, [flashcards]);
+
+  const linkedMcqCountMap = useMemo(() => {
+    const m = new Map<string, number>();
+    for (const q of mcqs) {
+      if (q.topicId) m.set(q.topicId, (m.get(q.topicId) || 0) + 1);
+    }
+    return m;
+  }, [mcqs]);
+
+  const topicQuestMap = useMemo(() => {
+    const m = new Map<string, NonNullable<typeof canvasWorkspace.customQuests>[number]>();
+    for (const q of canvasWorkspace.customQuests || []) {
+      if (q.topicId && !m.has(q.topicId)) m.set(q.topicId, q);
+    }
+    return m;
+  }, [canvasWorkspace.customQuests]);
+
   React.useEffect(() => {
     if (subjects.length === 0) {
       if (subjectFilter !== '') setSubjectFilter('');
+      if (newTopicSubject !== '') setNewTopicSubject('');
       return;
     }
     if (!subjectFilter || !subjects.some((s) => s.id === subjectFilter)) {
       setSubjectFilter(subjects[0].id);
     }
-  }, [subjects, subjectFilter]);
+    if (!newTopicSubject || !subjects.some((s) => s.id === newTopicSubject)) {
+      setNewTopicSubject(subjects[0].id);
+    }
+  }, [subjects, subjectFilter, newTopicSubject]);
 
   const activeSubject = useMemo(
     () => (subjectFilter ? subjectMap.get(subjectFilter) || subjects[0] || null : null),
@@ -422,6 +527,7 @@ export function SyllabusView() {
   }, [subjects, scheduleConfig.examCutoffDate, todayISO]);
 
   const filteredTopics = useMemo(() => {
+    const q = topicSearch.trim().toLowerCase();
     return topics.filter((t) => {
       if (subjectFilter !== 'all' && t.subjectId !== subjectFilter) return false;
       if (statusFilter === 'pending' && t.completed) return false;
@@ -429,9 +535,16 @@ export function SyllabusView() {
       if (statusFilter === 'due' && (!t.completed || !(t.revisionDates || []).some((d) => d <= todayISO))) {
         return false;
       }
+      if (priorityFilter !== 'all' && t.weightage !== priorityFilter) return false;
+      if (q) {
+        const hay = `${t.chapter} ${t.unit}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
       return true;
     });
-  }, [topics, subjectFilter, statusFilter, todayISO]);
+  }, [topics, subjectFilter, statusFilter, priorityFilter, topicSearch, todayISO]);
+
+  const hasActiveTopicFilters = statusFilter !== 'all' || priorityFilter !== 'all' || topicSearch.trim().length > 0;
 
   const subjectTopicRankMap = useMemo(() => {
     const map = new Map<string, { index: number; total: number }>();
@@ -465,17 +578,20 @@ export function SyllabusView() {
     return { overdue, today, next7d, done };
   }, [topics, todayISO]);
 
+  const effectiveTimelineSubjectId =
+    timelineSubjectScope === 'active' && activeSubject ? activeSubject.id : 'all';
+
   const extendedTimeline = useMemo(
     () =>
       buildExtendedRevisionCalendarTimeline({
         topics,
         todayISO,
         totalDays: daysToShow,
-        subjectFilter: 'all',
+        subjectFilter: effectiveTimelineSubjectId,
         mode: rightFilter,
         dateJumpFilter,
       }),
-    [topics, todayISO, daysToShow, rightFilter, dateJumpFilter]
+    [topics, todayISO, daysToShow, effectiveTimelineSubjectId, rightFilter, dateJumpFilter]
   );
 
   const overdueTotalCount = extendedTimeline.overdueStudy.length + extendedTimeline.overdueRevisions.length;
@@ -497,50 +613,74 @@ export function SyllabusView() {
     updateTopic(topic.id, { difficulty: next });
   };
 
-  const parseIntervals = (raw: string): number[] => {
-    const nums = raw
-      .split(/[,\s]+/)
-      .map((s) => Number(s.trim()))
-      .filter((n) => Number.isFinite(n) && n >= 1 && n <= 180);
-    return nums.length > 0 ? Array.from(new Set(nums)).sort((a, b) => a - b) : [1, 3, 7, 15];
-  };
+  const parseIntervals = (raw: string): number[] =>
+    parseRevisionIntervalsText(raw, scheduleConfig.globalIntervals.length > 0 ? scheduleConfig.globalIntervals : [1, 3, 7, 7]);
 
   const loadScopeIntervals = (scope: RevisionScopeType, subId: string, topId: string) => {
     setRevScope(scope);
+    if (scope !== 'bundle') {
+      setEditingBundleId(null);
+    }
     if (scope === 'global') {
       setRevIntervalsText(scheduleConfig.globalIntervals.join(', '));
     } else if (scope === 'subject') {
       const subArr = scheduleConfig.subjectIntervals[subId] || scheduleConfig.globalIntervals;
       setRevIntervalsText(subArr.join(', '));
     } else if (scope === 'topic') {
-      const topArr = scheduleConfig.topicIntervals[topId] || scheduleConfig.globalIntervals;
+      const topSubId = topics.find((t) => t.id === topId)?.subjectId || '';
+      const topArr =
+        scheduleConfig.topicIntervals[topId] ||
+        scheduleConfig.subjectIntervals[topSubId] ||
+        scheduleConfig.globalIntervals;
       setRevIntervalsText(topArr.join(', '));
     } else if (scope === 'bundle') {
-      setRevIntervalsText([1, 2, 5, 10, 21].join(', '));
+      if (!editingBundleId) {
+        setRevIntervalsText(scheduleConfig.globalIntervals.join(', '));
+      }
+    }
+  };
+
+  const handleResetScopeOverride = () => {
+    if (revScope === 'subject' && revSubjectId) {
+      const nextMap = { ...scheduleConfig.subjectIntervals };
+      delete nextMap[revSubjectId];
+      updateScheduleConfig({ subjectIntervals: nextMap });
+      setRevIntervalsText(scheduleConfig.globalIntervals.join(', '));
+      showToast('Subject reset to Global Default loop', 'info');
+    } else if (revScope === 'topic' && revTopicId) {
+      const nextMap = { ...scheduleConfig.topicIntervals };
+      delete nextMap[revTopicId];
+      updateScheduleConfig({ topicIntervals: nextMap });
+      const topSubId = topics.find((t) => t.id === revTopicId)?.subjectId || '';
+      const fallback = scheduleConfig.subjectIntervals[topSubId] || scheduleConfig.globalIntervals;
+      setRevIntervalsText(fallback.join(', '));
+      showToast('Topic reset to inherited loop', 'info');
     }
   };
 
   const buildNextConfigForSave = (): RevisionScheduleConfig | null => {
     const intervals = parseIntervals(revIntervalsText);
+    const commonPatch = {
+      horizonMode,
+      horizonCount: Math.max(1, Math.min(60, Math.round(Number(horizonCount) || 5))),
+      horizonCustomDate,
+      skipOffWeekdaysForRevisions,
+    };
     if (revScope === 'global') {
-      return { ...scheduleConfig, globalIntervals: intervals, horizonMode, horizonCount, horizonCustomDate };
+      return { ...scheduleConfig, globalIntervals: intervals, ...commonPatch };
     }
     if (revScope === 'subject' && revSubjectId) {
       return {
         ...scheduleConfig,
         subjectIntervals: { ...scheduleConfig.subjectIntervals, [revSubjectId]: intervals },
-        horizonMode,
-        horizonCount,
-        horizonCustomDate,
+        ...commonPatch,
       };
     }
     if (revScope === 'topic' && revTopicId) {
       return {
         ...scheduleConfig,
         topicIntervals: { ...scheduleConfig.topicIntervals, [revTopicId]: intervals },
-        horizonMode,
-        horizonCount,
-        horizonCustomDate,
+        ...commonPatch,
       };
     }
     if (revScope === 'bundle') {
@@ -549,7 +689,7 @@ export function SyllabusView() {
         return null;
       }
       const nextBundle = {
-        id: `bundle-${Date.now()}`,
+        id: editingBundleId || `bundle-${Date.now()}`,
         name: bundleName.trim(),
         subjectId: bundleSubjectId,
         topicIds: bundleTopicIds,
@@ -559,56 +699,109 @@ export function SyllabusView() {
       setBundleName('');
       setBundleTopicIds([]);
       setSelectedBundleIds([]);
+      setEditingBundleId(null);
+      const nextBundles = scheduleConfig.bundles.some((b) => b.id === nextBundle.id)
+        ? scheduleConfig.bundles.map((b) => (b.id === nextBundle.id ? nextBundle : b))
+        : [...scheduleConfig.bundles, nextBundle];
       return {
         ...scheduleConfig,
-        bundles: [...scheduleConfig.bundles, nextBundle],
-        horizonMode,
-        horizonCount,
-        horizonCustomDate,
+        bundles: nextBundles,
+        ...commonPatch,
       };
     }
-    return { ...scheduleConfig, horizonMode, horizonCount, horizonCustomDate };
+    return { ...scheduleConfig, ...commonPatch };
   };
 
   const handleSaveRevisionRule = (applyToCompleted = false) => {
     const intervals = parseIntervals(revIntervalsText);
     const nextCfg = buildNextConfigForSave();
     if (!nextCfg) return;
+    const commonPatch = {
+      horizonMode: nextCfg.horizonMode,
+      horizonCount: nextCfg.horizonCount,
+      horizonCustomDate: nextCfg.horizonCustomDate,
+      skipOffWeekdaysForRevisions: nextCfg.skipOffWeekdaysForRevisions,
+    };
     if (revScope === 'global') {
-      updateScheduleConfig({ globalIntervals: intervals, horizonMode, horizonCount, horizonCustomDate });
+      updateScheduleConfig({ globalIntervals: intervals, ...commonPatch });
       if (!applyToCompleted) showToast('Global default revision loop saved', 'success');
     } else if (revScope === 'subject' && revSubjectId) {
       updateScheduleConfig({
         subjectIntervals: { ...scheduleConfig.subjectIntervals, [revSubjectId]: intervals },
-        horizonMode,
-        horizonCount,
-        horizonCustomDate,
+        ...commonPatch,
       });
       if (!applyToCompleted) showToast('Subject revision loop saved', 'success');
     } else if (revScope === 'topic' && revTopicId) {
       updateScheduleConfig({
         topicIntervals: { ...scheduleConfig.topicIntervals, [revTopicId]: intervals },
-        horizonMode,
-        horizonCount,
-        horizonCustomDate,
+        ...commonPatch,
       });
       if (!applyToCompleted) showToast('Topic revision loop saved', 'success');
     } else {
-      updateScheduleConfig({ horizonMode, horizonCount, horizonCustomDate });
+      updateScheduleConfig(commonPatch);
     }
     if (applyToCompleted) {
       recalculateCompletedTopicsSchedule(nextCfg);
     }
   };
 
+  const simulationRefExamDate = useMemo(() => {
+    if (revScope === 'subject') {
+      return subjectMap.get(revSubjectId)?.examDate || scheduleConfig.examCutoffDate;
+    }
+    if (revScope === 'topic') {
+      const topicObj = topics.find((t) => t.id === revTopicId);
+      return (topicObj ? subjectMap.get(topicObj.subjectId)?.examDate : '') || scheduleConfig.examCutoffDate;
+    }
+    if (revScope === 'bundle') {
+      return subjectMap.get(bundleSubjectId)?.examDate || scheduleConfig.examCutoffDate;
+    }
+    return scheduleConfig.examCutoffDate;
+  }, [revScope, revSubjectId, revTopicId, bundleSubjectId, subjectMap, topics, scheduleConfig.examCutoffDate]);
+
+  const simulationHorizon = useMemo(
+    () =>
+      resolveEffectiveStopHorizon(
+        {
+          ...scheduleConfig,
+          horizonMode,
+          horizonCount,
+          horizonCustomDate,
+          skipOffWeekdaysForRevisions,
+        },
+        simulationRefExamDate
+      ),
+    [scheduleConfig, horizonMode, horizonCount, horizonCustomDate, skipOffWeekdaysForRevisions, simulationRefExamDate]
+  );
+
   const simulationChain = useMemo(() => {
     const intervals = parseIntervals(revIntervalsText);
-    const refExamDate =
-      revScope === 'subject'
-        ? subjectMap.get(revSubjectId)?.examDate || scheduleConfig.examCutoffDate
-        : scheduleConfig.examCutoffDate;
-    return simulateRevisionChain(todayISO, intervals, horizonMode, horizonCount, horizonCustomDate, refExamDate);
-  }, [revIntervalsText, horizonMode, horizonCount, horizonCustomDate, revScope, revSubjectId, subjectMap, scheduleConfig.examCutoffDate, todayISO]);
+    return simulateRevisionChain(
+      todayISO,
+      intervals,
+      horizonMode,
+      horizonCount,
+      horizonCustomDate,
+      simulationRefExamDate,
+      {
+        offWeekdays: scheduleConfig.offWeekdays,
+        skipOffWeekdays: skipOffWeekdaysForRevisions,
+      }
+    );
+  }, [
+    revIntervalsText,
+    horizonMode,
+    horizonCount,
+    horizonCustomDate,
+    simulationRefExamDate,
+    skipOffWeekdaysForRevisions,
+    scheduleConfig.offWeekdays,
+    todayISO,
+  ]);
+  const activeSimulationSteps = useMemo(
+    () => simulationChain.filter((s) => s.withinHorizon),
+    [simulationChain]
+  );
 
   const handleOpenTopicNotes = (topic: SyllabusTopic) => {
     const matched = notes.find((n) => !n.trashed && n.topicId === topic.id);
@@ -972,7 +1165,9 @@ export function SyllabusView() {
           {activeSubject && (() => {
             const subIdx = subjectIndexMap.get(activeSubject.id) ?? 0;
             const theme = getSubjectColorTheme(activeSubject, subIdx);
-            const subTopicCount = topics.filter((t) => t.subjectId === activeSubject.id).length;
+            const subTopics = topics.filter((t) => t.subjectId === activeSubject.id);
+            const subTopicCount = subTopics.length;
+            const unscheduledCount = subTopics.filter((t) => !t.completed && !t.assignedDate).length;
             return (
               <div className={`relative rounded-xl border p-2.5 flex items-center justify-between gap-2 flex-nowrap ${theme.softBgCls} ${theme.borderCls}`}>
                 <div className="flex items-center gap-2 flex-1 min-w-0">
@@ -990,6 +1185,12 @@ export function SyllabusView() {
                     </div>
                     <div className="text-[10px] font-semibold text-slate-500 dark:text-slate-400 whitespace-nowrap truncate">
                       {subTopicCount} topic(s) • Exam: {activeSubject.examDate || 'Not set'}
+                      {unscheduledCount > 0 && (
+                        <span className="text-amber-600 dark:text-amber-400 font-bold">
+                          {' '}
+                          • {unscheduledCount} unscheduled
+                        </span>
+                      )}
                     </div>
                   </div>
                 </div>
@@ -1121,6 +1322,43 @@ export function SyllabusView() {
             </span>
           </div>
 
+          {/* Chapter Search + Priority Filter Row */}
+          <div className="flex items-center gap-2">
+            <div className="relative flex-1 min-w-0">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                data-testid="syllabus-search-input"
+                value={topicSearch}
+                onChange={(e) => setTopicSearch(e.target.value)}
+                placeholder="Search chapter or unit..."
+                className="w-full pl-8 pr-7 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
+              />
+              {topicSearch && (
+                <button
+                  type="button"
+                  aria-label="Clear syllabus search"
+                  onClick={() => setTopicSearch('')}
+                  className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              )}
+            </div>
+            <select
+              aria-label="Filter topics by priority"
+              data-testid="syllabus-priority-filter"
+              value={priorityFilter}
+              onChange={(e) => setPriorityFilter(e.target.value as 'all' | WeightagePriority)}
+              className="px-2 py-1.5 text-xs font-semibold rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shrink-0"
+            >
+              <option value="all">All Cat</option>
+              <option value="A">Cat A</option>
+              <option value="B">Cat B</option>
+              <option value="C">Cat C</option>
+            </select>
+          </div>
+
           {/* Manage Subjects Form Drawer */}
           {showAddSubject && (
             <form
@@ -1179,48 +1417,110 @@ export function SyllabusView() {
                   + Add Subject
                 </button>
               </div>
-              <div className="pt-2 border-t border-slate-200 dark:border-slate-800 space-y-1.5 max-h-44 overflow-y-auto">
+              <div className="pt-2 border-t border-slate-200 dark:border-slate-800 space-y-1.5 max-h-52 overflow-y-auto">
                 {subjects.map((s, idx) => {
                   const theme = getSubjectColorTheme(s, idx);
                   const subCount = topics.filter((t) => t.subjectId === s.id).length;
+                  const isEditingThis = editingSubjectId === s.id;
                   return (
-                    <div key={s.id} className="flex items-center justify-between gap-2 text-xs py-1">
-                      <div className="flex items-center gap-2 min-w-0">
-                        <button
-                          type="button"
-                          onClick={() => cycleSubjectColorTheme(s.id)}
-                          className={`w-3.5 h-3.5 rounded-full shrink-0 ${theme.dotCls} cursor-pointer`}
-                          title="Click to cycle subject color"
-                        />
-                        <span className="font-bold truncate">{s.code} · {s.name}</span>
-                      </div>
-                      <div className="flex items-center gap-1.5 shrink-0">
-                        <input
-                          type="date"
-                          aria-label={`Exam date for ${s.name}`}
-                          value={s.examDate}
-                          onChange={(e) => updateSubject(s.id, { examDate: e.target.value })}
-                          className="px-1.5 py-0.5 rounded border text-[11px]"
-                        />
-                        <button
-                          type="button"
-                          disabled={subCount === 0}
-                          onClick={() => setConfirmDialog({ kind: 'clear-topics', subject: s, count: subCount })}
-                          className="px-1.5 py-0.5 rounded border border-amber-300 text-amber-700 dark:text-amber-300 text-[10px] font-bold disabled:opacity-40 cursor-pointer"
-                          title="Clear all topics in this subject"
-                        >
-                          Clear ({subCount})
-                        </button>
-                        <button
-                          type="button"
-                          aria-label={`Delete subject ${s.name}`}
-                          onClick={() => setConfirmDialog({ kind: 'delete-subject', subject: s, count: subCount })}
-                          className="p-1 text-rose-500 hover:text-rose-700 cursor-pointer"
-                          title="Delete subject"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
+                    <div key={s.id} className="space-y-1.5 py-1 border-b border-slate-100 dark:border-slate-800/60 last:border-b-0">
+                      {isEditingThis ? (
+                        <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                          <input
+                            type="text"
+                            data-testid="edit-subject-code-input"
+                            value={editSubCode}
+                            onChange={(e) => setEditSubCode(e.target.value)}
+                            placeholder="Code"
+                            className="w-20 px-2 py-1 rounded border text-xs font-mono uppercase"
+                          />
+                          <input
+                            type="text"
+                            data-testid="edit-subject-name-input"
+                            value={editSubName}
+                            onChange={(e) => setEditSubName(e.target.value)}
+                            placeholder="Subject Name"
+                            className="flex-1 min-w-[120px] px-2 py-1 rounded border text-xs"
+                          />
+                          <button
+                            type="button"
+                            data-testid="save-subject-edit-btn"
+                            onClick={() => {
+                              const cleanName = editSubName.trim();
+                              if (!cleanName) return;
+                              updateSubject(s.id, {
+                                name: cleanName,
+                                code: editSubCode.trim().toUpperCase() || s.code,
+                              });
+                              setEditingSubjectId(null);
+                              showToast(`Updated subject "${cleanName}"`, 'success');
+                            }}
+                            className="px-2 py-1 rounded bg-indigo-600 text-white text-[11px] font-bold cursor-pointer"
+                          >
+                            Save
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setEditingSubjectId(null)}
+                            className="px-2 py-1 rounded border text-[11px] text-slate-500 cursor-pointer"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      ) : (
+                        <div className="flex items-center justify-between gap-2 text-xs">
+                          <div className="flex items-center gap-2 min-w-0">
+                            <button
+                              type="button"
+                              onClick={() => cycleSubjectColorTheme(s.id)}
+                              className={`w-3.5 h-3.5 rounded-full shrink-0 ${theme.dotCls} cursor-pointer`}
+                              title="Click to cycle subject color"
+                            />
+                            <span className="font-bold truncate">{s.code} · {s.name}</span>
+                          </div>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <input
+                              type="date"
+                              aria-label={`Exam date for ${s.name}`}
+                              value={s.examDate}
+                              onChange={(e) => updateSubject(s.id, { examDate: e.target.value })}
+                              className="px-1.5 py-0.5 rounded border text-[11px]"
+                            />
+                            <button
+                              type="button"
+                              aria-label={`Rename subject ${s.name}`}
+                              data-testid={`edit-subject-btn-${s.id}`}
+                              onClick={() => {
+                                setEditingSubjectId(s.id);
+                                setEditSubName(s.name);
+                                setEditSubCode(s.code);
+                              }}
+                              className="p-1 text-slate-400 hover:text-indigo-600 cursor-pointer"
+                              title="Rename subject or code"
+                            >
+                              <Edit3 className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              disabled={subCount === 0}
+                              onClick={() => setConfirmDialog({ kind: 'clear-topics', subject: s, count: subCount })}
+                              className="px-1.5 py-0.5 rounded border border-amber-300 text-amber-700 dark:text-amber-300 text-[10px] font-bold disabled:opacity-40 cursor-pointer"
+                              title="Clear all topics in this subject"
+                            >
+                              Clear ({subCount})
+                            </button>
+                            <button
+                              type="button"
+                              aria-label={`Delete subject ${s.name}`}
+                              onClick={() => setConfirmDialog({ kind: 'delete-subject', subject: s, count: subCount })}
+                              className="p-1 text-rose-500 hover:text-rose-700 cursor-pointer"
+                              title="Delete subject"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </div>
+                      )}
                     </div>
                   );
                 })}
@@ -1230,6 +1530,35 @@ export function SyllabusView() {
 
           {/* Add Topic Form */}
           {showAddTopic && (
+            subjects.length === 0 ? (
+              <div className="rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50/70 dark:bg-amber-950/30 p-4 space-y-2.5 shadow-sm">
+                <div className="text-xs font-extrabold text-amber-900 dark:text-amber-200">
+                  Create a subject first
+                </div>
+                <p className="text-xs text-amber-800 dark:text-amber-300">
+                  Add at least one subject so your chapters and revision schedules stay neatly organized.
+                </p>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowAddTopic(false);
+                      setShowAddSubject(true);
+                    }}
+                    className="px-3 py-1.5 rounded-lg bg-indigo-600 text-white text-xs font-bold cursor-pointer"
+                  >
+                    + Create Subject First
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowAddTopic(false)}
+                    className="text-xs text-slate-500 cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            ) : (
             <form
               onSubmit={handleCreateTopic}
               className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 space-y-3 shadow-sm"
@@ -1299,6 +1628,7 @@ export function SyllabusView() {
                 </button>
               </div>
             </form>
+            )
           )}
 
           </div>
@@ -1310,17 +1640,38 @@ export function SyllabusView() {
             className="flex-1 min-h-0 max-h-[60vh] lg:max-h-none overflow-y-auto pr-1 space-y-3"
           >
             {filteredTopics.length === 0 ? (
-              <div className="rounded-2xl border border-dashed border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 p-8 text-center space-y-2">
+              <div className="rounded-2xl border border-dashed border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 p-8 text-center space-y-2.5">
                 <div className="text-xs font-semibold text-slate-500">
-                  No syllabus topics match the current filter.
+                  {hasActiveTopicFilters
+                    ? 'No topics match your current search or filter.'
+                    : 'No syllabus topics in this subject yet.'}
                 </div>
-                <button
-                  type="button"
-                  onClick={() => setShowAddTopic(true)}
-                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-indigo-600 text-white text-xs font-bold cursor-pointer"
-                >
-                  <Plus className="w-3.5 h-3.5" /> Add First Topic
-                </button>
+                <div className="flex items-center justify-center gap-2 flex-wrap">
+                  {hasActiveTopicFilters && (
+                    <button
+                      type="button"
+                      data-testid="syllabus-reset-filters-btn"
+                      onClick={() => {
+                        setStatusFilter('all');
+                        setPriorityFilter('all');
+                        setTopicSearch('');
+                      }}
+                      className="px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-semibold hover:border-indigo-400 cursor-pointer"
+                    >
+                      Reset Filters
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (subjects.length === 0) setShowAddSubject(true);
+                      else setShowAddTopic(true);
+                    }}
+                    className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-indigo-600 text-white text-xs font-bold cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" /> {subjects.length === 0 ? 'Add First Subject' : 'Add Topic'}
+                  </button>
+                </div>
               </div>
             ) : (
               filteredTopics.map((topic) => {
@@ -1328,10 +1679,10 @@ export function SyllabusView() {
                 const subIdx = subjectIndexMap.get(topic.subjectId) ?? 0;
                 const theme = getSubjectColorTheme(sub, subIdx);
                 const rule = resolveRevisionRuleForTopic(topic, scheduleConfig);
-                const linkedNoteCount = notes.filter((n) => !n.trashed && n.topicId === topic.id).length;
-                const linkedResCount = resources.filter((r) => r.topicId === topic.id).length;
-                const linkedFcCount = flashcards.filter((f) => f.topicId === topic.id).length;
-                const linkedMcqCount = mcqs.filter((m) => m.topicId === topic.id).length;
+                const linkedNoteCount = linkedNoteCountMap.get(topic.id) || 0;
+                const linkedResCount = linkedResCountMap.get(topic.id) || 0;
+                const linkedFcCount = linkedFcCountMap.get(topic.id) || 0;
+                const linkedMcqCount = linkedMcqCountMap.get(topic.id) || 0;
                 const inBundleSelection = selectedBundleIds.includes(topic.id);
                 const rank = subjectTopicRankMap.get(topic.id) || { index: 0, total: 1 };
                 const completedCycles = (topic.revisionHistory || []).length;
@@ -1466,7 +1817,7 @@ export function SyllabusView() {
                             <span>•</span>
                             <span className="font-semibold text-violet-600 dark:text-violet-400">{rule.ruleLabel}</span>
                             {(() => {
-                              const topicQuest = (canvasWorkspace.customQuests || []).find((q) => q.topicId === topic.id);
+                              const topicQuest = topicQuestMap.get(topic.id);
                               if (!topicQuest) return null;
                               const qs = computeQuestStats(topicQuest);
                               return (
@@ -1494,7 +1845,7 @@ export function SyllabusView() {
                         <button
                           type="button"
                           aria-label={`Delete ${topic.chapter}`}
-                          onClick={() => deleteTopic(topic.id)}
+                          onClick={() => setConfirmDialog({ kind: 'delete-topic', topic })}
                           className="p-1.5 rounded-lg text-slate-400 hover:text-rose-500 hover:bg-white/70 dark:hover:bg-slate-800 cursor-pointer"
                         >
                           <Trash2 className="w-3.5 h-3.5" />
@@ -1559,6 +1910,16 @@ export function SyllabusView() {
                       {/* Manual Date Picker OR Active Revision Cycle Progress */}
                       {!topic.completed ? (
                         <div className="flex items-center gap-1">
+                          {!topic.assignedDate && (
+                            <button
+                              type="button"
+                              onClick={() => updateTopic(topic.id, { assignedDate: todayISO })}
+                              className="px-2 py-0.5 rounded border border-indigo-200 dark:border-indigo-800 bg-indigo-50/70 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300 text-[10px] font-bold hover:border-indigo-400 cursor-pointer"
+                              title="Schedule this chapter for today"
+                            >
+                              Today
+                            </button>
+                          )}
                           <input
                             type="date"
                             aria-label={`Manual study date for ${topic.chapter}`}
@@ -1738,7 +2099,7 @@ export function SyllabusView() {
             <div className="flex items-center gap-1 overflow-x-auto scrollbar-none">
               {(
                 [
-                  { id: 'all', label: `All Subjects (${daysToShow}d)` },
+                  { id: 'all', label: `All (${daysToShow}d)` },
                   { id: 'study', label: 'Study' },
                   { id: 'revision', label: 'Revisions' },
                   { id: 'history', label: 'History' },
@@ -1757,6 +2118,21 @@ export function SyllabusView() {
                   {tab.label}
                 </button>
               ))}
+              {activeSubject && (
+                <button
+                  type="button"
+                  data-testid="timeline-subject-scope-btn"
+                  onClick={() => setTimelineSubjectScope((s) => (s === 'all' ? 'active' : 'all'))}
+                  className={`ml-1 px-2 py-1 rounded-lg border text-[11px] font-bold cursor-pointer whitespace-nowrap ${
+                    timelineSubjectScope === 'active'
+                      ? 'border-indigo-500 bg-indigo-50 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300'
+                      : 'border-slate-200 dark:border-slate-700 text-slate-500 hover:border-indigo-400'
+                  }`}
+                  title="Toggle timeline between all subjects and the currently selected subject"
+                >
+                  {timelineSubjectScope === 'active' ? `Only ${activeSubject.code}` : 'All Subjects'}
+                </button>
+              )}
             </div>
 
             <div className="flex items-center gap-1.5 shrink-0">
@@ -2444,59 +2820,207 @@ export function SyllabusView() {
         </div>
       )}
 
-      {/* Confirmation Dialog for Clear All Topics / Delete Subject */}
-      {confirmDialog && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label="Confirm destructive action"
-          className="fixed inset-0 z-50 bg-slate-950/75 flex items-center justify-center p-4"
-        >
-          <div className="w-full max-w-sm rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 space-y-4 shadow-2xl">
-            <div className="flex items-start gap-3">
-              <span className="w-9 h-9 rounded-xl bg-rose-100 dark:bg-rose-950/60 text-rose-600 flex items-center justify-center shrink-0">
-                <AlertTriangle className="w-5 h-5" />
-              </span>
-              <div>
-                <h3 className="font-display font-bold text-sm">
+      {/* Hardened Confirmation Dialog for Clear All Topics / Delete Subject / Delete Topic */}
+      {confirmDialog && (() => {
+        const requiresCodeCheck =
+          confirmDialog.kind === 'delete-subject' || confirmDialog.kind === 'clear-topics';
+        const expectedCode = requiresCodeCheck
+          ? (confirmDialog.subject.code || confirmDialog.subject.name).trim()
+          : '';
+        const codeMatched =
+          !requiresCodeCheck ||
+          confirmCodeInput.trim().toLowerCase() === expectedCode.toLowerCase();
+
+        const impact =
+          confirmDialog.kind === 'delete-topic'
+            ? {
+                topicsCount: 1,
+                completedCount: confirmDialog.topic.completed ? 1 : 0,
+                revisionsLogged: (confirmDialog.topic.revisionHistory || []).length,
+                linkedNotes: linkedNoteCountMap.get(confirmDialog.topic.id) || 0,
+                linkedResources: linkedResCountMap.get(confirmDialog.topic.id) || 0,
+              }
+            : (() => {
+                const subTopics = topics.filter((t) => t.subjectId === confirmDialog.subject.id);
+                const topicIdSet = new Set(subTopics.map((t) => t.id));
+                return {
+                  topicsCount: subTopics.length,
+                  completedCount: subTopics.filter((t) => t.completed).length,
+                  revisionsLogged: subTopics.reduce(
+                    (sum, t) => sum + (t.revisionHistory || []).length,
+                    0
+                  ),
+                  linkedNotes: notes.filter(
+                    (n) => !n.trashed && (n.subjectId === confirmDialog.subject.id || (n.topicId && topicIdSet.has(n.topicId)))
+                  ).length,
+                  linkedResources: resources.filter(
+                    (r) => r.subjectId === confirmDialog.subject.id || (r.topicId && topicIdSet.has(r.topicId))
+                  ).length,
+                };
+              })();
+
+        return (
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Confirm destructive action"
+            data-testid="syllabus-confirm-dialog"
+            className="fixed inset-0 z-50 bg-slate-950/75 flex items-center justify-center p-4"
+          >
+            <div className="w-full max-w-md rounded-2xl bg-white dark:bg-slate-900 border border-rose-300 dark:border-rose-900/70 p-5 space-y-4 shadow-2xl">
+              <div className="flex items-start gap-3">
+                <span className="w-10 h-10 rounded-xl bg-rose-100 dark:bg-rose-950/60 text-rose-600 flex items-center justify-center shrink-0">
+                  <AlertTriangle className="w-5 h-5" />
+                </span>
+                <div className="min-w-0">
+                  <div className="text-[10px] font-extrabold uppercase tracking-wider text-rose-600 dark:text-rose-400">
+                    Protected Delete Confirmation
+                  </div>
+                  <h3 className="font-display font-bold text-sm mt-0.5 break-words">
+                    {confirmDialog.kind === 'clear-topics'
+                      ? `Clear All Topics in ${confirmDialog.subject.code}?`
+                      : confirmDialog.kind === 'delete-subject'
+                        ? `Delete Subject "${confirmDialog.subject.name}"?`
+                        : `Delete Topic "${confirmDialog.topic.chapter}"?`}
+                  </h3>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                    {confirmDialog.kind === 'clear-topics'
+                      ? `All ${impact.topicsCount} syllabus chapter(s) and their revision schedules under ${confirmDialog.subject.name} will be permanently removed.`
+                      : confirmDialog.kind === 'delete-subject'
+                        ? `Subject "${confirmDialog.subject.name}" (${expectedCode}) and its ${impact.topicsCount} syllabus chapter(s) will be permanently removed.`
+                        : `This removes "${confirmDialog.topic.chapter}" and its scheduled spaced revisions. You will have 10 seconds to Undo after confirming.`}
+                  </p>
+                </div>
+              </div>
+
+              {/* Impact Breakdown */}
+              <div
+                data-testid="syllabus-confirm-impact"
+                className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/50 p-3 grid grid-cols-3 gap-2 text-center"
+              >
+                <div>
+                  <div className="text-[10px] font-bold uppercase text-slate-400">Chapters</div>
+                  <div className="text-sm font-black text-rose-600 dark:text-rose-400 tabular-nums">
+                    {impact.topicsCount}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[10px] font-bold uppercase text-slate-400">Revisions</div>
+                  <div className="text-sm font-black text-amber-600 dark:text-amber-400 tabular-nums">
+                    {impact.revisionsLogged}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[10px] font-bold uppercase text-slate-400">Safe in Vault</div>
+                  <div className="text-sm font-black text-emerald-600 dark:text-emerald-400 tabular-nums">
+                    {impact.linkedNotes + impact.linkedResources}
+                  </div>
+                </div>
+              </div>
+
+              <div className="text-[11px] text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-900/50 rounded-lg px-2.5 py-1.5">
+                Your Notes ({impact.linkedNotes}) and Library Resources ({impact.linkedResources}) stay safe and are never deleted.
+              </div>
+
+              {requiresCodeCheck && (
+                <div className="space-y-1.5">
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-200">
+                    Type <span className="font-mono font-extrabold text-rose-600 dark:text-rose-400">{expectedCode}</span> to confirm:
+                  </label>
+                  <input
+                    type="text"
+                    autoFocus
+                    data-testid="syllabus-confirm-code-input"
+                    value={confirmCodeInput}
+                    onChange={(e) => setConfirmCodeInput(e.target.value)}
+                    placeholder={`Type ${expectedCode}`}
+                    className="w-full px-3 py-2 rounded-lg border text-xs font-mono font-bold uppercase"
+                  />
+                </div>
+              )}
+
+              <div className="flex justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  data-testid="syllabus-confirm-cancel-btn"
+                  onClick={() => setConfirmDialog(null)}
+                  className="px-3.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={!codeMatched}
+                  data-testid="syllabus-confirm-delete-btn"
+                  onClick={() => {
+                    if (!codeMatched) return;
+                    if (confirmDialog.kind === 'clear-topics') {
+                      clearSubjectTopics(confirmDialog.subject.id);
+                    } else if (confirmDialog.kind === 'delete-subject') {
+                      deleteSubject(confirmDialog.subject.id);
+                      if (subjectFilter === confirmDialog.subject.id) {
+                        setSubjectFilter('');
+                      }
+                    } else {
+                      const idx = topics.findIndex((t) => t.id === confirmDialog.topic.id);
+                      const subCode = subjectMap.get(confirmDialog.topic.subjectId)?.code || 'SUB';
+                      const deletedSnapshot = confirmDialog.topic;
+                      deleteTopic(deletedSnapshot.id);
+                      if (undoTimerRef.current !== null) window.clearTimeout(undoTimerRef.current);
+                      setDeletedTopicUndo({ topic: deletedSnapshot, index: idx, subjectCode: subCode });
+                      undoTimerRef.current = window.setTimeout(() => {
+                        setDeletedTopicUndo(null);
+                      }, 10_000);
+                    }
+                    setConfirmDialog(null);
+                  }}
+                  className="px-4 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 disabled:opacity-40 disabled:cursor-not-allowed text-white text-xs font-bold cursor-pointer"
+                >
                   {confirmDialog.kind === 'clear-topics'
-                    ? `Clear All Topics in ${confirmDialog.subject.code}?`
-                    : `Delete Subject "${confirmDialog.subject.name}"?`}
-                </h3>
-                <p className="text-xs text-slate-500 mt-1">
-                  {confirmDialog.kind === 'clear-topics'
-                    ? `This will permanently remove all ${confirmDialog.count} syllabus topic(s) under ${confirmDialog.subject.name}. Notes & resources remain safe in your library.`
-                    : `This will permanently delete "${confirmDialog.subject.name}" and its ${confirmDialog.count} syllabus topic(s).`}
-                </p>
+                    ? 'Confirm Clear Topics'
+                    : confirmDialog.kind === 'delete-subject'
+                      ? 'Confirm Delete Subject'
+                      : 'Confirm Delete Topic'}
+                </button>
               </div>
             </div>
-            <div className="flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setConfirmDialog(null)}
-                className="px-3.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold cursor-pointer"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  if (confirmDialog.kind === 'clear-topics') {
-                    clearSubjectTopics(confirmDialog.subject.id);
-                  } else {
-                    deleteSubject(confirmDialog.subject.id);
-                    if (subjectFilter === confirmDialog.subject.id) {
-                      setSubjectFilter('all');
-                    }
-                  }
-                  setConfirmDialog(null);
-                }}
-                className="px-4 py-1.5 rounded-lg bg-rose-600 text-white text-xs font-bold cursor-pointer"
-              >
-                {confirmDialog.kind === 'clear-topics' ? 'Confirm Clear Topics' : 'Confirm Delete Subject'}
-              </button>
-            </div>
           </div>
+        );
+      })()}
+
+      {/* 10-Second Undo Notification Banner after Confirmed Topic Deletion */}
+      {deletedTopicUndo && (
+        <div
+          role="status"
+          data-testid="topic-delete-undo-banner"
+          className="fixed bottom-16 md:bottom-6 left-1/2 -translate-x-1/2 z-[95] flex items-center gap-3 px-4 py-2.5 rounded-xl bg-slate-900 dark:bg-slate-800 text-white border border-rose-500/50 shadow-2xl text-xs max-w-[92vw]"
+        >
+          <span className="truncate">
+            Deleted <strong className="font-bold">{deletedTopicUndo.subjectCode} · {deletedTopicUndo.topic.chapter}</strong>
+          </span>
+          <button
+            type="button"
+            data-testid="topic-delete-undo-btn"
+            onClick={() => {
+              if (undoTimerRef.current !== null) window.clearTimeout(undoTimerRef.current);
+              restoreTopic(deletedTopicUndo.topic, deletedTopicUndo.index);
+              setDeletedTopicUndo(null);
+            }}
+            className="px-2.5 py-1 rounded-lg bg-indigo-500 hover:bg-indigo-400 text-white font-extrabold text-[11px] cursor-pointer shrink-0"
+          >
+            Undo
+          </button>
+          <button
+            type="button"
+            aria-label="Dismiss undo notice"
+            onClick={() => {
+              if (undoTimerRef.current !== null) window.clearTimeout(undoTimerRef.current);
+              setDeletedTopicUndo(null);
+            }}
+            className="p-0.5 text-slate-400 hover:text-white cursor-pointer shrink-0"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
         </div>
       )}
 
@@ -2591,17 +3115,23 @@ export function SyllabusView() {
         </div>
       )}
 
-      {/* Revision Loop Planner Modal (4 Scopes + 5 Presets + 3 Stop Horizons + Live Simulation) */}
+      {/* Revision Loop Planner Modal (4 Scopes + 5 Presets + 4 Stop Horizons + Live Chained Simulation) */}
       {revisionModalOpen && (
         <div
           role="dialog"
           aria-modal="true"
           aria-label="Revision Loop Scheduler Rules"
+          data-testid="revision-planner-modal"
           className="fixed inset-0 z-50 bg-slate-950/75 flex items-center justify-center p-4"
         >
           <div className="w-full max-w-2xl max-h-[90vh] rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 flex flex-col shadow-2xl overflow-hidden">
             <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
-              <h3 className="font-display font-bold text-base">Spaced Revision Loop Planner</h3>
+              <div>
+                <h3 className="font-display font-bold text-base">Spaced Revision Loop Planner</h3>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  Each interval counts days from the previous revision (not counting the revision day).
+                </p>
+              </div>
               <button type="button" aria-label="Close revision modal" onClick={() => setRevisionModalOpen(false)} className="text-slate-500 cursor-pointer">
                 <X className="w-4 h-4" />
               </button>
@@ -2629,8 +3159,21 @@ export function SyllabusView() {
               </div>
 
               {revScope === 'subject' && (
-                <div>
-                  <label className="block text-xs font-semibold mb-1">Select Subject</label>
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="text-xs font-semibold">Select Subject</label>
+                    {Boolean(scheduleConfig.subjectIntervals[revSubjectId]) ? (
+                      <button
+                        type="button"
+                        onClick={handleResetScopeOverride}
+                        className="text-[11px] font-semibold text-rose-600 dark:text-rose-400 hover:underline cursor-pointer"
+                      >
+                        Reset to Global Default
+                      </button>
+                    ) : (
+                      <span className="text-[11px] text-slate-500">Inheriting Global Default</span>
+                    )}
+                  </div>
                   <select
                     value={revSubjectId}
                     onChange={(e) => {
@@ -2640,15 +3183,30 @@ export function SyllabusView() {
                     className="w-full px-3 py-2 text-xs rounded-lg border"
                   >
                     {subjects.map((s) => (
-                      <option key={s.id} value={s.id}>{s.code} — {s.name}</option>
+                      <option key={s.id} value={s.id}>
+                        {s.code} — {s.name} {s.examDate ? `(Exam: ${s.examDate})` : '(No exam date)'}
+                      </option>
                     ))}
                   </select>
                 </div>
               )}
 
               {revScope === 'topic' && (
-                <div>
-                  <label className="block text-xs font-semibold mb-1">Select Particular Topic</label>
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="text-xs font-semibold">Select Particular Topic</label>
+                    {Boolean(scheduleConfig.topicIntervals[revTopicId]) ? (
+                      <button
+                        type="button"
+                        onClick={handleResetScopeOverride}
+                        className="text-[11px] font-semibold text-rose-600 dark:text-rose-400 hover:underline cursor-pointer"
+                      >
+                        Reset to Inherited Rule
+                      </button>
+                    ) : (
+                      <span className="text-[11px] text-slate-500">Inheriting Subject / Global Rule</span>
+                    )}
+                  </div>
                   <select
                     value={revTopicId}
                     onChange={(e) => {
@@ -2668,6 +3226,22 @@ export function SyllabusView() {
 
               {revScope === 'bundle' && (
                 <div className="space-y-3 p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-950/30">
+                  {editingBundleId && (
+                    <div className="flex items-center justify-between text-[11px] font-semibold text-indigo-600 dark:text-indigo-400">
+                      <span>Editing saved bundle</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditingBundleId(null);
+                          setBundleName('');
+                          setBundleTopicIds([]);
+                        }}
+                        className="underline cursor-pointer"
+                      >
+                        Cancel edit
+                      </button>
+                    </div>
+                  )}
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                     <input
                       type="text"
@@ -2705,14 +3279,31 @@ export function SyllabusView() {
                       ))}
                   </div>
                   {scheduleConfig.bundles.length > 0 && (
-                    <div className="pt-2 border-t border-slate-200 dark:border-slate-800 space-y-1">
+                    <div className="pt-2 border-t border-slate-200 dark:border-slate-800 space-y-1.5">
                       <div className="text-[11px] font-bold text-slate-500">Saved Bundles</div>
                       {scheduleConfig.bundles.map((b) => (
-                        <div key={b.id} className="flex items-center justify-between text-xs">
-                          <span>{b.name} ({b.topicIds.length} topics • [{b.intervals.join(', ')}d])</span>
-                          <button type="button" onClick={() => deleteRevisionBundle(b.id)} className="text-rose-500 text-[11px] cursor-pointer">
-                            Remove
-                          </button>
+                        <div key={b.id} className="flex items-center justify-between gap-2 text-xs">
+                          <span className="truncate">
+                            {b.name} ({b.topicIds.length} topics · [{b.intervals.join(', ')}d])
+                          </span>
+                          <div className="flex items-center gap-2 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingBundleId(b.id);
+                                setBundleName(b.name);
+                                setBundleSubjectId(b.subjectId);
+                                setBundleTopicIds(b.topicIds);
+                                setRevIntervalsText(b.intervals.join(', '));
+                              }}
+                              className="text-indigo-600 dark:text-indigo-400 text-[11px] font-semibold cursor-pointer"
+                            >
+                              Edit
+                            </button>
+                            <button type="button" onClick={() => deleteRevisionBundle(b.id)} className="text-rose-500 text-[11px] cursor-pointer">
+                              Remove
+                            </button>
+                          </div>
                         </div>
                       ))}
                     </div>
@@ -2721,7 +3312,7 @@ export function SyllabusView() {
               )}
 
               <div className="space-y-1.5">
-                <div className="text-xs font-semibold">Quick Spacing Presets</div>
+                <div className="text-xs font-semibold">Quick Spacing Presets (Gap After Previous Revision)</div>
                 <div className="flex flex-wrap gap-1.5">
                   {PRESET_LOOPS.map((p) => (
                     <button
@@ -2730,7 +3321,7 @@ export function SyllabusView() {
                       onClick={() => setRevIntervalsText(p.intervals.join(', '))}
                       className="px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 text-[11px] font-semibold hover:border-indigo-400 cursor-pointer"
                     >
-                      {p.label} [{p.intervals.join(',')}]
+                      {p.label} [{p.intervals.join(', ')}]
                     </button>
                   ))}
                 </div>
@@ -2738,98 +3329,158 @@ export function SyllabusView() {
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs font-semibold mb-1">Revision Intervals (days)</label>
+                  <label className="block text-xs font-semibold mb-1">Revision Gaps (days from previous)</label>
                   <input
                     type="text"
+                    data-testid="revision-intervals-input"
                     value={revIntervalsText}
                     onChange={(e) => setRevIntervalsText(e.target.value)}
-                    placeholder="1, 3, 7, 15, 30"
+                    placeholder="1, 3, 7, 7"
                     className="w-full px-3 py-2 text-xs rounded-lg border font-mono"
                   />
+                  <p className="text-[10px] text-slate-500 dark:text-slate-400 mt-1">
+                    Repeats like <span className="font-mono font-semibold">1, 3, 7, 7</span> are preserved. The last gap keeps repeating until your stop horizon.
+                  </p>
                 </div>
-                <div>
-                  <label className="block text-xs font-semibold mb-1">Max Revisions Per Day (Cap)</label>
-                  <input
-                    type="number"
-                    min={1}
-                    max={25}
-                    value={scheduleConfig.dailyRevisionCap}
-                    onChange={(e) => updateScheduleConfig({ dailyRevisionCap: Math.max(1, Number(e.target.value) || 6) })}
-                    className="w-full px-3 py-2 text-xs rounded-lg border font-mono"
-                  />
+                <div className="space-y-2">
+                  <div>
+                    <label className="block text-xs font-semibold mb-1">Max Revisions Per Day (Cap)</label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={25}
+                      value={scheduleConfig.dailyRevisionCap}
+                      onChange={(e) => updateScheduleConfig({ dailyRevisionCap: Math.max(1, Number(e.target.value) || 6) })}
+                      className="w-full px-3 py-2 text-xs rounded-lg border font-mono"
+                    />
+                  </div>
+                  {scheduleConfig.offWeekdays.length > 0 && (
+                    <label className="inline-flex items-center gap-2 text-[11px] font-semibold text-slate-600 dark:text-slate-300 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={skipOffWeekdaysForRevisions}
+                        onChange={(e) => setSkipOffWeekdaysForRevisions(e.target.checked)}
+                      />
+                      <span>Skip off-weekdays when scheduling revisions</span>
+                    </label>
+                  )}
                 </div>
               </div>
 
-              <div className="space-y-2">
+              <div className="space-y-2.5">
                 <div className="text-xs font-semibold">Revision Loop Stop Horizon</div>
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setHorizonMode('exam_date')}
-                    className={`px-3 py-2 rounded-lg border text-xs font-bold cursor-pointer ${
-                      horizonMode === 'exam_date' ? 'bg-emerald-600 text-white border-emerald-600' : 'border-slate-200 dark:border-slate-700'
-                    }`}
-                  >
-                    Till Exam Date
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setHorizonMode('max_count')}
-                    className={`px-3 py-2 rounded-lg border text-xs font-bold cursor-pointer ${
-                      horizonMode === 'max_count' ? 'bg-emerald-600 text-white border-emerald-600' : 'border-slate-200 dark:border-slate-700'
-                    }`}
-                  >
-                    Custom # Cycles
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setHorizonMode('custom_date')}
-                    className={`px-3 py-2 rounded-lg border text-xs font-bold cursor-pointer ${
-                      horizonMode === 'custom_date' ? 'bg-emerald-600 text-white border-emerald-600' : 'border-slate-200 dark:border-slate-700'
-                    }`}
-                  >
-                    Till Custom Date
-                  </button>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                  {([
+                    { id: 'exam_date', label: 'Till Exam Date', desc: 'Repeat last gap till exam' },
+                    { id: 'custom_date', label: 'Till Custom Date', desc: 'Repeat last gap till date' },
+                    { id: 'max_count', label: 'Custom # Cycles', desc: 'Exact cycle count' },
+                    { id: 'exact_list', label: 'Exact List Only', desc: 'Run listed gaps once' },
+                  ] as const).map((h) => (
+                    <button
+                      key={h.id}
+                      type="button"
+                      data-testid={`horizon-btn-${h.id}`}
+                      onClick={() => setHorizonMode(h.id)}
+                      className={`px-2.5 py-2 rounded-lg border text-left cursor-pointer transition-colors ${
+                        horizonMode === h.id
+                          ? 'bg-emerald-600 text-white border-emerald-600'
+                          : 'border-slate-200 dark:border-slate-700 hover:border-emerald-400'
+                      }`}
+                    >
+                      <div className="text-xs font-bold leading-tight">{h.label}</div>
+                      <div className={`text-[10px] mt-0.5 ${horizonMode === h.id ? 'text-emerald-100' : 'text-slate-500'}`}>
+                        {h.desc}
+                      </div>
+                    </button>
+                  ))}
                 </div>
 
                 {horizonMode === 'max_count' && (
-                  <input
-                    type="number"
-                    min={1}
-                    max={12}
-                    value={horizonCount}
-                    onChange={(e) => setHorizonCount(Math.max(1, Number(e.target.value) || 5))}
-                    className="w-40 px-3 py-1.5 text-xs rounded-lg border font-mono"
-                  />
+                  <div className="flex items-center gap-2.5">
+                    <label className="text-xs font-semibold text-slate-600 dark:text-slate-300">Total revision cycles:</label>
+                    <input
+                      type="number"
+                      data-testid="horizon-count-input"
+                      min={1}
+                      max={60}
+                      value={horizonCount}
+                      onChange={(e) => setHorizonCount(Math.max(1, Math.min(60, Number(e.target.value) || 5)))}
+                      className="w-28 px-3 py-1.5 text-xs rounded-lg border font-mono"
+                    />
+                  </div>
                 )}
+
                 {horizonMode === 'custom_date' && (
-                  <input
-                    type="date"
-                    value={horizonCustomDate}
-                    onChange={(e) => setHorizonCustomDate(e.target.value)}
-                    className="w-48 px-3 py-1.5 text-xs rounded-lg border font-mono"
-                  />
+                  <div className="flex items-center gap-2.5">
+                    <label className="text-xs font-semibold text-slate-600 dark:text-slate-300">Stop on or before:</label>
+                    <input
+                      type="date"
+                      data-testid="horizon-custom-date-input"
+                      value={horizonCustomDate}
+                      onChange={(e) => setHorizonCustomDate(e.target.value)}
+                      className="w-48 px-3 py-1.5 text-xs rounded-lg border font-mono"
+                    />
+                  </div>
+                )}
+
+                {horizonMode === 'exam_date' && !simulationRefExamDate && (
+                  <div className="px-3 py-2 rounded-lg border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 text-[11px] font-semibold text-amber-800 dark:text-amber-300">
+                    No exam date is set for this scope yet — set a Subject Exam Date or Global Exam Cutoff Date in Target Dates so revisions can repeat up to exam day.
+                  </div>
+                )}
+
+                {horizonMode === 'custom_date' && !horizonCustomDate && (
+                  <div className="px-3 py-2 rounded-lg border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 text-[11px] font-semibold text-amber-800 dark:text-amber-300">
+                    Choose a custom end date above so the revision loop knows when to stop.
+                  </div>
                 )}
               </div>
 
-              <div className="p-3.5 rounded-xl border border-indigo-200 dark:border-indigo-800 bg-indigo-50/50 dark:bg-indigo-950/30 space-y-2">
-                <div className="text-[11px] font-extrabold uppercase tracking-wider text-indigo-600 dark:text-indigo-400">
-                  Live Loop Simulation (if studied today {todayISO})
+              <div
+                data-testid="revision-simulation-chain"
+                className="p-3.5 rounded-xl border border-indigo-200 dark:border-indigo-800 bg-indigo-50/50 dark:bg-indigo-950/30 space-y-2"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="text-[11px] font-extrabold uppercase tracking-wider text-indigo-600 dark:text-indigo-400">
+                    Live Chained Schedule (if completed today {todayISO})
+                  </div>
+                  <div className="text-[11px] font-semibold text-slate-600 dark:text-slate-300 tabular-nums">
+                    {activeSimulationSteps.length} revision{activeSimulationSteps.length === 1 ? '' : 's'}
+                    {simulationHorizon.cutoffDateISO ? ` · till ${simulationHorizon.cutoffDateISO}` : ''}
+                    {horizonMode === 'exact_list' ? ' · exact list only' : ''}
+                  </div>
                 </div>
-                <div className="flex flex-wrap gap-1.5">
-                  {simulationChain.map((step) => (
-                    <span
-                      key={step.cycle}
-                      className={`px-2 py-1 rounded-lg text-[11px] font-mono font-bold ${
-                        step.withinHorizon
-                          ? 'bg-white dark:bg-slate-900 border border-indigo-200 dark:border-indigo-700 text-indigo-700 dark:text-indigo-300'
-                          : 'bg-slate-200 dark:bg-slate-800 text-slate-400 line-through'
-                      }`}
-                    >
-                      R{step.cycle} (+{step.offsetDays}d): {step.dateISO}
-                    </span>
-                  ))}
-                </div>
+                {activeSimulationSteps.length === 0 ? (
+                  <div className="text-xs text-slate-500">
+                    No revisions fit before the selected stop date ({simulationHorizon.cutoffDateISO || 'not set'}). Pick a later target date or switch stop horizon mode.
+                  </div>
+                ) : (
+                  <div className="flex flex-wrap gap-1.5">
+                    {simulationChain.slice(0, 18).map((step) => (
+                      <span
+                        key={step.cycle}
+                        data-testid={`sim-step-${step.cycle}`}
+                        className={`px-2 py-1 rounded-lg text-[11px] font-mono font-bold tabular-nums ${
+                          step.withinHorizon
+                            ? 'bg-white dark:bg-slate-900 border border-indigo-200 dark:border-indigo-700 text-indigo-700 dark:text-indigo-300'
+                            : 'bg-slate-200/80 dark:bg-slate-800 text-slate-400 line-through'
+                        }`}
+                        title={
+                          step.withinHorizon
+                            ? `Cycle ${step.cycle}: +${step.gapDays}d after previous (${step.offsetDays}d from study)`
+                            : `Stopped — past horizon ${simulationHorizon.cutoffDateISO || ''}`
+                        }
+                      >
+                        R{step.cycle} (+{step.gapDays}d) · {step.dateISO}
+                      </span>
+                    ))}
+                    {activeSimulationSteps.length > 18 && (
+                      <span className="px-2 py-1 rounded-lg text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                        +{activeSimulationSteps.length - 18} more till {activeSimulationSteps[activeSimulationSteps.length - 1]?.dateISO}
+                      </span>
+                    )}
+                  </div>
+                )}
               </div>
             </div>
 
@@ -2839,13 +3490,19 @@ export function SyllabusView() {
               </button>
               <button
                 type="button"
+                data-testid="revision-save-apply-btn"
                 onClick={() => handleSaveRevisionRule(true)}
                 className="px-4 py-2 rounded-lg border border-emerald-500 text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/40 text-xs font-bold cursor-pointer hover:bg-emerald-100 dark:hover:bg-emerald-900/40"
                 title="Save rule and recalculate upcoming spaced revisions for already-completed topics"
               >
                 Save & Apply to Completed
               </button>
-              <button type="button" onClick={() => handleSaveRevisionRule(false)} className="px-4 py-2 rounded-lg bg-indigo-600 text-white text-xs font-bold cursor-pointer">
+              <button
+                type="button"
+                data-testid="revision-save-btn"
+                onClick={() => handleSaveRevisionRule(false)}
+                className="px-4 py-2 rounded-lg bg-indigo-600 text-white text-xs font-bold cursor-pointer"
+              >
                 Save Revision Rule
               </button>
             </div>

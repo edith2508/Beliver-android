@@ -1,4 +1,13 @@
-import { addDaysISO, diffDaysISO, formatLocalDateISO, getWeekdayUTC, resolveRevisionRuleForTopic } from './scheduler';
+import {
+  addDaysISO,
+  buildChainedRevisionSteps,
+  diffDaysISO,
+  formatLocalDateISO,
+  getWeekdayUTC,
+  normalizeRevisionIntervals,
+  resolveEffectiveStopHorizon,
+  resolveRevisionRuleForTopic,
+} from './scheduler';
 import type {
   DailyTimeBudget,
   FlashcardDeck,
@@ -299,6 +308,9 @@ export function buildSyllabusMonthMatrix(
 
 export interface RevisionSimulationStep {
   cycle: number;
+  /** Gap days AFTER the previous revision date (or completion date for R1) */
+  gapDays: number;
+  /** Cumulative days from initial completion date */
   offsetDays: number;
   dateISO: string;
   withinHorizon: boolean;
@@ -310,65 +322,48 @@ export function simulateRevisionChain(
   horizonMode: RevisionHorizonMode,
   horizonCount: number,
   horizonCustomDate: string,
-  examDateISO: string
+  examDateISO: string,
+  options?: {
+    offWeekdays?: number[];
+    skipOffWeekdays?: boolean;
+  }
 ): RevisionSimulationStep[] {
-  const cleanIntervals = Array.from(new Set(intervals.filter((n) => Number.isFinite(n) && n > 0))).sort(
-    (a, b) => a - b
+  const seed = normalizeRevisionIntervals(intervals);
+  const horizon = resolveEffectiveStopHorizon(
+    {
+      globalIntervals: seed,
+      subjectIntervals: {},
+      bundles: [],
+      topicIntervals: {},
+      dailyRevisionCap: 99,
+      dailyStudyHours: 6,
+      offWeekdays: options?.offWeekdays || [],
+      examCutoffDate: examDateISO || '',
+      horizonMode,
+      horizonCount,
+      horizonCustomDate,
+      skipOffWeekdaysForRevisions: Boolean(options?.skipOffWeekdays),
+    },
+    examDateISO || undefined
   );
-  const seed = cleanIntervals.length > 0 ? cleanIntervals : [1, 3, 7, 15];
-  const cutoff =
-    horizonMode === 'exam_date'
-      ? examDateISO || addDaysISO(startDateISO, 90)
-      : horizonMode === 'custom_date'
-        ? horizonCustomDate || addDaysISO(startDateISO, 60)
-        : '';
 
-  const steps: RevisionSimulationStep[] = [];
-  const limit = horizonMode === 'max_count' ? Math.max(1, horizonCount || seed.length) : seed.length;
+  const steps = buildChainedRevisionSteps({
+    anchorDateISO: startDateISO,
+    intervals: seed,
+    horizon,
+    offWeekdays: options?.offWeekdays,
+    skipOffWeekdays: Boolean(options?.skipOffWeekdays),
+    includeFirstOutOfHorizonStep: true,
+    maxCyclesCap: 60,
+  });
 
-  let lastOffset = 0;
-  let stepGap = seed.length >= 2 ? Math.max(7, seed[seed.length - 1] - seed[seed.length - 2]) : Math.max(7, seed[0]);
-  for (let i = 0; i < limit; i += 1) {
-    let offsetDays: number;
-    if (i < seed.length) {
-      offsetDays = seed[i];
-    } else {
-      stepGap = Math.min(45, Math.max(7, Math.round(stepGap * 1.35)));
-      offsetDays = lastOffset + stepGap;
-    }
-    lastOffset = offsetDays;
-    const dateISO = addDaysISO(startDateISO, offsetDays);
-    const withinHorizon = cutoff ? dateISO <= cutoff : true;
-    steps.push({
-      cycle: i + 1,
-      offsetDays,
-      dateISO,
-      withinHorizon,
-    });
-  }
-
-  // For exam_date / custom_date horizons that extend past the last interval, project spaced maintenance cycles up to cutoff
-  if (horizonMode !== 'max_count' && cutoff) {
-    let curDate = steps[steps.length - 1]?.dateISO || startDateISO;
-    let safety = 0;
-    while (curDate < cutoff && safety < 8) {
-      stepGap = Math.min(45, Math.max(10, Math.round(stepGap * 1.35)));
-      const nextOffset = lastOffset + stepGap;
-      const nextDate = addDaysISO(startDateISO, nextOffset);
-      if (nextDate > cutoff) break;
-      lastOffset = nextOffset;
-      curDate = nextDate;
-      steps.push({
-        cycle: steps.length + 1,
-        offsetDays: nextOffset,
-        dateISO: nextDate,
-        withinHorizon: true,
-      });
-      safety += 1;
-    }
-  }
-
-  return steps;
+  return steps.map((s) => ({
+    cycle: s.cycle,
+    gapDays: s.gapDays,
+    offsetDays: s.cumulativeDays,
+    dateISO: s.dateISO,
+    withinHorizon: s.withinHorizon,
+  }));
 }
 
 export function getResourceCountsSummary(

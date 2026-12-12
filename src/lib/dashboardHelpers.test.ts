@@ -130,11 +130,41 @@ test('buildSyllabusMonthMatrix produces 42 cells with revision and study counts'
   assert.equal(nov24?.revisionCount, 1);
 });
 
-test('simulateRevisionChain respects exam_date and max_count stop horizons', () => {
-  const byExam = simulateRevisionChain('2026-11-24', [1, 3, 7, 30], 'exam_date', 4, '', '2026-12-05');
-  assert.equal(byExam.filter((s) => s.withinHorizon).length, 3); // 1, 3, 7 within Dec 5; 30 is outside
-  const byCount = simulateRevisionChain('2026-11-24', [1, 3, 7], 'max_count', 5, '', '');
+test('simulateRevisionChain uses exact chained gap math across all 4 stop horizons', () => {
+  // User's canonical example: 2026-12-12 + [1, 3, 7, 7] till exam 2027-01-31 -> 8 active revisions + 1 crossed-out boundary step
+  const canonical = simulateRevisionChain('2026-12-12', [1, 3, 7, 7], 'exam_date', 5, '', '2027-01-31');
+  const activeCanonical = canonical.filter((s) => s.withinHorizon);
+  assert.deepEqual(
+    activeCanonical.map((s) => s.dateISO),
+    [
+      '2026-12-13',
+      '2026-12-16',
+      '2026-12-23',
+      '2026-12-30',
+      '2027-01-06',
+      '2027-01-13',
+      '2027-01-20',
+      '2027-01-27',
+    ]
+  );
+  assert.deepEqual(
+    activeCanonical.slice(0, 4).map((s) => s.gapDays),
+    [1, 3, 7, 7]
+  );
+  const boundaryStep = canonical.find((s) => !s.withinHorizon);
+  assert.equal(boundaryStep?.dateISO, '2027-02-03');
+
+  // max_count produces exact cycle count even if examDate is empty or shorter
+  const byCount = simulateRevisionChain('2026-11-24', [1, 3, 7], 'max_count', 5, '', '2026-11-30');
   assert.equal(byCount.length, 5);
+  assert.deepEqual(
+    byCount.map((s) => s.dateISO),
+    ['2026-11-25', '2026-11-28', '2026-12-05', '2026-12-12', '2026-12-19']
+  );
+
+  // exact_list runs listed intervals once and stops
+  const byExact = simulateRevisionChain('2026-12-12', [1, 3, 7, 7], 'exact_list', 10, '', '2027-06-01');
+  assert.equal(byExact.length, 4);
 });
 
 test('computeSyllabusTelemetry excludes offWeekdays from availableStudyDays and computeReadinessScore starts at zero with untouched data', () => {

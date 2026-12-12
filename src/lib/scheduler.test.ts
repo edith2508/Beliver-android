@@ -6,7 +6,10 @@ import {
   completeTopicStudy,
   computeNextFlashcardReview,
   logTopicRevisionWithConfidence,
+  parseRevisionIntervalsText,
+  pruneOrphanedScheduleConfig,
   rebalanceOverdueTopics,
+  recalculateCompletedTopicsSchedulePure,
   reorderTopicsByDrop,
   reorderTopicsWithinSubject,
   resolveRevisionRuleForTopic,
@@ -66,22 +69,122 @@ test('revision rule precedence resolves topic > bundle > subject > global', () =
   assert.deepEqual(resolveRevisionRuleForTopic(makeTopic({ id: 't9', subjectId: 'sub1' }), baseConfig).source, 'global');
 });
 
-test('scheduleRevisionsWithCap pushes overflow & colliding dates without dropping cycles', () => {
+test('parseRevisionIntervalsText preserves repeating gaps and custom order', () => {
+  assert.deepEqual(parseRevisionIntervalsText('1, 3, 7, 7'), [1, 3, 7, 7]);
+  assert.deepEqual(parseRevisionIntervalsText('1 3 7 7 14'), [1, 3, 7, 7, 14]);
+  assert.deepEqual(parseRevisionIntervalsText('5, 2, 5'), [5, 2, 5]);
+});
+
+test('chained gap-from-previous-revision matches exact exam horizon example (12 Dec + [1,3,7,7] till 31 Jan 2027)', () => {
+  const cfg: RevisionScheduleConfig = {
+    ...baseConfig,
+    globalIntervals: [1, 3, 7, 7],
+    dailyRevisionCap: 6,
+    examCutoffDate: '2027-01-31',
+    horizonMode: 'exam_date',
+  };
+  const topic = makeTopic({ id: 't-canonical', subjectId: 'sub-custom' });
+  const done = completeTopicStudy(topic, '2026-12-12', [topic], cfg, '2027-01-31');
+  assert.deepEqual(done.revisionDates, [
+    '2026-12-13', // +1d from Dec 12
+    '2026-12-16', // +3d from Dec 13
+    '2026-12-23', // +7d from Dec 16
+    '2026-12-30', // +7d from Dec 23
+    '2027-01-06', // +7d from Dec 30
+    '2027-01-13', // +7d from Jan 06
+    '2027-01-20', // +7d from Jan 13
+    '2027-01-27', // +7d from Jan 20 (next +7d = Feb 03 > Jan 31 -> stops)
+  ]);
+});
+
+test('all 4 stop horizons (exam_date, custom_date, max_count, exact_list) behave accurately', () => {
+  const topic = makeTopic({ id: 't-h', subjectId: 'sub-h' });
+
+  // 1. custom_date repeats last gap till custom date
+  const byCustomDate = completeTopicStudy(
+    topic,
+    '2026-12-12',
+    [topic],
+    {
+      ...baseConfig,
+      globalIntervals: [1, 3, 7],
+      horizonMode: 'custom_date',
+      horizonCustomDate: '2027-01-01',
+      examCutoffDate: '2026-12-20', // must NOT override custom_date
+    }
+  );
+  assert.deepEqual(byCustomDate.revisionDates, [
+    '2026-12-13',
+    '2026-12-16',
+    '2026-12-23',
+    '2026-12-30',
+  ]);
+
+  // 2. max_count produces exact cycle count without being silently clipped by examCutoffDate
+  const byMaxCount = completeTopicStudy(
+    topic,
+    '2026-12-12',
+    [topic],
+    {
+      ...baseConfig,
+      globalIntervals: [1, 3, 7],
+      horizonMode: 'max_count',
+      horizonCount: 6,
+      examCutoffDate: '2026-12-20', // must NOT silently chop max_count
+    }
+  );
+  assert.equal(byMaxCount.revisionDates.length, 6);
+  assert.deepEqual(byMaxCount.revisionDates, [
+    '2026-12-13',
+    '2026-12-16',
+    '2026-12-23',
+    '2026-12-30',
+    '2027-01-06',
+    '2027-01-13',
+  ]);
+
+  // 3. exact_list runs ONLY the listed custom gaps once and stops
+  const byExactList = completeTopicStudy(
+    topic,
+    '2026-12-12',
+    [topic],
+    {
+      ...baseConfig,
+      globalIntervals: [1, 3, 7, 7],
+      horizonMode: 'exact_list',
+      examCutoffDate: '2027-06-01',
+    }
+  );
+  assert.deepEqual(byExactList.revisionDates, [
+    '2026-12-13',
+    '2026-12-16',
+    '2026-12-23',
+    '2026-12-30',
+  ]);
+});
+
+test('scheduleRevisionsWithCap chains from cap-shifted previous date without dropping cycles', () => {
   const existingCounts = { '2026-11-25': 2 }; // cap = 2 already reached
   const dates = scheduleRevisionsWithCap('2026-11-24', [1, 3], existingCounts, 2);
   assert.equal(dates[0], '2026-11-26'); // shifted 1 day past capped Nov 25
-  assert.equal(dates[1], '2026-11-27');
+  assert.equal(dates[1], '2026-11-29'); // +3d chained from actual R1 (Nov 26)
 
   const collision = scheduleRevisionsWithCap('2026-11-24', [1, 2], { '2026-11-25': 2 }, 2);
   assert.equal(collision.length, 2);
-  assert.deepEqual(collision, ['2026-11-26', '2026-11-27']);
+  assert.deepEqual(collision, ['2026-11-26', '2026-11-28']);
 });
 
-test('completeTopicStudy generates revision dates using resolved rule and max_count horizon', () => {
-  const t2 = makeTopic({ id: 't2', subjectId: 'sub1' });
-  const done = completeTopicStudy(t2, '2026-11-24', [t2], baseConfig);
+test('completeTopicStudy generates chained revision dates using resolved rule and max_count horizon', () => {
+  const t2 = makeTopic({ id: 't2', subjectId: 'sub1' }); // bundle [1, 2, 4, 8]
+  const done = completeTopicStudy(
+    t2,
+    '2026-11-24',
+    [t2],
+    { ...baseConfig, horizonMode: 'exact_list' }
+  );
   assert.equal(done.completed, true);
-  assert.deepEqual(done.revisionDates, ['2026-11-25', '2026-11-26', '2026-11-28', '2026-12-02']);
+  // Chained from Nov 24: +1 -> Nov 25, +2 -> Nov 27, +4 -> Dec 01, +8 -> Dec 09
+  assert.deepEqual(done.revisionDates, ['2026-11-25', '2026-11-27', '2026-12-01', '2026-12-09']);
 
   const doneExtended = completeTopicStudy(
     t2,
@@ -107,13 +210,54 @@ test('confidence adaptive revision pulls closer on struggled, stretches cleanly 
     '2026-12-05',
     'good',
     [endCycleTopic],
-    { ...baseConfig, examCutoffDate: '2027-02-01' }
+    { ...baseConfig, examCutoffDate: '2027-02-01', horizonMode: 'exam_date' }
   );
-  assert.ok(loopContinued.revisionDates.length >= 1);
+  assert.ok(loopContinued.revisionDates.length >= 3);
   assert.ok(loopContinued.revisionDates[0] > '2026-12-05');
 });
 
-test('rebalanceOverdueTopics shifts overdue study & revision dates to available study days >= today', () => {
+test('recalculateCompletedTopicsSchedulePure preserves history anchor and retains overdue reminder', () => {
+  const revisedTopic = makeTopic({
+    id: 't-hist',
+    subjectId: 'sub1',
+    completed: true,
+    completionDate: '2026-12-01',
+    revisionLevel: 1,
+    revisionHistory: [{ date: '2026-12-10', confidence: 'good', cycleIndex: 1 }],
+    revisionDates: ['2026-12-15'],
+  });
+  const unrevisedPastTopic = makeTopic({
+    id: 't-past',
+    subjectId: 'sub1',
+    completed: true,
+    completionDate: '2026-12-05',
+    revisionLevel: 0,
+    revisionHistory: [],
+    revisionDates: ['2026-12-06'],
+  });
+  const cfg: RevisionScheduleConfig = {
+    ...baseConfig,
+    globalIntervals: [1, 3, 7, 7],
+    dailyRevisionCap: 6,
+    horizonMode: 'exam_date',
+    examCutoffDate: '2027-01-15',
+  };
+  const { nextTopics, touchedCount } = recalculateCompletedTopicsSchedulePure(
+    [revisedTopic, unrevisedPastTopic],
+    [{ id: 'sub1', name: 'Acc', code: 'ACC', examDate: '2027-01-15' }],
+    cfg,
+    '2026-12-12'
+  );
+  assert.equal(touchedCount, 2);
+  // revisedTopic anchors from 2026-12-10 at startCycleIndex=1 (+3d = 2026-12-13, +7d = 2026-12-20, ...)
+  assert.equal(nextTopics[0].revisionDates[0], '2026-12-13');
+  assert.equal(nextTopics[0].revisionDates[1], '2026-12-20');
+  // unrevisedPastTopic retains 1 earliest overdue reminder (2026-12-06) + upcoming future dates
+  assert.equal(nextTopics[1].revisionDates[0], '2026-12-06');
+  assert.ok(nextTopics[1].revisionDates.some((d) => d >= '2026-12-12'));
+});
+
+test('rebalanceOverdueTopics shifts overdue study & revision dates cleanly and never drops exam-eve revisions', () => {
   const topics: SyllabusTopic[] = [
     makeTopic({ id: 't1', assignedDate: '2026-11-20', completed: false, hours: 3 }),
     makeTopic({ id: 't2', completed: true, revisionDates: ['2026-11-21', '2026-12-01'] }),
@@ -122,6 +266,20 @@ test('rebalanceOverdueTopics shifts overdue study & revision dates to available 
   const rebalanced = rebalanceOverdueTopics(topics, subjects, baseConfig, '2026-11-29');
   assert.equal(rebalanced[0].assignedDate, '2026-11-30');
   assert.ok(rebalanced[1].revisionDates.every((d) => d >= '2026-11-29'));
+
+  // Even if daily cap is saturated right up to exam date, overdue revision clamps onto exam date rather than vanishing
+  const tightSubjects: Subject[] = [{ id: 'sub1', name: 'Acc', code: 'ACC', examDate: '2026-11-30' }];
+  const tightTopics: SyllabusTopic[] = [
+    makeTopic({ id: 'busy1', completed: true, revisionDates: ['2026-11-29', '2026-11-30'] }),
+    makeTopic({ id: 'overdue1', completed: true, revisionDates: ['2026-11-20'] }),
+  ];
+  const tightRebalanced = rebalanceOverdueTopics(
+    tightTopics,
+    tightSubjects,
+    { ...baseConfig, dailyRevisionCap: 1 },
+    '2026-11-29'
+  );
+  assert.deepEqual(tightRebalanced[1].revisionDates, ['2026-11-30']);
 });
 
 test('buildExtendedRevisionCalendarTimeline produces full 30-day & +20-day horizons with separated overdue items', () => {
@@ -189,14 +347,14 @@ test('buildDailyBrief aggregates due counts and exam countdown accurately', () =
   assert.equal(brief.nearestExamDays, 26); // Nov 24 to Dec 20
 });
 
-test('snoozeTopicNextRevision shifts first revision date forward without losing later dates', () => {
+test('snoozeTopicNextRevision shifts first revision date forward and preserves gaps for following cycles', () => {
   const topic = makeTopic({
     id: 't-snz',
     completed: true,
-    revisionDates: ['2026-11-24', '2026-11-28'],
+    revisionDates: ['2026-11-24', '2026-11-28', '2026-12-05'], // gaps: +4d, +7d
   });
-  const snoozed = snoozeTopicNextRevision(topic, 1, '2026-12-30');
-  assert.deepEqual(snoozed.revisionDates, ['2026-11-25', '2026-11-28']);
+  const snoozed = snoozeTopicNextRevision(topic, 2, '2026-12-30');
+  assert.deepEqual(snoozed.revisionDates, ['2026-11-26', '2026-11-30', '2026-12-07']);
 });
 
 test('reorderTopicsWithinSubject moves topics cleanly by numeric position within their subject slots only', () => {
@@ -242,3 +400,22 @@ test('urlHelpers safely rejects javascript URLs and converts YouTube & Drive URL
   assert.equal(drive?.kind, 'drive');
   assert.equal(drive?.embedUrl, 'https://drive.google.com/file/d/1AbCdEfGh/preview');
 });
+
+test('pruneOrphanedScheduleConfig removes deleted subject/topic overrides and empty bundles', () => {
+  const dirty: RevisionScheduleConfig = {
+    ...baseConfig,
+    subjectIntervals: { sub1: [1, 2, 4], subDeleted: [1, 5, 10] },
+    topicIntervals: { tKeep: [1, 3, 7], tDeleted: [2, 6] },
+    bundles: [
+      { id: 'b1', name: 'Mixed Bundle', subjectId: 'sub1', topicIds: ['tKeep', 'tDeleted'], intervals: [1, 2, 5] },
+      { id: 'b2', name: 'Dead Bundle', subjectId: 'subDeleted', topicIds: ['tDeleted'], intervals: [1, 4] },
+    ],
+  };
+
+  const pruned = pruneOrphanedScheduleConfig(dirty, new Set(['sub1']), new Set(['tKeep']));
+  assert.deepEqual(Object.keys(pruned.subjectIntervals), ['sub1']);
+  assert.deepEqual(Object.keys(pruned.topicIntervals), ['tKeep']);
+  assert.equal(pruned.bundles.length, 1);
+  assert.deepEqual(pruned.bundles[0].topicIds, ['tKeep']);
+});
+

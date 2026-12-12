@@ -444,6 +444,17 @@ const PdfSinglePageSurface = React.memo(function PdfSinglePageSurface({
     };
   }, [pdfDoc, pageNumber, zoom, onPageIntrinsicDims]);
 
+  // Free GPU texture memory immediately when this PDF page unmounts (e.g., scroll away, close, or sleep)
+  useEffect(() => {
+    return () => {
+      const c = canvasRef.current;
+      if (c) {
+        c.width = 0;
+        c.height = 0;
+      }
+    };
+  }, []);
+
   const toPctCoords = (e: React.PointerEvent<HTMLDivElement>) => {
     const rect = overlayRef.current!.getBoundingClientRect();
     return {
@@ -813,10 +824,15 @@ export function CanvasDocPane({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [resource?.id, resource?.kind, resource?.dataUrl]);
 
-  // Extract per-page text gently when PDF is ready (powers 5-Voice Read Aloud across pages)
+  // Lazy on-demand PDF text extraction: ONLY runs when Read Aloud, Text View, or Search is opened
+  // (avoids burning CPU/battery parsing 60 PDF pages eagerly when user is simply reading)
+  const needsPdfTextExtraction = ttsBarOpen || viewTab === 'text' || textQuery.trim().length > 0;
   useEffect(() => {
     if (!pdfDoc) {
       setPdfTextPages([]);
+      return;
+    }
+    if (!needsPdfTextExtraction || pdfTextPages.length > 0) {
       return;
     }
     let cancelled = false;
@@ -846,7 +862,7 @@ export function CanvasDocPane({
     return () => {
       cancelled = true;
     };
-  }, [pdfDoc]);
+  }, [pdfDoc, needsPdfTextExtraction, pdfTextPages.length]);
 
   const ttsPlainTextPages = useMemo(() => {
     if (!resource) return [];

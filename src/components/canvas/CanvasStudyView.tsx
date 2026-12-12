@@ -20,6 +20,7 @@ import {
   Layers,
   Link2,
   ListChecks,
+  Lock,
   Maximize,
   Maximize2,
   Minimize,
@@ -34,6 +35,7 @@ import {
   Settings,
   Sparkles,
   Trash2,
+  Unlock,
   X,
   Youtube,
 } from 'lucide-react';
@@ -271,6 +273,7 @@ export function CanvasStudyView() {
     hideCanvasTabToIdle,
     closeOtherCanvasTabs,
     togglePinCanvasTab,
+    toggleCanvasTabLock,
     reorderCanvasTab,
     reopenLastClosedCanvasTab,
     closedCanvasTabsCount,
@@ -863,12 +866,18 @@ export function CanvasStudyView() {
     if (dx > 8 || dy > 8) clearTabLongPress();
   };
 
+  const lockedTabIdSet = useMemo(
+    () => new Set(canvasWorkspace.lockedTabIds || []),
+    [canvasWorkspace.lockedTabIds]
+  );
+
   const contextTab = tabMenu ? tabMap.get(tabMenu.tabId) || null : null;
   const tabContextMenuItems: CanvasContextMenuItem[] = useMemo(() => {
     if (!contextTab) return [];
     const splitIdx = splitIndexByTabId.get(contextTab.id);
     const isFloating = floatingByTabId.has(contextTab.id);
     const isDocked = dockedIdSet.has(contextTab.id);
+    const isLocked = lockedTabIdSet.has(contextTab.id);
 
     const items: CanvasContextMenuItem[] = [
       { id: 'lbl-tab', type: 'label', label: 'Window Placement' },
@@ -965,6 +974,17 @@ export function CanvasStudyView() {
         label: contextTab.pinned ? 'Unpin Tab' : 'Pin Tab to Front',
         icon: <Pin className="w-3.5 h-3.5 text-indigo-500" />,
         onSelect: () => togglePinCanvasTab(contextTab.id),
+      },
+      {
+        id: 'tab-lock-awake',
+        label: isLocked ? 'Unlock Awake (Allow Smart Sleep)' : 'Lock Awake (Keep in Memory)',
+        checked: isLocked,
+        icon: isLocked ? (
+          <Lock className="w-3.5 h-3.5 text-amber-500" />
+        ) : (
+          <Unlock className="w-3.5 h-3.5 text-amber-500" />
+        ),
+        onSelect: () => toggleCanvasTabLock(contextTab.id),
       },
       {
         id: 'tab-hide-idle',
@@ -1082,7 +1102,13 @@ export function CanvasStudyView() {
   }, []);
 
   // Keep PersistentYouTubeLayer & PersistentWebDriveLayer synced during bar expand/collapse transition
+  // ONLY when at least one web/youtube overlay tab is open (0% wasted rAF frames for Notes/PDFs/A4!)
+  const hasOverlayMediaTabs = useMemo(
+    () => canvasWorkspace.tabs.some((t) => t.kind === 'web' || t.kind === 'youtube'),
+    [canvasWorkspace.tabs]
+  );
   useEffect(() => {
+    if (!hasOverlayMediaTabs) return;
     notifyVideoSlotsLayoutMoved();
     notifyWebDriveSlotsLayoutMoved();
     let frame = 0;
@@ -1096,7 +1122,7 @@ export function CanvasStudyView() {
     };
     frame = window.requestAnimationFrame(pump);
     return () => window.cancelAnimationFrame(frame);
-  }, [barsVisible]);
+  }, [barsVisible, hasOverlayMediaTabs]);
 
   return (
     <div
@@ -1232,6 +1258,7 @@ export function CanvasStudyView() {
                   splitSlot !== undefined &&
                   (derived.mode === 'focus' || splitSlot === activeStageSlot);
                 const isPlaying = playingTabIds.has(tab.id);
+                const isLocked = lockedTabIdSet.has(tab.id);
 
                 return (
                   <div
@@ -1240,6 +1267,7 @@ export function CanvasStudyView() {
                     data-testid={`top-tab-${tab.id}`}
                     data-tab-idle={isIdle ? 'true' : 'false'}
                     data-tab-docked={isDocked ? 'true' : 'false'}
+                    data-tab-locked={isLocked ? 'true' : 'false'}
                     onDragStart={(e) => {
                       clearTabLongPress();
                       setDraggingTabId(tab.id);
@@ -1329,6 +1357,39 @@ export function CanvasStudyView() {
                       )}
                       {isPlaying && (
                         <span className="text-[9.5px] font-bold text-rose-500 shrink-0">Live</span>
+                      )}
+                    </button>
+
+                    {/* Keep-Awake Lock Toggle */}
+                    <button
+                      type="button"
+                      data-testid={`top-tab-lock-${tab.id}`}
+                      aria-pressed={isLocked}
+                      aria-label={
+                        isLocked
+                          ? `Unlock ${tab.title} (allow smart sleep)`
+                          : `Lock ${tab.title} awake in memory`
+                      }
+                      title={
+                        isLocked
+                          ? 'Locked Awake — protected from smart sleep (click to unlock)'
+                          : 'Lock Awake — keep this window in memory'
+                      }
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        clearTabLongPress();
+                        toggleCanvasTabLock(tab.id);
+                      }}
+                      className={`p-0.5 rounded-full cursor-pointer shrink-0 transition-colors ${
+                        isLocked
+                          ? 'text-amber-500 bg-amber-500/15 opacity-100'
+                          : 'opacity-45 group-hover:opacity-90 hover:bg-amber-500/12 hover:text-amber-500'
+                      }`}
+                    >
+                      {isLocked ? (
+                        <Lock className="w-2.5 h-2.5" />
+                      ) : (
+                        <Unlock className="w-2.5 h-2.5" />
                       )}
                     </button>
 

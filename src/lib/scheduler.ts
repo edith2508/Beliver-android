@@ -46,36 +46,68 @@ export function formatShortDayLabel(iso: string): { weekday: string; displayDate
   return { weekday, displayDate };
 }
 
+/**
+ * Sanitizes a user-entered gap interval list while preserving exact order and
+ * repeated gaps (e.g. [1, 3, 7, 7] stays [1, 3, 7, 7] instead of deduping/sorting).
+ */
+export function normalizeRevisionIntervals(raw: number[] | undefined | null): number[] {
+  if (!Array.isArray(raw)) return [1, 3, 7, 7];
+  const cleaned = raw
+    .map((n) => Math.round(Number(n)))
+    .filter((n) => Number.isFinite(n) && n >= 1 && n <= 365);
+  return cleaned.length > 0 ? cleaned : [1, 3, 7, 7];
+}
+
+export function parseRevisionIntervalsText(raw: string, fallback: number[] = [1, 3, 7, 7]): number[] {
+  const nums = (raw || '')
+    .split(/[,\s;]+/)
+    .map((s) => Math.round(Number(s.trim())))
+    .filter((n) => Number.isFinite(n) && n >= 1 && n <= 365);
+  return nums.length > 0 ? nums : normalizeRevisionIntervals(fallback);
+}
+
 export function resolveRevisionRuleForTopic(
   topic: SyllabusTopic,
   config: RevisionScheduleConfig
 ): { intervals: number[]; source: 'topic' | 'bundle' | 'subject' | 'global'; ruleLabel: string } {
-  const topicRule = config.topicIntervals[topic.id];
+  const topicRule = config.topicIntervals?.[topic.id];
   if (Array.isArray(topicRule) && topicRule.length > 0) {
-    return { intervals: [...topicRule].sort((a, b) => a - b), source: 'topic', ruleLabel: 'Topic Rule' };
+    return {
+      intervals: normalizeRevisionIntervals(topicRule),
+      source: 'topic',
+      ruleLabel: 'Topic Rule',
+    };
   }
 
-  const matchedBundle = config.bundles.find(
+  const matchedBundle = (config.bundles || []).find(
     (b) => b.topicIds.includes(topic.id) && Array.isArray(b.intervals) && b.intervals.length > 0
   );
   if (matchedBundle) {
     return {
-      intervals: [...matchedBundle.intervals].sort((a, b) => a - b),
+      intervals: normalizeRevisionIntervals(matchedBundle.intervals),
       source: 'bundle',
       ruleLabel: `Bundle: ${matchedBundle.name}`,
     };
   }
 
-  const subjectRule = config.subjectIntervals[topic.subjectId];
+  const subjectRule = config.subjectIntervals?.[topic.subjectId];
   if (Array.isArray(subjectRule) && subjectRule.length > 0) {
-    return { intervals: [...subjectRule].sort((a, b) => a - b), source: 'subject', ruleLabel: 'Subject Rule' };
+    return {
+      intervals: normalizeRevisionIntervals(subjectRule),
+      source: 'subject',
+      ruleLabel: 'Subject Rule',
+    };
   }
 
   const fallback =
     Array.isArray(config.globalIntervals) && config.globalIntervals.length > 0
       ? config.globalIntervals
-      : [1, 3, 7, 15, 30];
-  return { intervals: [...fallback].sort((a, b) => a - b), source: 'global', ruleLabel: 'Global Default' };
+      : [1, 3, 7, 7];
+  return {
+    intervals: normalizeRevisionIntervals(fallback),
+    source: 'global',
+    ruleLabel: 'Global Default',
+  };
 }
 
 export function countRevisionsByDate(topics: SyllabusTopic[], excludeTopicId?: string): Record<string, number> {
@@ -89,72 +121,232 @@ export function countRevisionsByDate(topics: SyllabusTopic[], excludeTopicId?: s
   return counts;
 }
 
+export interface EffectiveStopHorizon {
+  mode: NonNullable<RevisionScheduleConfig['horizonMode']>;
+  cutoffDateISO?: string;
+  maxCount?: number;
+  repeatTail: boolean;
+  missingTargetDate?: boolean;
+}
+
+/**
+ * Resolves the authoritative stop horizon for a topic:
+ *  - `exam_date`: repeat last gap until `subjectExamDate || config.examCutoffDate`
+ *  - `custom_date`: repeat last gap until `config.horizonCustomDate`
+ *  - `max_count`: schedule exactly `config.horizonCount` cycles (repeating last gap if needed), without silently chopping by exam date
+ *  - `exact_list`: run ONLY the explicitly listed intervals once and stop
+ */
+export function resolveEffectiveStopHorizon(
+  config: RevisionScheduleConfig,
+  subjectExamDate?: string
+): EffectiveStopHorizon {
+  const mode = config.horizonMode || 'exam_date';
+  if (mode === 'max_count') {
+    return {
+      mode,
+      maxCount: Math.max(1, Math.min(60, Math.round(config.horizonCount || 5))),
+      repeatTail: true,
+    };
+  }
+  if (mode === 'exact_list') {
+    return {
+      mode,
+      repeatTail: false,
+    };
+  }
+  if (mode === 'custom_date') {
+    const target = (config.horizonCustomDate || '').trim();
+    if (target) {
+      return {
+        mode,
+        cutoffDateISO: target,
+        repeatTail: true,
+      };
+    }
+    return {
+      mode,
+      cutoffDateISO: subjectExamDate || config.examCutoffDate || undefined,
+      repeatTail: true,
+      missingTargetDate: true,
+    };
+  }
+  // exam_date
+  const examTarget = (subjectExamDate || config.examCutoffDate || '').trim();
+  if (examTarget) {
+    return {
+      mode: 'exam_date',
+      cutoffDateISO: examTarget,
+      repeatTail: true,
+    };
+  }
+  return {
+    mode: 'exam_date',
+    cutoffDateISO: undefined,
+    repeatTail: false,
+    missingTargetDate: true,
+  };
+}
+
+export interface ChainedRevisionStep {
+  cycle: number;
+  gapDays: number;
+  cumulativeDays: number;
+  dateISO: string;
+  withinHorizon: boolean;
+}
+
+/**
+ * Single source of truth for BELIVER's chained revision math.
+ *
+ * Each interval represents the gap in days AFTER the previous revision date
+ * (not counting the revision day itself).
+ * Example: Anchor 2026-12-12, intervals [1, 3, 7, 7], exam 2027-01-31:
+ *   R1 (+1d): 2026-12-13
+ *   R2 (+3d): 2026-12-16
+ *   R3 (+7d): 2026-12-23
+ *   R4 (+7d): 2026-12-30
+ *   R5 (+7d): 2027-01-06
+ *   R6 (+7d): 2027-01-13
+ *   R7 (+7d): 2027-01-20
+ *   R8 (+7d): 2027-01-27  (next +7d = 2027-02-03 > 2027-01-31 -> stops)
+ */
+export function buildChainedRevisionSteps(params: {
+  anchorDateISO: string;
+  intervals: number[];
+  horizon: EffectiveStopHorizon;
+  startCycleIndex?: number;
+  existingCounts?: Record<string, number>;
+  dailyCap?: number;
+  offWeekdays?: number[];
+  skipOffWeekdays?: boolean;
+  includeFirstOutOfHorizonStep?: boolean;
+  maxCyclesCap?: number;
+}): ChainedRevisionStep[] {
+  const {
+    anchorDateISO,
+    intervals,
+    horizon,
+    startCycleIndex = 0,
+    existingCounts,
+    dailyCap,
+    offWeekdays = [],
+    skipOffWeekdays = false,
+    includeFirstOutOfHorizonStep = false,
+    maxCyclesCap = 60,
+  } = params;
+
+  const seed = normalizeRevisionIntervals(intervals);
+  const lastGap = seed[seed.length - 1] || 7;
+  const offSet = new Set(skipOffWeekdays ? offWeekdays : []);
+  const enforceCap = typeof dailyCap === 'number' && dailyCap > 0 && Boolean(existingCounts);
+  const safeCap = enforceCap ? Math.max(1, Math.round(dailyCap!)) : Number.POSITIVE_INFINITY;
+  const localCounts: Record<string, number> = existingCounts ? { ...existingCounts } : {};
+
+  // Determine how many cycles we are allowed to generate from startCycleIndex
+  let maxCyclesToGenerate: number;
+  if (horizon.mode === 'max_count') {
+    const totalAllowed = Math.max(1, horizon.maxCount || seed.length);
+    maxCyclesToGenerate = Math.max(0, totalAllowed - startCycleIndex);
+  } else if (horizon.mode === 'exact_list' || !horizon.repeatTail) {
+    maxCyclesToGenerate = Math.max(0, seed.length - startCycleIndex);
+  } else {
+    maxCyclesToGenerate = Math.max(1, Math.min(120, maxCyclesCap));
+  }
+
+  if (maxCyclesToGenerate === 0) return [];
+
+  const cutoff = horizon.cutoffDateISO;
+  const steps: ChainedRevisionStep[] = [];
+  const usedDates = new Set<string>();
+  let prevDate = anchorDateISO;
+
+  for (let i = 0; i < maxCyclesToGenerate; i += 1) {
+    const cycleIdx = startCycleIndex + i;
+    const gapDays = cycleIdx < seed.length ? seed[cycleIdx] : lastGap;
+    let candidate = addDaysISO(prevDate, Math.max(1, gapDays));
+
+    // Never land on or before the previous revision date
+    if (candidate <= prevDate) {
+      candidate = addDaysISO(prevDate, 1);
+    }
+
+    // Respect daily revision cap & optional off-days when scheduling
+    let guard = 0;
+    while (
+      (usedDates.has(candidate) ||
+        (enforceCap && (localCounts[candidate] || 0) >= safeCap) ||
+        (offSet.size > 0 && offSet.size < 7 && offSet.has(getWeekdayUTC(candidate)))) &&
+      guard < 90
+    ) {
+      candidate = addDaysISO(candidate, 1);
+      guard += 1;
+    }
+
+    const withinHorizon = cutoff ? candidate <= cutoff : true;
+    if (!withinHorizon) {
+      if (includeFirstOutOfHorizonStep) {
+        steps.push({
+          cycle: cycleIdx + 1,
+          gapDays,
+          cumulativeDays: Math.max(1, diffDaysISO(anchorDateISO, candidate)),
+          dateISO: candidate,
+          withinHorizon: false,
+        });
+      }
+      break;
+    }
+
+    usedDates.add(candidate);
+    if (enforceCap) {
+      localCounts[candidate] = (localCounts[candidate] || 0) + 1;
+    }
+    steps.push({
+      cycle: cycleIdx + 1,
+      gapDays,
+      cumulativeDays: Math.max(1, diffDaysISO(anchorDateISO, candidate)),
+      dateISO: candidate,
+      withinHorizon: true,
+    });
+    prevDate = candidate;
+  }
+
+  return steps;
+}
+
+/**
+ * Schedules chained revision dates from `completionDateISO` where each entry in
+ * `intervals` is the gap in days AFTER the previous revision date (not counting the
+ * revision day), respecting `dailyCap` and optional `cutoffDateISO`.
+ */
 export function scheduleRevisionsWithCap(
   completionDateISO: string,
   intervals: number[],
   existingCounts: Record<string, number>,
   dailyCap: number,
-  cutoffDateISO?: string
+  cutoffDateISO?: string,
+  options?: {
+    repeatLastToCutoff?: boolean;
+    offWeekdays?: number[];
+    skipOffWeekdays?: boolean;
+  }
 ): string[] {
-  const safeCap = Math.max(1, dailyCap || 6);
-  const localCounts: Record<string, number> = { ...existingCounts };
-  const dates: string[] = [];
+  const seed = normalizeRevisionIntervals(intervals);
+  const repeatTail = Boolean(options?.repeatLastToCutoff && cutoffDateISO);
+  const horizon: EffectiveStopHorizon = repeatTail
+    ? { mode: 'exam_date', cutoffDateISO, repeatTail: true }
+    : { mode: 'exact_list', cutoffDateISO, repeatTail: false };
 
-  for (const dayOffset of intervals) {
-    let candidate = addDaysISO(completionDateISO, Math.max(1, Math.round(dayOffset)));
-    if (dates.length > 0 && candidate <= dates[dates.length - 1]) {
-      candidate = addDaysISO(dates[dates.length - 1], 1);
-    }
-    let guard = 0;
-    while (((localCounts[candidate] || 0) >= safeCap || dates.includes(candidate)) && guard < 60) {
-      candidate = addDaysISO(candidate, 1);
-      guard += 1;
-    }
-    if (cutoffDateISO && candidate > cutoffDateISO) {
-      continue;
-    }
-    if (!dates.includes(candidate)) {
-      dates.push(candidate);
-      localCounts[candidate] = (localCounts[candidate] || 0) + 1;
-    }
-  }
+  const steps = buildChainedRevisionSteps({
+    anchorDateISO: completionDateISO,
+    intervals: seed,
+    horizon,
+    existingCounts,
+    dailyCap: Math.max(1, dailyCap || 6),
+    offWeekdays: options?.offWeekdays,
+    skipOffWeekdays: options?.skipOffWeekdays,
+  });
 
-  return dates.sort();
-}
-
-function resolveEffectiveRevisionCutoff(
-  config: RevisionScheduleConfig,
-  subjectExamDate?: string
-): string | undefined {
-  if (config.horizonMode === 'custom_date') {
-    return config.horizonCustomDate || subjectExamDate || config.examCutoffDate || undefined;
-  }
-  if (config.horizonMode === 'max_count') {
-    return subjectExamDate || config.examCutoffDate || undefined;
-  }
-  return subjectExamDate || config.examCutoffDate || undefined;
-}
-
-function buildProgressiveIntervalSequence(
-  baseIntervals: number[],
-  targetCount: number
-): number[] {
-  const clean = Array.from(
-    new Set(baseIntervals.filter((n) => Number.isFinite(n) && n >= 1).map((n) => Math.round(n)))
-  ).sort((a, b) => a - b);
-  const seed = clean.length > 0 ? clean : [1, 3, 7, 15, 30];
-  if (targetCount <= seed.length) {
-    return seed.slice(0, Math.max(1, targetCount));
-  }
-  const out = [...seed];
-  const lastStep =
-    seed.length >= 2 ? Math.max(7, seed[seed.length - 1] - seed[seed.length - 2]) : Math.max(7, seed[0]);
-  let step = lastStep;
-  while (out.length < targetCount) {
-    step = Math.min(45, Math.max(7, Math.round(step * 1.35)));
-    out.push(out[out.length - 1] + step);
-  }
-  return out;
+  return steps.filter((s) => s.withinHorizon).map((s) => s.dateISO);
 }
 
 export function completeTopicStudy(
@@ -165,24 +357,24 @@ export function completeTopicStudy(
   subjectExamDate?: string
 ): SyllabusTopic {
   const { intervals } = resolveRevisionRuleForTopic(topic, config);
-  const effectiveIntervals =
-    config.horizonMode === 'max_count'
-      ? buildProgressiveIntervalSequence(intervals, Math.max(1, config.horizonCount || intervals.length))
-      : intervals;
   const counts = countRevisionsByDate(allTopics, topic.id);
-  const cutoff = resolveEffectiveRevisionCutoff(config, subjectExamDate);
-  const revisionDates = scheduleRevisionsWithCap(
-    completionDateISO,
-    effectiveIntervals,
-    counts,
-    config.dailyRevisionCap,
-    cutoff
-  );
+  const horizon = resolveEffectiveStopHorizon(config, subjectExamDate);
+  const steps = buildChainedRevisionSteps({
+    anchorDateISO: completionDateISO,
+    intervals,
+    horizon,
+    startCycleIndex: 0,
+    existingCounts: counts,
+    dailyCap: Math.max(1, config.dailyRevisionCap || 6),
+    offWeekdays: config.offWeekdays,
+    skipOffWeekdays: Boolean(config.skipOffWeekdaysForRevisions),
+  });
+
   return {
     ...topic,
     completed: true,
     completionDate: completionDateISO,
-    revisionDates,
+    revisionDates: steps.filter((s) => s.withinHorizon).map((s) => s.dateISO),
   };
 }
 
@@ -196,73 +388,83 @@ export function logTopicRevisionWithConfidence(
 ): SyllabusTopic {
   const nextLevel = topic.revisionLevel + 1;
   const counts = countRevisionsByDate(allTopics, topic.id);
-  const cutoff = resolveEffectiveRevisionCutoff(config, subjectExamDate);
-
+  const horizon = resolveEffectiveStopHorizon(config, subjectExamDate);
   const { intervals } = resolveRevisionRuleForTopic(topic, config);
-  const extendedIntervals =
-    config.horizonMode === 'max_count'
-      ? buildProgressiveIntervalSequence(intervals, Math.max(1, config.horizonCount || intervals.length))
-      : intervals;
+  const lastGap = intervals[intervals.length - 1] || 7;
 
-  const prevBaseOffset =
-    nextLevel > 0
-      ? extendedIntervals[Math.min(nextLevel - 1, extendedIntervals.length - 1)] || 0
-      : 0;
-
-  let remainingBase = extendedIntervals.slice(nextLevel);
-  // Keep continuous spaced maintenance loop active past preset end unless max_count explicitly reached
-  if (remainingBase.length === 0) {
-    if (config.horizonMode === 'max_count') {
-      remainingBase = confidence === 'struggled' ? [prevBaseOffset + 2] : [];
+  // Build remaining gap sequence starting from `nextLevel`
+  const baseRemainingGaps: number[] = [];
+  if (horizon.mode === 'max_count') {
+    const remainingCount = Math.max(0, (horizon.maxCount || intervals.length) - nextLevel);
+    if (remainingCount === 0 && confidence === 'struggled') {
+      // Struggling on the final planned cycle schedules 1 reinforcement check
+      baseRemainingGaps.push(2);
     } else {
-      const n = extendedIntervals.length;
-      const tailGap =
-        n >= 2
-          ? Math.max(10, extendedIntervals[n - 1] - extendedIntervals[n - 2])
-          : Math.max(10, extendedIntervals[0] || 14);
-      const nextStep = Math.min(45, Math.max(10, Math.round(tailGap * 1.25)));
-      remainingBase = [prevBaseOffset + nextStep];
+      for (let i = 0; i < remainingCount; i += 1) {
+        const idx = nextLevel + i;
+        baseRemainingGaps.push(idx < intervals.length ? intervals[idx] : lastGap);
+      }
     }
-  }
-
-  const rawDeltas = remainingBase.map((d) => Math.max(1, d - prevBaseOffset));
-
-  let nextIntervals: number[];
-  if (confidence === 'struggled') {
-    const tail: number[] = [];
-    let cursor = 2;
-    for (const delta of rawDeltas) {
-      const scaledGap = Math.max(3, Math.round(delta * 0.65));
-      cursor = Math.max(cursor + 3, scaledGap);
-      tail.push(cursor);
+  } else if (horizon.mode === 'exact_list' || !horizon.repeatTail) {
+    const remainingCount = Math.max(0, intervals.length - nextLevel);
+    if (remainingCount === 0 && confidence === 'struggled') {
+      baseRemainingGaps.push(2);
+    } else {
+      for (let i = 0; i < remainingCount; i += 1) {
+        baseRemainingGaps.push(intervals[nextLevel + i]);
+      }
     }
-    nextIntervals = [2, ...tail];
-  } else if (confidence === 'mastered') {
-    const out: number[] = [];
-    let cursor = 0;
-    for (const delta of rawDeltas) {
-      const scaled = Math.max(4, Math.round(delta * 1.4));
-      cursor = Math.max(cursor + 4, scaled);
-      out.push(cursor);
-    }
-    nextIntervals = out;
   } else {
-    const out: number[] = [];
-    let cursor = 0;
-    for (const delta of rawDeltas) {
-      cursor = Math.max(cursor + 3, delta);
-      out.push(cursor);
-    }
-    nextIntervals = out;
+    // Repeat tail up to exam_date or custom_date: keep remaining explicit steps + repeating lastGap
+    const explicitTail = intervals.slice(nextLevel);
+    baseRemainingGaps.push(...(explicitTail.length > 0 ? explicitTail : [lastGap]));
   }
 
-  const newDates = scheduleRevisionsWithCap(
-    reviewDateISO,
-    nextIntervals,
-    counts,
-    config.dailyRevisionCap,
-    cutoff
-  );
+  let adjustedGaps: number[] = [];
+  if (baseRemainingGaps.length > 0) {
+    if (confidence === 'struggled') {
+      // Immediate quick reinforcement (+2d, or +1d if next scheduled gap was 1d), then resume gentler gaps
+      const reinforcementGap = baseRemainingGaps[0] <= 1 ? 1 : 2;
+      const followUps = baseRemainingGaps.map((g, idx) =>
+        idx === 0 ? Math.max(2, Math.round(g * 0.7)) : Math.max(2, Math.round(g * 0.85))
+      );
+      adjustedGaps =
+        horizon.mode === 'max_count'
+          ? [reinforcementGap, ...followUps].slice(0, Math.max(1, baseRemainingGaps.length))
+          : [reinforcementGap, ...followUps];
+    } else if (confidence === 'mastered') {
+      // Stretch the immediate next gap cleanly (x1.4, at least +2d), gently stretch tail
+      adjustedGaps = baseRemainingGaps.map((g, idx) =>
+        idx === 0
+          ? Math.min(45, Math.max(g + 2, Math.round(g * 1.4)))
+          : Math.min(45, Math.max(g, Math.round(g * 1.2)))
+      );
+    } else {
+      adjustedGaps = [...baseRemainingGaps];
+    }
+  }
+
+  let newDates: string[] = [];
+  if (adjustedGaps.length > 0) {
+    const effectiveHorizon: EffectiveStopHorizon =
+      horizon.mode === 'max_count'
+        ? { mode: 'exact_list', cutoffDateISO: horizon.cutoffDateISO, repeatTail: false }
+        : horizon.mode === 'exact_list' || !horizon.repeatTail
+          ? { mode: 'exact_list', cutoffDateISO: horizon.cutoffDateISO, repeatTail: false }
+          : { ...horizon, repeatTail: true };
+
+    const steps = buildChainedRevisionSteps({
+      anchorDateISO: reviewDateISO,
+      intervals: adjustedGaps,
+      horizon: effectiveHorizon,
+      startCycleIndex: 0,
+      existingCounts: counts,
+      dailyCap: Math.max(1, config.dailyRevisionCap || 6),
+      offWeekdays: config.offWeekdays,
+      skipOffWeekdays: Boolean(config.skipOffWeekdaysForRevisions),
+    });
+    newDates = steps.filter((s) => s.withinHorizon).map((s) => s.dateISO);
+  }
 
   return {
     ...topic,
@@ -274,6 +476,74 @@ export function logTopicRevisionWithConfidence(
       { date: reviewDateISO, confidence, cycleIndex: nextLevel },
     ],
   };
+}
+
+/**
+ * Pure, cap-aware recalculation for all already-completed topics when revision rules,
+ * stop horizon, or exam dates change. Preserves revision history and anchors each
+ * already-revised topic from its latest revision date (or completion date if unrevised).
+ */
+export function recalculateCompletedTopicsSchedulePure(
+  topics: SyllabusTopic[],
+  subjects: Subject[],
+  config: RevisionScheduleConfig,
+  todayISO: string
+): { nextTopics: SyllabusTopic[]; touchedCount: number } {
+  const subjectExamMap = new Map(subjects.map((s) => [s.id, s.examDate]));
+  // Accumulate daily revision load dynamically as each completed topic is rebuilt
+  const runningCounts: Record<string, number> = {};
+  let touchedCount = 0;
+
+  const nextTopics = topics.map((t) => {
+    if (!t.completed) return t;
+    touchedCount += 1;
+
+    const { intervals } = resolveRevisionRuleForTopic(t, config);
+    const horizon = resolveEffectiveStopHorizon(config, subjectExamMap.get(t.subjectId));
+    const history = Array.isArray(t.revisionHistory) ? t.revisionHistory : [];
+    const completedCycles = Math.max(t.revisionLevel || 0, history.length);
+    const lastHistoryDate =
+      history.length > 0 ? history[history.length - 1]?.date || '' : '';
+    const anchorDate =
+      completedCycles > 0 && lastHistoryDate
+        ? lastHistoryDate
+        : t.completionDate || todayISO;
+
+    const steps = buildChainedRevisionSteps({
+      anchorDateISO: anchorDate,
+      intervals,
+      horizon,
+      startCycleIndex: completedCycles,
+      existingCounts: runningCounts,
+      dailyCap: Math.max(1, config.dailyRevisionCap || 6),
+      offWeekdays: config.offWeekdays,
+      skipOffWeekdays: Boolean(config.skipOffWeekdaysForRevisions),
+    });
+
+    let dates = steps.filter((s) => s.withinHorizon).map((s) => s.dateISO);
+    // If topic was completed in the past and has overdue cycles, keep 1 earliest overdue reminder
+    // plus all upcoming dates (never flood with redundant past dates, never silently erase overdue work)
+    const pastDates = dates.filter((d) => d < todayISO);
+    const futureOrToday = dates.filter((d) => d >= todayISO);
+    if (pastDates.length > 0 && futureOrToday.length > 0) {
+      dates = [pastDates[0], ...futureOrToday];
+    } else if (futureOrToday.length > 0) {
+      dates = futureOrToday;
+    } else if (pastDates.length > 0) {
+      dates = [pastDates[pastDates.length - 1]];
+    }
+
+    for (const d of dates) {
+      runningCounts[d] = (runningCounts[d] || 0) + 1;
+    }
+
+    return {
+      ...t,
+      revisionDates: dates,
+    };
+  });
+
+  return { nextTopics, touchedCount };
 }
 
 const WEIGHTAGE_RANK: Record<SyllabusTopic['weightage'], number> = { A: 0, B: 1, C: 2 };
@@ -344,7 +614,8 @@ export function rebalanceOverdueTopics(
     reassignedStudyDates.has(t.id) ? { ...t, assignedDate: reassignedStudyDates.get(t.id)! } : t
   );
 
-  // Shift overdue revision dates forward to today/available days under daily cap & horizon cutoff
+  // Shift overdue revision dates forward to today/available days under daily cap & stop horizon,
+  // rebuilding the remaining chain cleanly from the newly shifted first revision date.
   const baseCounts = countRevisionsByDate(
     updated.map((t) => ({
       ...t,
@@ -352,36 +623,61 @@ export function rebalanceOverdueTopics(
     }))
   );
 
+  const safeRevCap = Math.max(1, config.dailyRevisionCap || 6);
+  const revOffSet = new Set(config.skipOffWeekdaysForRevisions ? config.offWeekdays || [] : []);
+
   updated = updated.map((t) => {
     if (!t.completed || !t.revisionDates || t.revisionDates.length === 0) return t;
     const overdueCount = t.revisionDates.filter((d) => d < todayISO).length;
     if (overdueCount === 0) return t;
 
-    const futureDates = t.revisionDates.filter((d) => d >= todayISO);
-    const maxDate = resolveEffectiveRevisionCutoff(config, subjectExamMap.get(t.subjectId)) || '';
-    const rescheduled: string[] = [];
-    let candidate = todayISO;
-    for (let i = 0; i < overdueCount; i += 1) {
-      let guard = 0;
-      while (
-        ((baseCounts[candidate] || 0) >= Math.max(1, config.dailyRevisionCap || 6) ||
-          rescheduled.includes(candidate) ||
-          futureDates.includes(candidate)) &&
-        guard < 30
-      ) {
-        candidate = addDaysISO(candidate, 1);
-        guard += 1;
+    // Remove this topic's old future counts before rebuilding its chained schedule
+    for (const d of t.revisionDates) {
+      if (d >= todayISO && baseCounts[d]) {
+        baseCounts[d] = Math.max(0, baseCounts[d] - 1);
       }
-      if (maxDate && maxDate >= todayISO && candidate > maxDate) {
-        break;
-      }
-      baseCounts[candidate] = (baseCounts[candidate] || 0) + 1;
-      rescheduled.push(candidate);
-      candidate = addDaysISO(candidate, 2);
     }
 
-    const merged = Array.from(new Set([...rescheduled, ...futureDates])).sort();
-    return { ...t, revisionDates: merged };
+    const horizon = resolveEffectiveStopHorizon(config, subjectExamMap.get(t.subjectId));
+    const maxDate = horizon.cutoffDateISO || '';
+    let firstCandidate = todayISO;
+    let guard = 0;
+    while (
+      ((baseCounts[firstCandidate] || 0) >= safeRevCap ||
+        (revOffSet.size > 0 && revOffSet.size < 7 && revOffSet.has(getWeekdayUTC(firstCandidate)))) &&
+      guard < 90
+    ) {
+      firstCandidate = addDaysISO(firstCandidate, 1);
+      guard += 1;
+    }
+
+    if (maxDate && maxDate >= todayISO && firstCandidate > maxDate) {
+      // Never silently erase a student's overdue revision when cap is full up to exam day —
+      // overflow onto the cutoff date so it remains actionable before the exam.
+      firstCandidate = maxDate;
+    }
+
+    baseCounts[firstCandidate] = (baseCounts[firstCandidate] || 0) + 1;
+    const { intervals } = resolveRevisionRuleForTopic(t, config);
+
+    // Rebuild subsequent cycles chained from firstCandidate
+    const remainingSteps = buildChainedRevisionSteps({
+      anchorDateISO: firstCandidate,
+      intervals,
+      horizon,
+      startCycleIndex: (t.revisionLevel || 0) + 1,
+      existingCounts: baseCounts,
+      dailyCap: safeRevCap,
+      offWeekdays: config.offWeekdays,
+      skipOffWeekdays: Boolean(config.skipOffWeekdaysForRevisions),
+    });
+
+    const tailDates = remainingSteps.filter((s) => s.withinHorizon).map((s) => s.dateISO);
+    for (const d of tailDates) {
+      baseCounts[d] = (baseCounts[d] || 0) + 1;
+    }
+
+    return { ...t, revisionDates: [firstCandidate, ...tailDates] };
   });
 
   return updated;
@@ -498,6 +794,10 @@ export function buildDailyBrief(
   };
 }
 
+/**
+ * Snoozes the next revision date by `days` while cascading any following dates that
+ * would collide or invert order, never silently deleting a revision cycle.
+ */
 export function snoozeTopicNextRevision(
   topic: SyllabusTopic,
   days: number = 1,
@@ -507,15 +807,32 @@ export function snoozeTopicNextRevision(
     return topic;
   }
   const shift = Math.max(1, Math.round(days));
-  const [first, ...rest] = topic.revisionDates;
-  let shifted = addDaysISO(first, shift);
-  if (cutoffDateISO && shifted > cutoffDateISO) {
-    shifted = cutoffDateISO;
+  const sorted = [...topic.revisionDates].sort();
+  const nextDates: string[] = [];
+
+  for (let i = 0; i < sorted.length; i += 1) {
+    const original = sorted[i];
+    if (i === 0) {
+      let shifted = addDaysISO(original, shift);
+      if (cutoffDateISO && shifted > cutoffDateISO) {
+        shifted = cutoffDateISO;
+      }
+      nextDates.push(shifted);
+    } else {
+      const prevOriginal = sorted[i - 1];
+      const originalGap = Math.max(1, diffDaysISO(prevOriginal, original));
+      const prevScheduled = nextDates[nextDates.length - 1];
+      const candidate = addDaysISO(prevScheduled, originalGap);
+      if (cutoffDateISO && candidate > cutoffDateISO) {
+        break;
+      }
+      nextDates.push(candidate);
+    }
   }
-  const merged = Array.from(new Set([shifted, ...rest])).sort();
+
   return {
     ...topic,
-    revisionDates: merged,
+    revisionDates: nextDates,
   };
 }
 
@@ -791,3 +1108,66 @@ export function buildExtendedRevisionCalendarTimeline(params: {
     horizonEndISO,
   };
 }
+
+/**
+ * Removes orphaned subject/topic custom revision interval overrides and dead bundle topic references
+ * whenever subjects or topics are deleted or cleared.
+ */
+export function pruneOrphanedScheduleConfig(
+  config: RevisionScheduleConfig,
+  validSubjectIds: ReadonlySet<string>,
+  validTopicIds: ReadonlySet<string>
+): RevisionScheduleConfig {
+  let changed = false;
+
+  const nextSubjectIntervals: Record<string, number[]> = {};
+  for (const [subId, arr] of Object.entries(config.subjectIntervals || {})) {
+    if (validSubjectIds.has(subId)) {
+      nextSubjectIntervals[subId] = arr;
+    } else {
+      changed = true;
+    }
+  }
+
+  const nextTopicIntervals: Record<string, number[]> = {};
+  for (const [topId, arr] of Object.entries(config.topicIntervals || {})) {
+    if (validTopicIds.has(topId)) {
+      nextTopicIntervals[topId] = arr;
+    } else {
+      changed = true;
+    }
+  }
+
+  const nextBundles = (config.bundles || [])
+    .map((b) => {
+      const keptTopicIds = (b.topicIds || []).filter((tid) => validTopicIds.has(tid));
+      if (keptTopicIds.length !== (b.topicIds || []).length) {
+        changed = true;
+      }
+      if (b.subjectId && !validSubjectIds.has(b.subjectId)) {
+        changed = true;
+      }
+      return {
+        ...b,
+        subjectId: b.subjectId && validSubjectIds.has(b.subjectId) ? b.subjectId : '',
+        topicIds: keptTopicIds,
+      };
+    })
+    .filter((b) => {
+      if (b.topicIds.length === 0) {
+        changed = true;
+        return false;
+      }
+      return true;
+    });
+
+  if (!changed) return config;
+
+  return {
+    ...config,
+    subjectIntervals: nextSubjectIntervals,
+    topicIntervals: nextTopicIntervals,
+    bundles: nextBundles,
+  };
+}
+

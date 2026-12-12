@@ -15,19 +15,50 @@ import {
   HelpCircle,
   Layers,
   ListChecks,
+  Lock,
   Maximize2,
   PenTool,
   Plus,
   Presentation,
   RotateCcw,
+  Unlock,
   Youtube,
   X,
 } from 'lucide-react';
 import { useStudy } from '../../context/StudyContext';
+import { isNativeAndroid } from '../../lib/androidBridge';
 import { resolveVideoProgressKey } from '../../lib/canvasHelpers';
 import type { WorkspaceBounds } from '../../lib/canvasWindowManager';
+import {
+  getDeviceMemorySnapshot,
+  subscribeDeviceMemoryTelemetry,
+  type DeviceMemorySnapshot,
+} from '../../lib/deviceMemoryTelemetry';
 import { deriveOpenCanvasStageState } from '../../lib/openCanvasEngine';
+import {
+  evaluateWindowLifecyclePlan,
+  getWindowActivitySnapshot,
+  subscribeWindowActivity,
+  type WindowLifecycleTier,
+} from '../../lib/windowLifecycleEngine';
 import type { CanvasTab, CanvasTabKind } from '../../types/study';
+
+function formatLifecycleLabel(tier: WindowLifecycleTier | undefined): string {
+  switch (tier) {
+    case 'foreground':
+      return 'Active';
+    case 'audio-exempt':
+      return 'Playing';
+    case 'user-locked':
+      return 'Locked';
+    case 'warm-cached':
+      return 'Frozen';
+    case 'cold-sleep':
+      return 'Sleeping';
+    default:
+      return 'Active';
+  }
+}
 
 interface CanvasOpenCanvasOverviewProps {
   open: boolean;
@@ -68,14 +99,55 @@ export function CanvasOpenCanvasOverview({
     recoverOffscreenWindows,
     setLaunchpadMode,
     toggleMinimizeFloating,
+    toggleCanvasTabLock,
+    swapDockedCanvasTabToStage,
   } = useStudy();
 
   const [saveInputOpen, setSaveInputOpen] = useState(false);
   const [groupTitle, setGroupTitle] = useState('');
+  const [deviceMemory, setDeviceMemory] = useState<DeviceMemorySnapshot>(() =>
+    getDeviceMemorySnapshot()
+  );
+  const [activityVersion, setActivityVersion] = useState(0);
+
+  useEffect(() => {
+    if (!open) return;
+    setDeviceMemory(getDeviceMemorySnapshot());
+    setActivityVersion((v) => v + 1);
+    const unsubMem = subscribeDeviceMemoryTelemetry(() => {
+      setDeviceMemory(getDeviceMemorySnapshot());
+    });
+    const unsubAct = subscribeWindowActivity(() => {
+      setActivityVersion((v) => v + 1);
+    });
+    return () => {
+      unsubMem();
+      unsubAct();
+    };
+  }, [open]);
 
   const derived = useMemo(
     () => deriveOpenCanvasStageState(canvasWorkspace, bounds),
     [canvasWorkspace, bounds]
+  );
+
+  const lifecyclePlan = useMemo(
+    () =>
+      evaluateWindowLifecyclePlan({
+        workspace: canvasWorkspace,
+        inCanvasSection: true,
+        isNativeAndroid: isNativeAndroid(),
+        hardwareTier: deviceMemory.hardwareTier,
+        pressureLevel: deviceMemory.pressureLevel,
+        appBackgroundedSinceMs: deviceMemory.appBackgroundedSinceMs,
+        lastActiveAtMap: getWindowActivitySnapshot(),
+      }),
+    [canvasWorkspace, deviceMemory, activityVersion]
+  );
+
+  const lockedTabIdSet = useMemo(
+    () => new Set(canvasWorkspace.lockedTabIds || []),
+    [canvasWorkspace.lockedTabIds]
   );
 
   const tabMap = useMemo(
@@ -85,6 +157,19 @@ export function CanvasOpenCanvasOverview({
   const subjectMap = useMemo(() => new Map(subjects.map((s) => [s.id, s])), [subjects]);
   const topicMap = useMemo(() => new Map(topics.map((t) => [t.id, t])), [topics]);
   const noteMap = useMemo(() => new Map(notes.map((n) => [n.id, n])), [notes]);
+
+  const parkedOrIdleTabs = useMemo(() => {
+    const splitSet = new Set(derived.splitTabIds);
+    const floatSet = new Set(derived.floatingWindows.map((fw) => fw.tabId));
+    return canvasWorkspace.tabs.filter(
+      (t) => t.kind !== 'launchpad' && !splitSet.has(t.id) && !floatSet.has(t.id)
+    );
+  }, [canvasWorkspace.tabs, derived.splitTabIds, derived.floatingWindows]);
+
+  const dockedIdSet = useMemo(
+    () => new Set(canvasWorkspace.dockedTabIds || []),
+    [canvasWorkspace.dockedTabIds]
+  );
 
   useEffect(() => {
     if (!open) return;
@@ -138,6 +223,8 @@ export function CanvasOpenCanvasOverview({
       derived.mode === 'focus' ||
       (slotIndex < 2 && derived.focusTopSlot === slotIndex) ||
       (slotIndex === 2 && canvasWorkspace.activePaneIndex === 2);
+    const isLocked = lockedTabIdSet.has(tab.id);
+    const tierLabel = formatLifecycleLabel(lifecyclePlan.tierByTabId[tab.id]);
 
     return (
       <div
@@ -164,6 +251,9 @@ export function CanvasOpenCanvasOverview({
               </span>
               <span>{roleLabel}</span>
             </span>
+            <span className="text-[11px] font-medium text-[var(--theme-text-muted)]">
+              {isLocked ? 'Locked' : tierLabel}
+            </span>
           </div>
           <div className="flex items-center gap-2 pt-0.5">
             {kindIcon(tab.kind)}
@@ -179,6 +269,25 @@ export function CanvasOpenCanvasOverview({
         </button>
 
         <div className="flex flex-wrap items-center gap-1.5 pt-2.5 border-t border-[var(--theme-border)]">
+          <button
+            type="button"
+            data-testid={`overview-lock-btn-${tab.id}`}
+            aria-pressed={isLocked}
+            onClick={() => toggleCanvasTabLock(tab.id)}
+            className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-[11px] font-semibold cursor-pointer whitespace-nowrap transition-colors ${
+              isLocked
+                ? 'border-amber-500/50 bg-amber-500/12 text-amber-600 dark:text-amber-300'
+                : 'border-[var(--theme-border)] bg-[var(--theme-bg-elevated)] hover:border-amber-500/60 text-[var(--theme-text-secondary)]'
+            }`}
+            title={
+              isLocked
+                ? 'Locked Awake — protected from smart sleep (click to unlock)'
+                : 'Lock Awake — keep this window in memory'
+            }
+          >
+            {isLocked ? <Lock className="w-3 h-3" /> : <Unlock className="w-3 h-3" />}
+            <span>{isLocked ? 'Locked' : 'Lock Awake'}</span>
+          </button>
           <button
             type="button"
             onClick={() => {
@@ -220,7 +329,8 @@ export function CanvasOpenCanvasOverview({
               Open Canvas Bird&rsquo;s-Eye Overview
             </h2>
             <p className="text-xs text-[var(--theme-text-muted)] tabular-nums">
-              {derived.splitTabIds.length}/3 Split Slots ({derived.mode}) · {derived.floatingWindows.length} Floating Windows
+              {derived.splitTabIds.length}/3 Split · {derived.floatingWindows.length} Floating ·{' '}
+              {deviceMemory.summaryLabel} · {deviceMemory.pressureLabel}
             </p>
           </div>
 
@@ -337,7 +447,9 @@ export function CanvasOpenCanvasOverview({
         )}
 
         <div className="flex-1 overflow-y-auto p-5 space-y-6">
-          {derived.splitTabIds.length === 0 && derived.floatingWindows.length === 0 ? (
+          {derived.splitTabIds.length === 0 &&
+          derived.floatingWindows.length === 0 &&
+          parkedOrIdleTabs.length === 0 ? (
             <div className="py-12 text-center space-y-3">
               <Compass className="w-8 h-8 text-[var(--theme-accent)] mx-auto" />
               <p className="text-sm font-medium text-[var(--theme-text-secondary)]">
@@ -356,6 +468,15 @@ export function CanvasOpenCanvasOverview({
             </div>
           ) : (
             <>
+              {lifecyclePlan.lockAdvisory && (
+                <div
+                  data-testid="overview-lock-advisory"
+                  className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-800 dark:text-amber-200"
+                >
+                  {lifecyclePlan.lockAdvisory}
+                </div>
+              )}
+
               {/* Split Stage Bird's-Eye Representation */}
               <section className="space-y-3">
                 <div className="flex items-center justify-between">
@@ -363,7 +484,7 @@ export function CanvasOpenCanvasOverview({
                     Open Canvas Split Stage ({derived.splitTabIds.length}/3)
                   </h3>
                   <span className="text-[11px] text-[var(--theme-text-muted)]">
-                    Click any card to focus · Close materials from top Chrome tabs
+                    Click any card to focus · Lock any window to keep it awake
                   </span>
                 </div>
 
@@ -411,6 +532,8 @@ export function CanvasOpenCanvasOverview({
                     {derived.floatingWindows.map((fw) => {
                       const tab = tabMap.get(fw.tabId);
                       if (!tab) return null;
+                      const isLocked = lockedTabIdSet.has(tab.id);
+                      const tierLabel = formatLifecycleLabel(lifecyclePlan.tierByTabId[tab.id]);
                       return (
                         <div
                           key={`ov-float-${fw.tabId}`}
@@ -422,8 +545,8 @@ export function CanvasOpenCanvasOverview({
                               <span className="text-[10.5px] font-bold uppercase tracking-wider text-sky-500">
                                 {fw.minimized ? 'Edge Sidebar Rail' : 'Floating Window'}
                               </span>
-                              <span className="text-[10.5px] font-mono text-[var(--theme-text-muted)] tabular-nums">
-                                {Math.round(fw.w)}×{Math.round(fw.h)}
+                              <span className="text-[10.5px] font-medium text-[var(--theme-text-muted)] tabular-nums">
+                                {isLocked ? 'Locked' : tierLabel} · {Math.round(fw.w)}×{Math.round(fw.h)}
                               </span>
                             </div>
                             <div className="flex items-center gap-2">
@@ -433,6 +556,24 @@ export function CanvasOpenCanvasOverview({
                           </div>
 
                           <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-[var(--theme-border)]">
+                            <button
+                              type="button"
+                              data-testid={`overview-lock-btn-${tab.id}`}
+                              aria-pressed={isLocked}
+                              onClick={() => toggleCanvasTabLock(tab.id)}
+                              className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-[11px] font-semibold cursor-pointer whitespace-nowrap transition-colors ${
+                                isLocked
+                                  ? 'border-amber-500/50 bg-amber-500/12 text-amber-600 dark:text-amber-300'
+                                  : 'border-[var(--theme-border)] bg-[var(--theme-bg-elevated)] hover:border-amber-500/60 text-[var(--theme-text-secondary)]'
+                              }`}
+                            >
+                              {isLocked ? (
+                                <Lock className="w-3 h-3" />
+                              ) : (
+                                <Unlock className="w-3 h-3" />
+                              )}
+                              <span>{isLocked ? 'Locked' : 'Lock'}</span>
+                            </button>
                             {fw.minimized && (
                               <button
                                 type="button"
@@ -464,6 +605,76 @@ export function CanvasOpenCanvasOverview({
                               className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-[var(--theme-border)] bg-[var(--theme-bg-elevated)] hover:border-[var(--theme-accent)] text-[11px] font-semibold cursor-pointer whitespace-nowrap"
                             >
                               <Maximize2 className="w-3 h-3 text-indigo-500" /> Focus Solo
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </section>
+              )}
+
+              {/* Docked & Idle Windows Grid */}
+              {parkedOrIdleTabs.length > 0 && (
+                <section className="space-y-3 pt-4 border-t border-[var(--theme-border)]">
+                  <h3 className="text-xs font-bold uppercase tracking-wider text-[var(--theme-text-muted)]">
+                    Bottom Dock &amp; Idle Tabs ({parkedOrIdleTabs.length})
+                  </h3>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                    {parkedOrIdleTabs.map((tab) => {
+                      const isLocked = lockedTabIdSet.has(tab.id);
+                      const isDocked = dockedIdSet.has(tab.id);
+                      const tierLabel = formatLifecycleLabel(lifecyclePlan.tierByTabId[tab.id]);
+                      return (
+                        <div
+                          key={`ov-parked-${tab.id}`}
+                          data-testid={`overview-parked-card-${tab.id}`}
+                          className="rounded-2xl border border-[var(--theme-border)] bg-[var(--theme-bg-surface)] p-3.5 flex flex-col justify-between gap-2.5"
+                        >
+                          <div className="space-y-1">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-[10.5px] font-bold uppercase tracking-wider text-indigo-500">
+                                {isDocked ? 'Bottom Dock' : 'Idle Tab'}
+                              </span>
+                              <span className="text-[10.5px] font-medium text-[var(--theme-text-muted)]">
+                                {isLocked ? 'Locked' : tierLabel}
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-2">
+                              {kindIcon(tab.kind)}
+                              <span className="text-xs font-bold truncate">{tab.title}</span>
+                            </div>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-[var(--theme-border)]">
+                            <button
+                              type="button"
+                              data-testid={`overview-lock-btn-${tab.id}`}
+                              aria-pressed={isLocked}
+                              onClick={() => toggleCanvasTabLock(tab.id)}
+                              className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-[11px] font-semibold cursor-pointer whitespace-nowrap transition-colors ${
+                                isLocked
+                                  ? 'border-amber-500/50 bg-amber-500/12 text-amber-600 dark:text-amber-300'
+                                  : 'border-[var(--theme-border)] bg-[var(--theme-bg-elevated)] hover:border-amber-500/60 text-[var(--theme-text-secondary)]'
+                              }`}
+                            >
+                              {isLocked ? (
+                                <Lock className="w-3 h-3" />
+                              ) : (
+                                <Unlock className="w-3 h-3" />
+                              )}
+                              <span>{isLocked ? 'Locked' : 'Lock'}</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (isDocked) swapDockedCanvasTabToStage(tab.id);
+                                else moveTabBetweenSplitAndFloat(tab.id, 'split');
+                                onClose();
+                              }}
+                              className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-[var(--theme-border)] bg-[var(--theme-bg-elevated)] hover:border-[var(--theme-accent)] text-[11px] font-semibold cursor-pointer whitespace-nowrap"
+                            >
+                              <Columns2 className="w-3 h-3 text-emerald-500" /> Open
                             </button>
                           </div>
                         </div>

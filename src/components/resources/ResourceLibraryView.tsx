@@ -68,6 +68,13 @@ interface ConsolidatedEntry {
   rawResource?: StudyResource;
 }
 
+function formatBytesLabel(bytes?: number): string {
+  if (!bytes || !Number.isFinite(bytes) || bytes <= 0) return '';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
 const ENTRY_STYLE: Record<
   LibraryEntryKind,
   { label: string; rowCls: string; badgeCls: string; Icon: React.ComponentType<{ className?: string }> }
@@ -172,6 +179,8 @@ export function ResourceLibraryView() {
   const [kindFilter, setKindFilter] = useState<'all' | 'youtube' | 'drive' | 'docs' | 'practice' | 'web'>(
     initialResMem.kindFilter
   );
+  const [pinnedOnly, setPinnedOnly] = useState(false);
+  const [sortBy, setSortBy] = useState<'type' | 'pinned' | 'alpha'>('type');
   const [activeTab, setActiveTab] = useState<string>(() => {
     if (
       initialResMem.activeTab &&
@@ -182,19 +191,22 @@ export function ResourceLibraryView() {
     return subjects[0]?.id || 'general';
   }); // 'general' | subjectId
 
-  useEffect(() => {
-    if (activeTab === 'general') return;
-    if (!subjects.some((s) => s.id === activeTab)) {
-      setActiveTab(subjects[0]?.id || 'general');
-    }
-  }, [activeTab, subjects]);
-
   // Unified Add / Upload Resource Center State
   const [centerOpen, setCenterOpen] = useState(initialResMem.centerOpen);
   const [centerMode, setCenterMode] = useState<'upload' | 'url'>(initialResMem.centerMode);
   const [centerSubjectId, setCenterSubjectId] = useState(initialResMem.centerSubjectId || subjects[0]?.id || '');
   const [centerTopicId, setCenterTopicId] = useState(initialResMem.centerTopicId);
   const [centerTagsText, setCenterTagsText] = useState(initialResMem.centerTagsText);
+
+  useEffect(() => {
+    if (activeTab !== 'general' && !subjects.some((s) => s.id === activeTab)) {
+      setActiveTab(subjects[0]?.id || 'general');
+    }
+    if (centerSubjectId && !subjects.some((s) => s.id === centerSubjectId)) {
+      setCenterSubjectId(subjects[0]?.id || '');
+      setCenterTopicId('');
+    }
+  }, [activeTab, centerSubjectId, subjects]);
   const [pendingFiles, setPendingFiles] = useState<File[]>([]);
   const [uploadTitleOverride, setUploadTitleOverride] = useState('');
   const [uploadingBusy, setUploadingBusy] = useState(false);
@@ -353,7 +365,7 @@ export function ResourceLibraryView() {
           kind === 'slides' ||
           kind === 'cheatsheet'
             ? `Study Studio · ${ENTRY_STYLE[kind].label}`
-            : r.mimeType || 'Uploaded Document'),
+            : [r.mimeType || 'Uploaded Document', formatBytesLabel(r.fileSizeBytes)].filter(Boolean).join(' · ')),
         subjectId: r.subjectId || '',
         topicId: r.topicId || '',
         url: r.url || undefined,
@@ -375,6 +387,7 @@ export function ResourceLibraryView() {
         subtitle: n.plainText.slice(0, 90) || 'Smart Note & A4 Workspace',
         subjectId: n.subjectId || '',
         topicId: n.topicId || '',
+        pinned: n.pinned,
         tags: ['note', n.paperStyle],
       });
     }
@@ -417,6 +430,19 @@ export function ResourceLibraryView() {
     );
   }, [resources, notes, flashcards, mcqs]);
 
+  const tabCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    let general = 0;
+    for (const item of consolidatedEntries) {
+      if (!item.subjectId) {
+        general += 1;
+      } else {
+        counts.set(item.subjectId, (counts.get(item.subjectId) || 0) + 1);
+      }
+    }
+    return { bySubject: counts, general };
+  }, [consolidatedEntries]);
+
   const filteredEntries = useMemo(() => {
     const tokens = search
       .trim()
@@ -432,6 +458,8 @@ export function ResourceLibraryView() {
           return false;
         }
       }
+
+      if (pinnedOnly && !item.pinned) return false;
 
       if (kindFilter === 'youtube' && item.kind !== 'youtube') return false;
       if (kindFilter === 'drive' && item.kind !== 'drive') return false;
@@ -458,7 +486,7 @@ export function ResourceLibraryView() {
 
       return true;
     });
-  }, [consolidatedEntries, search, searchAllSubjects, activeTab, kindFilter, subjectMap, topicMap]);
+  }, [consolidatedEntries, search, searchAllSubjects, activeTab, kindFilter, pinnedOnly, subjectMap, topicMap]);
 
   // Group entries cleanly without legacy "Vault" naming
   const groupedCards = useMemo(() => {
@@ -500,9 +528,25 @@ export function ResourceLibraryView() {
 
     return Array.from(groups.values()).map((g) => ({
       ...g,
-      items: g.items.sort((a, b) => a.sequenceRank - b.sequenceRank || a.title.localeCompare(b.title)),
+      items: [...g.items].sort((a, b) => {
+        if (sortBy === 'pinned') {
+          return (
+            Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) ||
+            a.sequenceRank - b.sequenceRank ||
+            a.title.localeCompare(b.title)
+          );
+        }
+        if (sortBy === 'alpha') {
+          return a.title.localeCompare(b.title);
+        }
+        return (
+          a.sequenceRank - b.sequenceRank ||
+          Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) ||
+          a.title.localeCompare(b.title)
+        );
+      }),
     }));
-  }, [filteredEntries, subjectMap, topicMap]);
+  }, [filteredEntries, subjectMap, topicMap, sortBy]);
 
   const openUnifiedCenter = (opts?: { mode?: 'upload' | 'url'; subjectId?: string; topicId?: string; files?: File[] }) => {
     const fallbackSubj = activeTab !== 'general' ? activeTab : subjects[0]?.id || '';
@@ -564,6 +608,9 @@ export function ResourceLibraryView() {
       setUploadTitleOverride('');
       setCenterTagsText('');
       setCenterOpen(false);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to read one of the selected files.';
+      showToast(`Upload failed: ${msg}`, 'error');
     } finally {
       setUploadingBusy(false);
     }
@@ -656,15 +703,29 @@ export function ResourceLibraryView() {
   const handleSaveEdit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingRes) return;
+    let nextUrl = editingRes.url || '';
+    let nextKind = editingRes.kind;
+    if (nextUrl.trim()) {
+      const parsed = parseLaunchpadUrl(nextUrl) || parseStudyUrl(nextUrl);
+      if (!parsed) {
+        showToast('Please enter a valid http:// or https:// URL', 'error');
+        return;
+      }
+      nextUrl = parsed.safeUrl;
+      if (editingRes.kind === 'youtube' || editingRes.kind === 'drive' || editingRes.kind === 'web') {
+        nextKind = parsed.kind === 'youtube' ? 'youtube' : parsed.kind === 'drive' ? 'drive' : 'web';
+      }
+    }
     const tags = editTagsText
       .split(',')
       .map((s) => s.trim())
       .filter(Boolean);
     updateResource(editingRes.id, {
       title: editingRes.title.trim() || 'Untitled Resource',
+      kind: nextKind,
       subjectId: editingRes.subjectId,
       topicId: editingRes.topicId,
-      url: editingRes.url,
+      url: nextUrl,
       tags,
     });
     setEditingRes(null);
@@ -700,7 +761,11 @@ export function ResourceLibraryView() {
           setDropActive(true);
         }
       }}
-      onDragLeave={() => setDropActive(false)}
+      onDragLeave={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+          setDropActive(false);
+        }
+      }}
       onDrop={(e) => {
         if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
           e.preventDefault();
@@ -742,6 +807,33 @@ export function ResourceLibraryView() {
           >
             {searchAllSubjects ? 'Searching: All Subjects' : 'Scope: Active Tab'}
           </button>
+
+          <button
+            type="button"
+            data-testid="resources-pinned-only-btn"
+            onClick={() => setPinnedOnly((v) => !v)}
+            className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-[11px] font-bold cursor-pointer whitespace-nowrap ${
+              pinnedOnly
+                ? 'bg-amber-500 text-white border-amber-500'
+                : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:border-amber-400'
+            }`}
+            title="Show only pinned resources and notes"
+          >
+            <Pin className="w-3 h-3" />
+            <span>Pinned</span>
+          </button>
+
+          <select
+            aria-label="Sort resources"
+            data-testid="resources-sort-select"
+            value={sortBy}
+            onChange={(e) => setSortBy(e.target.value as 'type' | 'pinned' | 'alpha')}
+            className="px-2 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-[11px] font-semibold"
+          >
+            <option value="type">Sort: Type Sequence</option>
+            <option value="pinned">Sort: Pinned First</option>
+            <option value="alpha">Sort: A–Z</option>
+          </select>
         </div>
 
         <div className="flex items-center gap-2 shrink-0 flex-wrap">
@@ -763,6 +855,7 @@ export function ResourceLibraryView() {
           {subjects.map((s, idx) => {
             const theme = getSubjectColorTheme(s, idx);
             const selected = activeTab === s.id;
+            const count = tabCounts.bySubject.get(s.id) || 0;
             return (
               <button
                 key={s.id}
@@ -777,6 +870,9 @@ export function ResourceLibraryView() {
               >
                 <span className={`w-2 h-2 rounded-full ${selected ? 'bg-white' : theme.dotCls}`} />
                 <span>{s.code}</span>
+                <span className={`text-[10px] tabular-nums ${selected ? 'opacity-85' : 'opacity-70'}`}>
+                  {count}
+                </span>
               </button>
             );
           })}
@@ -787,13 +883,16 @@ export function ResourceLibraryView() {
               setActiveTab('general');
               setSearchAllSubjects(false);
             }}
-            className={`px-3 py-1 rounded-lg text-xs font-bold cursor-pointer whitespace-nowrap border transition-all ${
+            className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-lg text-xs font-bold cursor-pointer whitespace-nowrap border transition-all ${
               activeTab === 'general'
                 ? 'bg-violet-600 text-white border-violet-600 shadow-xs'
                 : 'bg-violet-50 dark:bg-violet-950/40 border-violet-200 dark:border-violet-800 text-violet-700 dark:text-violet-300'
             }`}
           >
-            GENERAL
+            <span>GENERAL</span>
+            <span className={`text-[10px] tabular-nums ${activeTab === 'general' ? 'opacity-85' : 'opacity-70'}`}>
+              {tabCounts.general}
+            </span>
           </button>
         </div>
 
@@ -850,15 +949,32 @@ export function ResourceLibraryView() {
           <div className="rounded-2xl border border-dashed border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 p-10 text-center space-y-3">
             <p className="text-sm font-semibold">No resources match the current filters.</p>
             <p className="text-xs text-slate-500">
-              Switch to All Resources, toggle Searching All Subjects, or open the Add / Upload Resource Center above.
+              Reset your active filters, switch to another subject tab, or add a new file or link.
             </p>
-            <button
-              type="button"
-              onClick={() => openUnifiedCenter({ mode: 'upload' })}
-              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-indigo-600 text-white text-xs font-bold cursor-pointer"
-            >
-              <Plus className="w-3.5 h-3.5" /> Add / Upload Resource
-            </button>
+            <div className="flex items-center justify-center gap-2 flex-wrap">
+              {(search.trim() || kindFilter !== 'all' || pinnedOnly || !searchAllSubjects) && (
+                <button
+                  type="button"
+                  data-testid="resources-reset-filters-btn"
+                  onClick={() => {
+                    setSearch('');
+                    setKindFilter('all');
+                    setPinnedOnly(false);
+                    setSearchAllSubjects(true);
+                  }}
+                  className="px-3.5 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-bold hover:border-indigo-400 cursor-pointer"
+                >
+                  Reset Filters &amp; Show All Subjects
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => openUnifiedCenter({ mode: 'upload' })}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-indigo-600 text-white text-xs font-bold cursor-pointer"
+              >
+                <Plus className="w-3.5 h-3.5" /> Add / Upload Resource
+              </button>
+            </div>
           </div>
         ) : (
           <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
@@ -869,7 +985,7 @@ export function ResourceLibraryView() {
               return (
                 <section
                   key={group.key}
-                  className={`rounded-2xl border p-4 space-y-3 shadow-xs ${
+                  className={`beliver-cv-auto rounded-2xl border p-4 space-y-3 shadow-xs ${
                     group.subject
                       ? `${subTheme.softBgCls} ${subTheme.borderCls}`
                       : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900'
@@ -992,7 +1108,7 @@ export function ResourceLibraryView() {
                           }}
                           className={`rounded-xl border p-2.5 flex flex-wrap items-center justify-between gap-2 ${style.rowCls}`}
                         >
-                          <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                          <div className="flex items-start gap-2.5 min-w-[180px] flex-1">
                             <span
                               className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-extrabold shrink-0 mt-0.5 ${style.badgeCls}`}
                             >

@@ -436,6 +436,8 @@ export interface InnerBrowserTab {
   desktopMode: boolean;
   zoom: number;
   createdAt: number;
+  /** User Keep-Awake lock protecting this inner tab from warm-freeze deep sleep */
+  locked?: boolean;
 }
 
 export interface InnerBrowserPaneState {
@@ -741,6 +743,7 @@ export function readBrowserPaneTabs(
               desktopMode: typeof t.desktopMode === 'boolean' ? t.desktopMode : true,
               zoom: typeof t.zoom === 'number' ? Math.max(0.5, Math.min(2.2, t.zoom)) : 1,
               createdAt: typeof t.createdAt === 'number' ? t.createdAt : Date.now(),
+              locked: Boolean(t.locked),
             };
           });
         if (sanitizedTabs.length > 0) {
@@ -1499,6 +1502,222 @@ export function computeNativeWebViewOccluders(
   }
   return result;
 }
+
+// ============================================================================
+// Android / Samsung / OnePlus 4-Stage Internal Multi-Tab Browser Sleep Engine
+// ============================================================================
+
+export type InnerBrowserTabLifecycleTier =
+  | 'active'
+  | 'locked'
+  | 'warm-frozen'
+  | 'deep-sleep';
+
+export interface EvaluateInnerBrowserLifecycleInput {
+  tabs: InnerBrowserTab[];
+  activeTabId: string;
+  lastActiveAtMap?: Record<string, number>;
+  hardwareTier?: 'compact' | 'standard' | 'performance' | 'flagship';
+  pressureLevel?: 0 | 1 | 2 | 3;
+  nowMs?: number;
+  warmSleepAfterMs?: number;
+  /** Default true: untouched restored non-active inner tabs boot dormant (0% CPU/RAM) */
+  coldStartLazyBoot?: boolean;
+}
+
+export interface InnerBrowserLifecyclePlan {
+  tierByInnerTabId: Record<string, InnerBrowserTabLifecycleTier>;
+  /** Inner tab IDs whose native WebView should remain allocated (active + locked + warm-frozen) */
+  keepLiveInnerTabIds: string[];
+  /** Inner tab IDs protected from background memory trimming (active + user-locked) */
+  protectedInnerTabIds: string[];
+  /** Inner tab IDs that are in Deep Sleep (0% RAM / 0% CPU — URL & history preserved) */
+  sleepingInnerTabIds: string[];
+  maxWarmInnerTabs: number;
+  warmSleepAfterMs: number;
+  counts: {
+    active: number;
+    locked: number;
+    warmFrozen: number;
+    deepSleep: number;
+  };
+}
+
+const INNER_WARM_CAP_BY_TIER: Record<'compact' | 'standard' | 'performance' | 'flagship', number> = {
+  compact: 1,
+  standard: 2,
+  performance: 3,
+  flagship: 4,
+};
+
+const INNER_GRACE_MS_BY_TIER: Record<'compact' | 'standard' | 'performance' | 'flagship', number> = {
+  compact: 180_000, // 3 min
+  standard: 240_000, // 4 min
+  performance: 300_000, // 5 min
+  flagship: 300_000, // 5 min
+};
+
+export function toggleInnerBrowserTabLock(
+  state: InnerBrowserPaneState,
+  innerTabId: string,
+  forceLocked?: boolean
+): InnerBrowserPaneState {
+  let changed = false;
+  const nextTabs = state.tabs.map((tab) => {
+    if (tab.id !== innerTabId) return tab;
+    const nextLocked = forceLocked !== undefined ? forceLocked : !tab.locked;
+    if (Boolean(tab.locked) === nextLocked) return tab;
+    changed = true;
+    return { ...tab, locked: nextLocked };
+  });
+  return changed ? { ...state, tabs: nextTabs } : state;
+}
+
+export function evaluateInnerBrowserTabsLifecycle(
+  input: EvaluateInnerBrowserLifecycleInput
+): InnerBrowserLifecyclePlan {
+  const {
+    tabs,
+    activeTabId,
+    lastActiveAtMap = {},
+    hardwareTier = 'standard',
+    pressureLevel = 0,
+    nowMs = Date.now(),
+    coldStartLazyBoot = true,
+  } = input;
+
+  let maxWarmInnerTabs = INNER_WARM_CAP_BY_TIER[hardwareTier] ?? 2;
+  let warmSleepAfterMs =
+    typeof input.warmSleepAfterMs === 'number'
+      ? input.warmSleepAfterMs
+      : INNER_GRACE_MS_BY_TIER[hardwareTier] ?? 240_000;
+
+  if (pressureLevel === 1) {
+    maxWarmInnerTabs = Math.max(1, maxWarmInnerTabs - 1);
+    warmSleepAfterMs = Math.max(60_000, Math.round(warmSleepAfterMs * 0.5));
+  } else if (pressureLevel >= 2) {
+    maxWarmInnerTabs = 0;
+    warmSleepAfterMs = 0;
+  }
+
+  const tierByInnerTabId: Record<string, InnerBrowserTabLifecycleTier> = {};
+  const warmCandidates: Array<{ id: string; lastActive: number }> = [];
+
+  for (const tab of tabs) {
+    if (tab.id === activeTabId) {
+      tierByInnerTabId[tab.id] = 'active';
+      continue;
+    }
+
+    // New Tab / Home pages have no native WebView or heavy iframe; never consume warm RAM slots
+    if (isBrowserHomeUrl(tab.url)) {
+      tierByInnerTabId[tab.id] = 'deep-sleep';
+      continue;
+    }
+
+    const lastActive = lastActiveAtMap[tab.id] ?? 0;
+
+    // Cold-Start Lazy Boot: untouched restored non-active inner tabs boot dormant at 0% battery/RAM
+    if (coldStartLazyBoot && lastActive <= 0) {
+      tierByInnerTabId[tab.id] = 'deep-sleep';
+      continue;
+    }
+
+    // User-locked inner tabs stay protected unless under Level 3 Critical crash shield
+    if (tab.locked && pressureLevel < 3) {
+      tierByInnerTabId[tab.id] = 'locked';
+      continue;
+    }
+
+    const inactiveMs = lastActive > 0 ? Math.max(0, nowMs - lastActive) : 0;
+    if (warmSleepAfterMs === 0 || (lastActive > 0 && inactiveMs >= warmSleepAfterMs)) {
+      tierByInnerTabId[tab.id] = 'deep-sleep';
+      continue;
+    }
+
+    warmCandidates.push({ id: tab.id, lastActive });
+  }
+
+  // Keep most recently visited unlocked inner tabs warm-frozen up to the RAM-tier cap
+  warmCandidates.sort((a, b) => b.lastActive - a.lastActive);
+  warmCandidates.forEach((cand, idx) => {
+    tierByInnerTabId[cand.id] = idx < maxWarmInnerTabs ? 'warm-frozen' : 'deep-sleep';
+  });
+
+  const keepLiveInnerTabIds: string[] = [];
+  const protectedInnerTabIds: string[] = [];
+  const sleepingInnerTabIds: string[] = [];
+  const counts = { active: 0, locked: 0, warmFrozen: 0, deepSleep: 0 };
+
+  for (const tab of tabs) {
+    const tier = tierByInnerTabId[tab.id] || 'deep-sleep';
+    if (tier === 'active') {
+      counts.active += 1;
+      if (!isBrowserHomeUrl(tab.url)) {
+        keepLiveInnerTabIds.push(tab.id);
+        protectedInnerTabIds.push(tab.id);
+      }
+    } else if (tier === 'locked') {
+      counts.locked += 1;
+      keepLiveInnerTabIds.push(tab.id);
+      protectedInnerTabIds.push(tab.id);
+    } else if (tier === 'warm-frozen') {
+      counts.warmFrozen += 1;
+      keepLiveInnerTabIds.push(tab.id);
+    } else {
+      counts.deepSleep += 1;
+      sleepingInnerTabIds.push(tab.id);
+    }
+  }
+
+  return {
+    tierByInnerTabId,
+    keepLiveInnerTabIds,
+    protectedInnerTabIds,
+    sleepingInnerTabIds,
+    maxWarmInnerTabs,
+    warmSleepAfterMs,
+    counts,
+  };
+}
+
+// Shared session activity registry for inner browser tabs across Canvas panes & PersistentWebDriveLayer
+const innerBrowserActivityMap: Record<string, number> = {};
+const innerBrowserActivityListeners = new Set<() => void>();
+
+export function recordInnerBrowserTabActive(innerTabId: string, nowMs: number = Date.now()): void {
+  if (!innerTabId) return;
+  const prev = innerBrowserActivityMap[innerTabId] || 0;
+  innerBrowserActivityMap[innerTabId] = nowMs;
+  if (prev === 0 || nowMs - prev >= 1000) {
+    innerBrowserActivityListeners.forEach((fn) => fn());
+  }
+}
+
+export function getInnerBrowserActivitySnapshot(): Record<string, number> {
+  return { ...innerBrowserActivityMap };
+}
+
+export function pruneInnerBrowserActivity(validInnerTabIds: Set<string>): void {
+  let removed = false;
+  for (const id of Object.keys(innerBrowserActivityMap)) {
+    if (!validInnerTabIds.has(id)) {
+      delete innerBrowserActivityMap[id];
+      removed = true;
+    }
+  }
+  if (removed) {
+    innerBrowserActivityListeners.forEach((fn) => fn());
+  }
+}
+
+export function subscribeInnerBrowserActivity(listener: () => void): () => void {
+  innerBrowserActivityListeners.add(listener);
+  return () => {
+    innerBrowserActivityListeners.delete(listener);
+  };
+}
+
 
 
 

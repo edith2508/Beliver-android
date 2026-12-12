@@ -120,7 +120,7 @@ const NoteCardItem = React.memo(function NoteCardItemInner({
     <div
       {...cardLaunchProps}
       data-testid={`note-card-${n.id}`}
-      className={`p-3 rounded-xl border shadow-xs transition-colors flex gap-2.5 ${
+      className={`beliver-cv-auto p-3 rounded-xl border shadow-xs transition-colors flex gap-2.5 ${
         isSelected
           ? 'bg-indigo-50/80 dark:bg-indigo-950/35 border-indigo-400 dark:border-indigo-700 ring-1 ring-indigo-500/20'
           : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 hover:border-indigo-300 dark:hover:border-indigo-700'

@@ -23,6 +23,7 @@ import {
   saveRollingAutoBackupNative,
 } from '../../lib/androidBridge';
 import {
+  formatAutoBackupCountsSummary,
   readAutoBackupConfig,
   readLocalAutoBackupSnapshot,
   recordAutoBackupRun,
@@ -98,12 +99,26 @@ export function BackupVaultModal() {
       const todayISO = formatLocalDateISO();
       const nativeRes = await saveRollingAutoBackupNative(todayISO, json);
       writeLocalAutoBackupSnapshot(json);
-      const nextCfg = recordAutoBackupRun(autoBackupCfg, {
-        dateISO: todayISO,
-        savedAt: Date.now(),
-        filename: nativeRes.filename,
-        location: nativeRes.saved ? 'android-documents' : 'local-vault',
+      const summaryText = formatAutoBackupCountsSummary({
+        subjects: subjects.length,
+        topics: topics.length,
+        notes: notes.filter((n) => !n.trashed).length,
+        flashcards: flashcards.length,
       });
+      const nextCfg = recordAutoBackupRun(
+        autoBackupCfg,
+        {
+          dateISO: todayISO,
+          savedAt: Date.now(),
+          filename: nativeRes.filename,
+          location: nativeRes.saved ? 'android-documents' : 'local-vault',
+          summaryText,
+        },
+        {
+          summaryText,
+          queueNextOpenNotice: false,
+        }
+      );
       setAutoBackupCfg(nextCfg);
       writeAutoBackupConfig(nextCfg);
       showToast(
@@ -570,8 +585,8 @@ export function BackupVaultModal() {
                 </div>
                 <p className="text-[11px] text-slate-600 dark:text-slate-400">
                   {isNativeAndroid()
-                    ? 'Saves a rolling 7-day backup automatically into Android Documents/BELIVER/auto-backups/.'
-                    : 'Automatically saves a daily safety snapshot locally (and writes to Android Documents on APK).'}
+                    ? 'Saves a rolling 7-day backup automatically into Android Documents/BELIVER/auto-backups/ and notifies you in-app on next open.'
+                    : 'Automatically saves a daily safety snapshot locally (and notifies you in-app the next time you open BELIVER).'}
                 </p>
               </div>
               <label className="inline-flex items-center gap-2 text-xs font-bold cursor-pointer">

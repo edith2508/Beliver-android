@@ -35,7 +35,7 @@ export const DEFAULT_CANVAS_STUDY_SETTINGS: CanvasStudySettings = {
   browserLinkOpenPolicy: 'same-tab',
   browserClipConnectionPolicy: 'auto-append-companion-note',
   idleMemorySaver: true,
-  windowPowerProfile: 'balanced',
+  windowPowerProfile: 'adaptive',
 };
 
 function validSplitMode(v: unknown): CanvasSplitPolicyMode {
@@ -95,11 +95,12 @@ function validBrowserClipConnectionPolicy(v: unknown): CanvasBrowserClipConnecti
 
 function validWindowPowerProfile(
   v: unknown,
-  legacyBgPolicy?: CanvasBrowserBackgroundPolicy
+  _legacyBgPolicy?: CanvasBrowserBackgroundPolicy
 ): CanvasWindowPowerProfile {
-  if (v === 'cool-saver' || v === 'balanced' || v === 'keep-warm') return v;
-  if (legacyBgPolicy === 'keep-warm') return 'balanced';
-  return 'balanced';
+  if (v === 'adaptive' || v === 'cool-saver' || v === 'high-multitask') return v;
+  if (v === 'keep-warm') return 'high-multitask';
+  if (v === 'balanced') return 'adaptive';
+  return 'adaptive';
 }
 
 export function sanitizeCanvasStudySettings(

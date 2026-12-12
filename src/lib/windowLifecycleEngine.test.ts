@@ -1,310 +1,360 @@
-import assert from 'node:assert/strict';
 import test from 'node:test';
+import assert from 'node:assert/strict';
 import {
-  computeVisibleStageTabIds,
+  moveTabBetweenSplitAndFloatPure,
+  openMaterialInOpenCanvasPure,
+  toggleTwoSplitVirtualSpacePure,
+} from './openCanvasEngine';
+import { classifyDeviceHardwareTier } from './deviceMemoryTelemetry';
+import {
   enforceFloatingWindowActiveCapPure,
   evaluateWindowLifecyclePlan,
+  getWindowActivitySnapshot,
+  pruneWindowActivityRegistry,
+  recordWindowTabsActive,
   resolveWindowPowerBudget,
 } from './windowLifecycleEngine';
 import { DEFAULT_CANVAS_STUDY_SETTINGS } from './canvasSettingsEngine';
-import {
-  applyCanvasSettingsToWorkspacePure,
-  deriveOpenCanvasStageState,
-  hideTabToIdleOpenCanvasPure,
-  moveTabBetweenSplitAndFloatPure,
-  openMaterialInOpenCanvasPure,
-  parkTabToBottomDockPure,
-  toggleTwoSplitVirtualSpacePure,
-} from './openCanvasEngine';
-import type { CanvasWorkspaceState } from '../types/study';
+import type { CanvasFloatingWindow, CanvasWorkspaceState } from '../types/study';
 
-function makeEmptyWorkspace(): CanvasWorkspaceState {
+function createInitialCanvasWorkspace(): CanvasWorkspaceState {
   return {
     tabs: [],
     paneTabIds: [null, null, null, null],
     activePaneIndex: 0,
     layoutMode: 'single',
     splitRatio: 50,
+    splitTree: { id: 'leaf-0', type: 'leaf', tabId: null },
+    activeSplitLeafId: 'leaf-0',
     floatingWindows: [],
     dockedTabIds: [],
-    hibernatedTabIds: [],
-    canvasSettings: { ...DEFAULT_CANVAS_STUDY_SETTINGS },
-    videoSessions: {},
+    lockedTabIds: [],
+    supportingTabIds: [],
+    extendedWindows: [],
+    openCanvasVirtual2: false,
+    openCanvasFocusSlot: 0,
+    openCanvasTopRowRatio: 60,
+    openCanvasSplit3Focus: 'top-pair',
+    openCanvasSoloFullTabId: null,
+    openCanvasLiveFullView: false,
   };
 }
 
-test('resolveWindowPowerBudget maps cool-saver, balanced, and keep-warm profiles accurately', () => {
-  const cool = resolveWindowPowerBudget({
-    settings: { ...DEFAULT_CANVAS_STUDY_SETTINGS, windowPowerProfile: 'cool-saver' },
-    isNativeAndroid: true,
+function openWeb(state: CanvasWorkspaceState, id: string, title: string, destination: 'split' | 'dock' | 'floating' = 'split') {
+  return openMaterialInOpenCanvasPure(state, {
+    kind: 'web',
+    entityId: id,
+    title,
+    url: `https://example.com/${id}`,
+    destination,
   });
-  assert.equal(cool.maxWarmWeb, 0);
-  assert.equal(cool.maxWarmVideo, 0);
-  assert.equal(cool.maxNativeWebViews, 2);
-  assert.equal(cool.maxVisibleFloating, 1);
+}
 
-  const balanced = resolveWindowPowerBudget({
-    settings: { ...DEFAULT_CANVAS_STUDY_SETTINGS, windowPowerProfile: 'balanced' },
-    isNativeAndroid: true,
+function openYoutube(state: CanvasWorkspaceState, id: string, title: string, destination: 'split' | 'dock' | 'floating' = 'split') {
+  return openMaterialInOpenCanvasPure(state, {
+    kind: 'youtube',
+    entityId: id,
+    title,
+    url: `https://www.youtube.com/watch?v=${id}`,
+    destination,
   });
-  assert.equal(balanced.maxWarmWeb, 1);
-  assert.equal(balanced.maxWarmVideo, 0);
-  assert.equal(balanced.maxNativeWebViews, 3);
-  assert.equal(balanced.maxVisibleFloating, 2);
+}
 
-  const keepWarmDesktop = resolveWindowPowerBudget({
-    settings: { ...DEFAULT_CANVAS_STUDY_SETTINGS, windowPowerProfile: 'keep-warm' },
-    isNativeAndroid: false,
-  });
-  assert.equal(keepWarmDesktop.maxWarmWeb, 2);
-  assert.equal(keepWarmDesktop.maxWarmVideo, 1);
-  assert.equal(keepWarmDesktop.maxNativeWebViews, 4);
-  assert.equal(keepWarmDesktop.maxVisibleFloating, 3);
+test('classifyDeviceHardwareTier maps RAM cleanly across 4 Android/Web hardware tiers', () => {
+  assert.equal(classifyDeviceHardwareTier({ totalRamGb: 4, isNativeAndroid: true }), 'compact');
+  assert.equal(classifyDeviceHardwareTier({ totalRamGb: 6, isNativeAndroid: true }), 'standard');
+  assert.equal(classifyDeviceHardwareTier({ totalRamGb: 8, isNativeAndroid: true }), 'performance');
+  assert.equal(classifyDeviceHardwareTier({ totalRamGb: 12, isNativeAndroid: true }), 'flagship');
+  assert.equal(classifyDeviceHardwareTier({ totalRamGb: null, hardwareConcurrency: 4 }), 'compact');
+  assert.equal(classifyDeviceHardwareTier({ totalRamGb: null, hardwareConcurrency: 8 }), 'standard');
 });
 
-test('computeVisibleStageTabIds excludes off-screen Expanded Mode and Solo-Full siblings', () => {
-  let ws = makeEmptyWorkspace();
-  const a = openMaterialInOpenCanvasPure(ws, {
-    kind: 'web',
-    entityId: 'w1',
-    title: 'Web 1',
-    url: 'https://example.com/1',
-    destination: 'split',
-  });
-  ws = a.nextState;
-  const b = openMaterialInOpenCanvasPure(ws, {
-    kind: 'web',
-    entityId: 'w2',
-    title: 'Web 2',
-    url: 'https://example.com/2',
-    destination: 'split',
-  });
-  ws = b.nextState;
+test('graceful switching: idle, docked, paused video & section switches stay warm-frozen (never instant killed)', () => {
+  let ws = createInitialCanvasWorkspace();
+  const r1 = openWeb(ws, 'w1', 'Web 1', 'split');
+  ws = r1.nextState;
+  const r2 = openYoutube(ws, 'vid12345678', 'Paused Lecture', 'split');
+  ws = r2.nextState;
+  const r3 = openWeb(ws, 'w3', 'Docked Web', 'dock');
+  ws = r3.nextState;
 
-  // Normal 2-split: both panes visible
-  assert.deepEqual(computeVisibleStageTabIds(deriveOpenCanvasStageState(ws)), [
-    a.tab.id,
-    b.tab.id,
-  ]);
+  // Hide r1 to idle top bar (simulating user switching tabs!)
+  const now = 1_000_000;
+  const lastActive = {
+    [r1.tab.id]: now - 15_000, // switched 15s ago
+    [r2.tab.id]: now - 10_000,
+    [r3.tab.id]: now - 20_000,
+  };
 
-  // Expanded Mode (virtual2): b was most recently opened so slot 1 is focused -> ONLY b is visibly painted
+  // Switch away to Smart Notes (inCanvasSection = false) for 15 seconds on a 12GB tablet
+  const planInNotes = evaluateWindowLifecyclePlan({
+    workspace: ws,
+    inCanvasSection: false,
+    hardwareTier: 'flagship',
+    lastActiveAtMap: lastActive,
+    nowMs: now,
+  });
+
+  // NONE of the recently used tabs should be killed! All should be warm-cached for instant return.
+  assert.equal(planInNotes.tierByTabId[r1.tab.id], 'warm-cached');
+  assert.equal(planInNotes.tierByTabId[r2.tab.id], 'warm-cached');
+  assert.equal(planInNotes.tierByTabId[r3.tab.id], 'warm-cached');
+
+  // After 6 minutes untouched (beyond 5 min flagship grace), unlocked tabs gracefully enter cold-sleep
+  const planAfterGrace = evaluateWindowLifecyclePlan({
+    workspace: ws,
+    inCanvasSection: false,
+    hardwareTier: 'flagship',
+    lastActiveAtMap: lastActive,
+    nowMs: now + 360_000,
+  });
+  assert.equal(planAfterGrace.tierByTabId[r1.tab.id], 'cold-sleep');
+  assert.equal(planAfterGrace.tierByTabId[r2.tab.id], 'cold-sleep');
+  assert.equal(planAfterGrace.tierByTabId[r3.tab.id], 'cold-sleep');
+});
+
+test('brief Android app switch (e.g. checking OTP for 30s) preserves active tabs warm-frozen', () => {
+  let ws = createInitialCanvasWorkspace();
+  const r1 = openWeb(ws, 'w1', 'Portal Sign-In', 'split');
+  ws = r1.nextState;
+
+  const bgStart = 2_000_000;
+  const lastActive = { [r1.tab.id]: bgStart };
+
+  // 30 seconds in another app -> still warm-cached (within 2-3 min app background grace!)
+  const briefSwitch = evaluateWindowLifecyclePlan({
+    workspace: ws,
+    inCanvasSection: true,
+    appBackgrounded: true,
+    appBackgroundedSinceMs: bgStart,
+    hardwareTier: 'performance',
+    lastActiveAtMap: lastActive,
+    nowMs: bgStart + 30_000,
+  });
+  assert.equal(briefSwitch.tierByTabId[r1.tab.id], 'warm-cached');
+
+  // 4 minutes in another app -> gracefully sleeps to protect battery
+  const longAway = evaluateWindowLifecyclePlan({
+    workspace: ws,
+    inCanvasSection: true,
+    appBackgrounded: true,
+    appBackgroundedSinceMs: bgStart,
+    hardwareTier: 'performance',
+    lastActiveAtMap: lastActive,
+    nowMs: bgStart + 240_000,
+  });
+  assert.equal(longAway.tierByTabId[r1.tab.id], 'cold-sleep');
+});
+
+test('user-locked Keep-Awake windows resist inactivity timeout and pressure levels 0..2', () => {
+  let ws = createInitialCanvasWorkspace();
+  const r1 = openWeb(ws, 'w1', 'Active Tab', 'split');
+  ws = r1.nextState;
+  const r2 = openWeb(ws, 'w2', 'Locked Portal', 'dock');
+  ws = r2.nextState;
+  const r3 = openWeb(ws, 'w3', 'Unlocked Dock', 'dock');
+  ws = r3.nextState;
+  ws = { ...ws, lockedTabIds: [r2.tab.id] };
+
+  const now = 5_000_000;
+  // Even after 20 minutes untouched AND under Level 2 Low Memory pressure:
+  // Locked tab stays user-locked; unlocked tab goes to cold-sleep!
+  const plan = evaluateWindowLifecyclePlan({
+    workspace: ws,
+    inCanvasSection: true,
+    hardwareTier: 'compact',
+    pressureLevel: 2,
+    lastActiveAtMap: {
+      [r2.tab.id]: now - 1_200_000,
+      [r3.tab.id]: now - 5_000,
+    },
+    nowMs: now,
+  });
+
+  assert.equal(plan.tierByTabId[r1.tab.id], 'foreground');
+  assert.equal(plan.tierByTabId[r2.tab.id], 'user-locked');
+  assert.equal(plan.tierByTabId[r3.tab.id], 'cold-sleep');
+  assert.ok(plan.protectedTabIds.includes(r2.tab.id));
+  assert.ok(plan.mountedWebTabIds.includes(r2.tab.id));
+  assert.ok(!plan.mountedWebTabIds.includes(r3.tab.id));
+});
+
+test('playing YouTube stays audio-exempt off-screen and in other sections', () => {
+  let ws = createInitialCanvasWorkspace();
+  const r1 = openYoutube(ws, 'dQw4w9WgXcQ', 'Physics Lecture', 'split');
+  ws = r1.nextState;
+  const r2 = openWeb(ws, 'w2', 'Reference', 'split');
+  ws = r2.nextState;
+
   ws = toggleTwoSplitVirtualSpacePure(ws, true);
-  assert.deepEqual(computeVisibleStageTabIds(deriveOpenCanvasStageState(ws)), [b.tab.id]);
-
-  // Solo Full-Screen on slot 0 -> ONLY a is visibly painted
-  ws = { ...ws, openCanvasSoloFullTabId: a.tab.id };
-  assert.deepEqual(computeVisibleStageTabIds(deriveOpenCanvasStageState(ws)), [a.tab.id]);
-});
-
-test('evaluateWindowLifecyclePlan puts idle tabs and paused hidden YouTube tabs straight to cold-sleep while protecting playing lectures', () => {
-  let ws = makeEmptyWorkspace();
-  const web1 = openMaterialInOpenCanvasPure(ws, {
-    kind: 'web',
-    entityId: 'w1',
-    title: 'Active Web',
-    url: 'https://example.com/active',
-    destination: 'split',
-  });
-  ws = web1.nextState;
-
-  const web2 = openMaterialInOpenCanvasPure(ws, {
-    kind: 'web',
-    entityId: 'w2',
-    title: 'Idle Web',
-    url: 'https://example.com/idle',
-    destination: 'split',
-  });
-  ws = web2.nextState;
-
-  const ytPlaying = openMaterialInOpenCanvasPure(ws, {
-    kind: 'youtube',
-    entityId: 'yt1',
-    title: 'Playing Lecture',
-    url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
-    destination: 'dock',
-  });
-  ws = ytPlaying.nextState;
-
-  const ytPaused = openMaterialInOpenCanvasPure(ws, {
-    kind: 'youtube',
-    entityId: 'yt2',
-    title: 'Paused Lecture',
-    url: 'https://www.youtube.com/watch?v=abcdefghijk',
-    destination: 'dock',
-  });
-  ws = ytPaused.nextState;
-
-  // Hide web2 to Idle Top Bar
-  ws = hideTabToIdleOpenCanvasPure(ws, web2.tab.id);
-
-  // Mark ytPlaying as actively playing, ytPaused as paused
   ws = {
     ...ws,
     videoSessions: {
       'yt:dQw4w9WgXcQ': {
         key: 'yt:dQw4w9WgXcQ',
-        tabId: ytPlaying.tab.id,
         seconds: 120,
         playbackState: 'playing',
-      },
-      'yt:abcdefghijk': {
-        key: 'yt:abcdefghijk',
-        tabId: ytPaused.tab.id,
-        seconds: 45,
-        playbackState: 'paused',
+        playbackRate: 1.25,
       },
     },
   };
 
   const plan = evaluateWindowLifecyclePlan({
     workspace: ws,
-    inCanvasSection: true,
-    isNativeAndroid: true,
-    nowMs: 100_000,
-  });
-
-  assert.equal(plan.tierByTabId[web1.tab.id], 'foreground');
-  assert.equal(plan.tierByTabId[web2.tab.id], 'cold-sleep');
-  assert.equal(plan.tierByTabId[ytPlaying.tab.id], 'audio-exempt');
-  assert.equal(plan.tierByTabId[ytPaused.tab.id], 'cold-sleep');
-
-  assert.deepEqual(plan.mountedWebTabIds, [web1.tab.id]);
-  assert.deepEqual(plan.mountedYoutubeTabIds, [ytPlaying.tab.id]);
-
-  // Even when leaving Canvas Study for Notes, playing lecture remains audio-exempt!
-  const crossSectionPlan = evaluateWindowLifecyclePlan({
-    workspace: ws,
     inCanvasSection: false,
-    isNativeAndroid: true,
-    nowMs: 100_000,
+    hardwareTier: 'compact',
+    pressureLevel: 2,
+    nowMs: 9_000_000,
   });
-  assert.equal(crossSectionPlan.tierByTabId[ytPlaying.tab.id], 'audio-exempt');
-  assert.equal(crossSectionPlan.tierByTabId[ytPaused.tab.id], 'cold-sleep');
-  assert.equal(crossSectionPlan.tierByTabId[web2.tab.id], 'cold-sleep');
+
+  assert.equal(plan.tierByTabId[r1.tab.id], 'audio-exempt');
+  assert.ok(plan.mountedYoutubeTabIds.includes(r1.tab.id));
 });
 
-test('evaluateWindowLifecyclePlan enforces LRU warm cache budget, inactivity auto-sleep, and cool-saver zero-warm policy', () => {
-  let ws = makeEmptyWorkspace();
-  const w1 = openMaterialInOpenCanvasPure(ws, {
-    kind: 'web',
-    entityId: 'w1',
-    title: 'Stage Web',
-    url: 'https://example.com/1',
-    destination: 'split',
+test('hardware RAM tiers scale warm pool and lock advisory cleanly', () => {
+  const compactBudget = resolveWindowPowerBudget({
+    settings: DEFAULT_CANVAS_STUDY_SETTINGS,
+    hardwareTier: 'compact',
+    pressureLevel: 0,
   });
+  const flagshipBudget = resolveWindowPowerBudget({
+    settings: DEFAULT_CANVAS_STUDY_SETTINGS,
+    hardwareTier: 'flagship',
+    pressureLevel: 0,
+  });
+
+  assert.ok(flagshipBudget.maxWarmWeb > compactBudget.maxWarmWeb);
+  assert.ok(flagshipBudget.maxNativeWebViews > compactBudget.maxNativeWebViews);
+  assert.ok(flagshipBudget.warmSleepAfterMs >= 300_000);
+  assert.ok(compactBudget.warmSleepAfterMs >= 180_000);
+
+  // Locking more heavy windows than recommended triggers a friendly non-blocking advisory
+  let ws = createInitialCanvasWorkspace();
+  const w1 = openWeb(ws, 'w1', 'One', 'split');
   ws = w1.nextState;
-
-  const w2 = openMaterialInOpenCanvasPure(ws, {
-    kind: 'web',
-    entityId: 'w2',
-    title: 'Dock Recent Web',
-    url: 'https://example.com/2',
-    destination: 'dock',
-  });
+  const w2 = openWeb(ws, 'w2', 'Two', 'dock');
   ws = w2.nextState;
-
-  const w3 = openMaterialInOpenCanvasPure(ws, {
-    kind: 'web',
-    entityId: 'w3',
-    title: 'Dock Older Web',
-    url: 'https://example.com/3',
-    destination: 'dock',
-  });
+  const w3 = openWeb(ws, 'w3', 'Three', 'dock');
   ws = w3.nextState;
+  ws = { ...ws, lockedTabIds: [w1.tab.id, w2.tab.id, w3.tab.id] };
 
-  const lastActive = {
-    [w1.tab.id]: 100_000,
-    [w2.tab.id]: 95_000, // more recent
-    [w3.tab.id]: 80_000, // older
-  };
-
-  // Balanced mode (maxWarmWeb = 1): keeps w1 foreground + w2 warm-cached, sleeps w3 immediately!
-  const balancedNow = evaluateWindowLifecyclePlan({
+  const compactPlan = evaluateWindowLifecyclePlan({
     workspace: ws,
-    lastActiveAtMap: lastActive,
-    nowMs: 100_000,
+    hardwareTier: 'compact',
+    nowMs: 1000,
   });
-  assert.equal(balancedNow.tierByTabId[w1.tab.id], 'foreground');
-  assert.equal(balancedNow.tierByTabId[w2.tab.id], 'warm-cached');
-  assert.equal(balancedNow.tierByTabId[w3.tab.id], 'cold-sleep');
-  assert.deepEqual(balancedNow.mountedWebTabIds, [w1.tab.id, w2.tab.id]);
-
-  // After 65 seconds of inactivity (> 60s balanced timeout), w2 auto-demotes from warm-cached -> cold-sleep!
-  const balancedLater = evaluateWindowLifecyclePlan({
-    workspace: ws,
-    lastActiveAtMap: lastActive,
-    nowMs: 165_000,
-  });
-  assert.equal(balancedLater.tierByTabId[w2.tab.id], 'cold-sleep');
-  assert.deepEqual(balancedLater.mountedWebTabIds, [w1.tab.id]);
-
-  // Cool Saver profile: 0 warm hidden tabs immediately, even 1 second after hiding!
-  ws = applyCanvasSettingsToWorkspacePure(ws, { windowPowerProfile: 'cool-saver' }).nextState;
-  const coolPlan = evaluateWindowLifecyclePlan({
-    workspace: ws,
-    lastActiveAtMap: lastActive,
-    nowMs: 96_000,
-  });
-  assert.equal(coolPlan.tierByTabId[w1.tab.id], 'foreground');
-  assert.equal(coolPlan.tierByTabId[w2.tab.id], 'cold-sleep');
-  assert.equal(coolPlan.tierByTabId[w3.tab.id], 'cold-sleep');
-  assert.deepEqual(coolPlan.mountedWebTabIds, [w1.tab.id]);
-
-  // Waking w3 back onto the stage immediately restores it to foreground
-  ws = moveTabBetweenSplitAndFloatPure(ws, w3.tab.id, 'split').nextState;
-  const wokePlan = evaluateWindowLifecyclePlan({
-    workspace: ws,
-    lastActiveAtMap: lastActive,
-    nowMs: 170_000,
-  });
-  assert.equal(wokePlan.tierByTabId[w3.tab.id], 'foreground');
-  assert.ok(wokePlan.mountedWebTabIds.includes(w3.tab.id));
+  assert.ok(compactPlan.lockAdvisory !== null);
+  assert.ok(compactPlan.lockAdvisory!.includes('3 heavy windows'));
 });
 
-test('enforceFloatingWindowActiveCapPure and moveTabBetweenSplitAndFloatPure auto-minimize excess non-pinned floating windows into Edge Rail', () => {
-  const capped = enforceFloatingWindowActiveCapPure({
+test('enforceFloatingWindowActiveCapPure respects active cap and pinned windows', () => {
+  const mkFloat = (tabId: string, zIndex: number, pinnedOnTop = false): CanvasFloatingWindow => ({
+    tabId,
+    x: 20,
+    y: 20,
+    w: 400,
+    h: 320,
+    zIndex,
+    minimized: false,
+    maximized: false,
+    pinnedOnTop,
+  });
+
+  const next = enforceFloatingWindowActiveCapPure({
     floatingWindows: [
-      { tabId: 'f1', x: 10, y: 10, w: 400, h: 300, zIndex: 41, minimized: false },
-      { tabId: 'f2', x: 20, y: 20, w: 400, h: 300, zIndex: 42, minimized: false, pinnedOnTop: true },
-      { tabId: 'f3', x: 30, y: 30, w: 400, h: 300, zIndex: 43, minimized: false },
+      mkFloat('a', 41, false),
+      mkFloat('b', 42, true),
+      mkFloat('c', 43, false),
     ],
-    protectedTabId: 'f3',
+    protectedTabId: 'c',
     maxVisibleFloating: 2,
   });
-  // f1 (oldest non-pinned) is minimized; f2 (pinned) and f3 (newly opened) remain visible
-  assert.equal(capped.find((f) => f.tabId === 'f1')?.minimized, true);
-  assert.equal(capped.find((f) => f.tabId === 'f2')?.minimized, false);
-  assert.equal(capped.find((f) => f.tabId === 'f3')?.minimized, false);
 
-  // Full workspace flow in cool-saver (cap = 1 visible floating window)
-  let ws = makeEmptyWorkspace();
-  ws = applyCanvasSettingsToWorkspacePure(ws, { windowPowerProfile: 'cool-saver' }).nextState;
-  const a = openMaterialInOpenCanvasPure(ws, {
-    kind: 'web',
-    entityId: 'w1',
-    title: 'Float 1',
-    url: 'https://example.com/1',
-    destination: 'floating',
-  });
-  ws = a.nextState;
-  const b = openMaterialInOpenCanvasPure(ws, {
-    kind: 'web',
-    entityId: 'w2',
-    title: 'Float 2',
-    url: 'https://example.com/2',
-    destination: 'floating',
-  });
-  ws = b.nextState;
-  // Float 1 auto-minimized into Edge Rail; Float 2 stays visible
-  assert.equal(ws.floatingWindows?.find((f) => f.tabId === a.tab.id)?.minimized, true);
-  assert.equal(ws.floatingWindows?.find((f) => f.tabId === b.tab.id)?.minimized, false);
+  assert.equal(next.find((f) => f.tabId === 'a')?.minimized, true);
+  assert.equal(next.find((f) => f.tabId === 'b')?.minimized, false);
+  assert.equal(next.find((f) => f.tabId === 'c')?.minimized, false);
 
-  // And because Float 1 is minimized in cool-saver, it immediately enters cold-sleep!
-  const plan = evaluateWindowLifecyclePlan({ workspace: ws });
-  assert.equal(plan.tierByTabId[a.tab.id], 'cold-sleep');
-  assert.equal(plan.tierByTabId[b.tab.id], 'foreground');
-
-  // Verify parking doesn't lose state
-  ws = parkTabToBottomDockPure(ws, b.tab.id).nextState;
-  assert.equal(ws.tabs.some((t) => t.id === b.tab.id), true);
+  // Also test moveTabBetweenSplitAndFloatPure auto-tucks excess non-locked floats
+  let ws = createInitialCanvasWorkspace();
+  ws = { ...ws, canvasSettings: { ...DEFAULT_CANVAS_STUDY_SETTINGS, windowPowerProfile: 'cool-saver' } };
+  const t1 = openWeb(ws, 'f1', 'Float 1', 'floating');
+  ws = t1.nextState;
+  const t2 = openWeb(ws, 'f2', 'Float 2', 'floating');
+  ws = t2.nextState;
+  const t3 = openWeb(ws, 'f3', 'Float 3', 'split');
+  ws = t3.nextState;
+  ws = moveTabBetweenSplitAndFloatPure(ws, t3.tab.id, 'floating').nextState;
+  const visibleFloats = (ws.floatingWindows || []).filter((f) => !f.minimized);
+  assert.equal(visibleFloats.length, 2);
 });
+
+test('cold-start lazy boot: untouched restored windows boot dormant (0% CPU/RAM) until opened', () => {
+  let ws = createInitialCanvasWorkspace();
+  const fg = openWeb(ws, 'fg1', 'Foreground Doc', 'split');
+  ws = fg.nextState;
+  const dock1 = openWeb(ws, 'dk1', 'Docked Portal', 'dock');
+  ws = dock1.nextState;
+  const minFloat = openWeb(ws, 'fl1', 'Minimized Float', 'floating');
+  ws = minFloat.nextState;
+  ws = {
+    ...ws,
+    floatingWindows: (ws.floatingWindows || []).map((fw) =>
+      fw.tabId === minFloat.tab.id ? { ...fw, minimized: true } : fw
+    ),
+    lockedTabIds: [dock1.tab.id],
+  };
+
+  // 1) App cold-starts onto Dashboard / Today's Brief (inCanvasSection = false) with empty lastActiveAtMap:
+  // ZERO Canvas web windows should mount eagerly at startup!
+  const coldDashPlan = evaluateWindowLifecyclePlan({
+    workspace: ws,
+    inCanvasSection: false,
+    hardwareTier: 'flagship',
+    lastActiveAtMap: {},
+    nowMs: 100_000,
+  });
+  assert.equal(coldDashPlan.mountedWebTabIds.length, 0);
+  assert.equal(coldDashPlan.tierByTabId[fg.tab.id], 'cold-sleep');
+  assert.equal(coldDashPlan.tierByTabId[dock1.tab.id], 'cold-sleep');
+  assert.equal(coldDashPlan.tierByTabId[minFloat.tab.id], 'cold-sleep');
+
+  // 2) User enters Canvas Study for the first time: ONLY physically visible foreground mounts!
+  // Untouched docked & minimized windows stay Cold Dormant (0% battery) until actually opened.
+  const firstCanvasOpenPlan = evaluateWindowLifecyclePlan({
+    workspace: ws,
+    inCanvasSection: true,
+    hardwareTier: 'flagship',
+    lastActiveAtMap: {},
+    nowMs: 100_000,
+  });
+  assert.deepEqual(firstCanvasOpenPlan.mountedWebTabIds, [fg.tab.id]);
+  assert.equal(firstCanvasOpenPlan.tierByTabId[fg.tab.id], 'foreground');
+  assert.equal(firstCanvasOpenPlan.tierByTabId[dock1.tab.id], 'cold-sleep');
+  assert.equal(firstCanvasOpenPlan.tierByTabId[minFloat.tab.id], 'cold-sleep');
+
+  // 3) Once user opens dock1 and minFloat in this session and later switches away:
+  // locked dock1 stays user-locked; unlocked minFloat stays warm-frozen for instant return!
+  const activeSessionPlan = evaluateWindowLifecyclePlan({
+    workspace: ws,
+    inCanvasSection: true,
+    hardwareTier: 'flagship',
+    lastActiveAtMap: {
+      [fg.tab.id]: 100_000,
+      [dock1.tab.id]: 105_000,
+      [minFloat.tab.id]: 108_000,
+    },
+    nowMs: 120_000,
+  });
+  assert.equal(activeSessionPlan.tierByTabId[fg.tab.id], 'foreground');
+  assert.equal(activeSessionPlan.tierByTabId[dock1.tab.id], 'user-locked');
+  assert.equal(activeSessionPlan.tierByTabId[minFloat.tab.id], 'warm-cached');
+
+  // 4) Shared session activity registry records & prunes cleanly
+  recordWindowTabsActive(['tab-a', 'tab-b'], 555_000);
+  assert.equal(getWindowActivitySnapshot()['tab-a'], 555_000);
+  assert.equal(getWindowActivitySnapshot()['tab-b'], 555_000);
+  pruneWindowActivityRegistry(new Set(['tab-a']));
+  assert.equal(getWindowActivitySnapshot()['tab-a'], 555_000);
+  assert.equal(getWindowActivitySnapshot()['tab-b'], undefined);
+});
+

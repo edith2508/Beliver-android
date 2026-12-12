@@ -2,6 +2,7 @@ package com.beliver.studio;
 
 import android.app.Activity;
 import android.app.KeyguardManager;
+import android.content.ComponentCallbacks2;
 import android.content.Context;
 import android.content.Intent;
 import android.graphics.Color;
@@ -175,6 +176,9 @@ public class MainActivity extends BridgeActivity {
             settings.setMediaPlaybackRequiresUserGesture(false);
             settings.setJavaScriptCanOpenWindowsAutomatically(true);
             settings.setSupportMultipleWindows(false);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                settings.setOffscreenPreRaster(false);
+            }
 
             CookieManager cookieManager = CookieManager.getInstance();
             cookieManager.setAcceptCookie(true);
@@ -182,6 +186,38 @@ public class MainActivity extends BridgeActivity {
         }
 
         captureIncomingIntent(getIntent(), false);
+    }
+
+    @Override
+    public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        if (this.bridge == null || this.bridge.getWebView() == null) return;
+        WebView webView = this.bridge.getWebView();
+        String pressure = null;
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_COMPLETE
+                || level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL) {
+            pressure = "critical";
+        } else if (level >= ComponentCallbacks2.TRIM_MEMORY_MODERATE
+                || level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW
+                || level == ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
+            pressure = "moderate";
+        }
+        if (pressure != null) {
+            final String levelStr = pressure;
+            runOnUiThread(() -> {
+                try {
+                    // Release RAM-only WebView image/decode cache while preserving offline disk cache
+                    webView.clearCache(false);
+                    webView.evaluateJavascript(
+                            "(function(){try{window.dispatchEvent(new CustomEvent('beliver-memory-pressure',{detail:{level:'"
+                                    + levelStr
+                                    + "'}}));}catch(e){}})();",
+                            null
+                    );
+                } catch (Exception ignored) {
+                }
+            });
+        }
     }
 
     @Override

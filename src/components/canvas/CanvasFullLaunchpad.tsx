@@ -22,6 +22,7 @@ import {
   Layers,
   LayoutTemplate,
   ListChecks,
+  Lock,
   Maximize2,
   Minimize2,
   PenTool,
@@ -31,11 +32,24 @@ import {
   Sparkles,
   Star,
   Trash2,
+  Unlock,
   Upload,
   X,
   Youtube,
 } from 'lucide-react';
 import { useStudy, type CanvasLaunchpadMode } from '../../context/StudyContext';
+import { isNativeAndroid } from '../../lib/androidBridge';
+import {
+  getDeviceMemorySnapshot,
+  subscribeDeviceMemoryTelemetry,
+  type DeviceMemorySnapshot,
+} from '../../lib/deviceMemoryTelemetry';
+import {
+  evaluateWindowLifecyclePlan,
+  getWindowActivitySnapshot,
+  subscribeWindowActivity,
+  type WindowLifecycleTier,
+} from '../../lib/windowLifecycleEngine';
 import { getSectionMemory, patchSectionMemory } from '../../lib/sectionMemory';
 import {
   buildLaunchpadCatalog,
@@ -154,6 +168,7 @@ export function CanvasFullLaunchpad({
     switchOpenCanvasSides,
     toggleLiveFullView,
     closeCanvasTab,
+    toggleCanvasTabLock,
     createNote,
     createAndOpenNoteInCanvas,
     addResource,
@@ -167,6 +182,45 @@ export function CanvasFullLaunchpad({
     recordLaunchItemUsage,
     showToast,
   } = useStudy();
+
+  const [deviceMemory, setDeviceMemory] = useState<DeviceMemorySnapshot>(() =>
+    getDeviceMemorySnapshot()
+  );
+  const [activityVersion, setActivityVersion] = useState(0);
+
+  useEffect(() => {
+    setDeviceMemory(getDeviceMemorySnapshot());
+    setActivityVersion((v) => v + 1);
+    const unsubMem = subscribeDeviceMemoryTelemetry(() => {
+      setDeviceMemory(getDeviceMemorySnapshot());
+    });
+    const unsubAct = subscribeWindowActivity(() => {
+      setActivityVersion((v) => v + 1);
+    });
+    return () => {
+      unsubMem();
+      unsubAct();
+    };
+  }, []);
+
+  const runningLifecyclePlan = useMemo(
+    () =>
+      evaluateWindowLifecyclePlan({
+        workspace: canvasWorkspace,
+        inCanvasSection: true,
+        isNativeAndroid: isNativeAndroid(),
+        hardwareTier: deviceMemory.hardwareTier,
+        pressureLevel: deviceMemory.pressureLevel,
+        appBackgroundedSinceMs: deviceMemory.appBackgroundedSinceMs,
+        lastActiveAtMap: getWindowActivitySnapshot(),
+      }),
+    [canvasWorkspace, deviceMemory, activityVersion]
+  );
+
+  const lockedTabIdSet = useMemo(
+    () => new Set(canvasWorkspace.lockedTabIds || []),
+    [canvasWorkspace.lockedTabIds]
+  );
 
   const activeCardDrag = useActiveCardDragPayload();
   const effectiveMode = launchpadMode;
@@ -1508,7 +1562,9 @@ export function CanvasFullLaunchpad({
                     Active Application &amp; Window Manager ({runningTabs.length})
                   </h3>
                   <p className="text-[11px] text-[var(--theme-text-muted)] mt-0.5 tabular-nums">
-                    {runningDerived.splitTabIds.length}/3 Split Slots · {runningDerived.floatingWindows.length} Floating Windows
+                    {runningDerived.splitTabIds.length}/3 Split · {runningDerived.floatingWindows.length} Floating ·{' '}
+                    {deviceMemory.summaryLabel} · Grace{' '}
+                    {Math.max(1, Math.round(runningLifecyclePlan.budget.warmSleepAfterMs / 60_000))}m
                   </p>
                 </div>
                 {runningDerived.splitTabIds.length >= 2 && (
@@ -1533,6 +1589,15 @@ export function CanvasFullLaunchpad({
                   </div>
                 )}
               </div>
+
+              {runningLifecyclePlan.lockAdvisory && (
+                <div
+                  data-testid="launchpad-lock-advisory"
+                  className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-800 dark:text-amber-200"
+                >
+                  {runningLifecyclePlan.lockAdvisory}
+                </div>
+              )}
 
               {runningDerived.splitTabIds.length >= 2 && (
                 <form
@@ -1585,6 +1650,21 @@ export function CanvasFullLaunchpad({
                   {runningTabs.map((rt) => {
                     const splitIdx = runningDerived.splitTabIds.indexOf(rt.id);
                     const fw = floatingByTabId.get(rt.id);
+                    const isLocked = lockedTabIdSet.has(rt.id);
+                    const tier: WindowLifecycleTier | undefined =
+                      runningLifecyclePlan.tierByTabId[rt.id];
+                    const tierLabel =
+                      isLocked
+                        ? 'Locked'
+                        : tier === 'foreground'
+                          ? 'Active'
+                          : tier === 'audio-exempt'
+                            ? 'Playing'
+                            : tier === 'warm-cached'
+                              ? 'Frozen'
+                              : tier === 'cold-sleep'
+                                ? 'Sleeping'
+                                : 'Active';
                     const statusLabel =
                       splitIdx === 0
                         ? 'Split Slot 1 (Left)'
@@ -1610,13 +1690,47 @@ export function CanvasFullLaunchpad({
                             <div className="text-xs font-bold truncate text-[var(--theme-text-primary)]">
                               {rt.title}
                             </div>
-                            <div className="text-[11px] font-medium text-[var(--theme-accent)]">
-                              {statusLabel}
+                            <div className="text-[11px] font-medium text-[var(--theme-text-muted)]">
+                              <span className="text-[var(--theme-accent)]">{statusLabel}</span>
+                              <span> · </span>
+                              <span
+                                className={
+                                  isLocked
+                                    ? 'text-amber-600 dark:text-amber-300 font-semibold'
+                                    : ''
+                                }
+                              >
+                                {tierLabel}
+                              </span>
                             </div>
                           </div>
                         </div>
 
                         <div className="flex flex-wrap items-center gap-1 shrink-0">
+                          <button
+                            type="button"
+                            data-testid={`launchpad-lock-btn-${rt.id}`}
+                            aria-pressed={isLocked}
+                            onClick={() => toggleCanvasTabLock(rt.id)}
+                            className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-[11px] font-semibold cursor-pointer whitespace-nowrap transition-colors ${
+                              isLocked
+                                ? 'border-amber-500/50 bg-amber-500/12 text-amber-600 dark:text-amber-300'
+                                : 'border-[var(--theme-border)] bg-[var(--theme-bg-elevated)] hover:border-amber-500/60 text-[var(--theme-text-secondary)]'
+                            }`}
+                            title={
+                              isLocked
+                                ? 'Locked Awake — protected from smart sleep (click to unlock)'
+                                : 'Lock Awake — keep this window in memory'
+                            }
+                          >
+                            {isLocked ? (
+                              <Lock className="w-3 h-3" />
+                            ) : (
+                              <Unlock className="w-3 h-3" />
+                            )}
+                            <span>{isLocked ? 'Locked' : 'Lock'}</span>
+                          </button>
+
                           <button
                             type="button"
                             onClick={() => {

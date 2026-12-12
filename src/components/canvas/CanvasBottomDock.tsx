@@ -14,6 +14,8 @@ import {
   HelpCircle,
   Layers,
   ListChecks,
+  Lock,
+  LockOpen,
   PenTool,
   Pin,
   PinOff,
@@ -87,12 +89,19 @@ export function CanvasBottomDock({
   onDragTabEnd,
 }: CanvasBottomDockProps) {
   const {
+    canvasWorkspace,
     swapDockedCanvasTabToStage,
     dismissDockedCanvasTabToIdle,
     clearAllDockedCanvasTabsToIdle,
     moveTabBetweenSplitAndFloat,
+    toggleCanvasTabLock,
     updateCanvasSettings,
   } = useStudy();
+
+  const lockedTabSet = useMemo(
+    () => new Set(canvasWorkspace.lockedTabIds || []),
+    [canvasWorkspace.lockedTabIds]
+  );
 
   const [revealed, setRevealed] = useState(false);
   const [tileMenu, setTileMenu] = useState<{ tabId: string; x: number; y: number } | null>(null);
@@ -245,6 +254,19 @@ export function CanvasBottomDock({
           moveTabBetweenSplitAndFloat(contextTab.id, 'floating');
           if (!settings.dockPinned) setRevealed(false);
         },
+      },
+      {
+        id: 'dock-lock-awake',
+        label: lockedTabSet.has(contextTab.id)
+          ? 'Unlock (Allow Auto-Sleep)'
+          : 'Lock Awake (Keep in Memory)',
+        icon: lockedTabSet.has(contextTab.id) ? (
+          <Lock className="w-3.5 h-3.5 text-amber-500" />
+        ) : (
+          <LockOpen className="w-3.5 h-3.5 text-[var(--theme-text-muted)]" />
+        ),
+        checked: lockedTabSet.has(contextTab.id),
+        onSelect: () => toggleCanvasTabLock(contextTab.id),
       },
       { id: 'dock-sep', type: 'separator' },
       {
@@ -413,21 +435,54 @@ export function CanvasBottomDock({
                       {meta.badge}
                     </span>
 
-                    <button
-                      type="button"
-                      data-dock-action="true"
-                      data-dock-dismiss="true"
-                      data-testid={`bottom-dock-dismiss-${tab.id}`}
-                      aria-label={`Move ${tab.title} to Idle in Top Bar`}
-                      title={`Park "${tab.title}" to Idle in Top Bar (keeps tab open)`}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        dismissDockedCanvasTabToIdle(tab.id);
-                      }}
-                      className="w-5 h-5 rounded-md inline-flex items-center justify-center text-[var(--theme-text-muted)] hover:bg-amber-500/15 hover:text-amber-600 dark:hover:text-amber-400 cursor-pointer shrink-0 transition-colors"
-                    >
-                      <X className="w-3 h-3" />
-                    </button>
+                    <div className="flex items-center gap-0.5 shrink-0">
+                      <button
+                        type="button"
+                        data-dock-action="true"
+                        data-testid={`dock-lock-btn-${tab.id}`}
+                        aria-pressed={lockedTabSet.has(tab.id)}
+                        aria-label={
+                          lockedTabSet.has(tab.id)
+                            ? `Unlock ${tab.title} to allow auto-sleep`
+                            : `Lock ${tab.title} awake in memory`
+                        }
+                        title={
+                          lockedTabSet.has(tab.id)
+                            ? 'Locked Awake · Tap to unlock'
+                            : 'Lock Awake (keep in memory while parked)'
+                        }
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          toggleCanvasTabLock(tab.id);
+                        }}
+                        className={`w-5 h-5 rounded-md inline-flex items-center justify-center cursor-pointer shrink-0 transition-colors ${
+                          lockedTabSet.has(tab.id)
+                            ? 'bg-amber-500/15 text-amber-600 dark:text-amber-400 hover:bg-amber-500/25'
+                            : 'text-[var(--theme-text-muted)] hover:bg-amber-500/15 hover:text-amber-600 dark:hover:text-amber-400'
+                        }`}
+                      >
+                        {lockedTabSet.has(tab.id) ? (
+                          <Lock className="w-2.5 h-2.5" />
+                        ) : (
+                          <LockOpen className="w-2.5 h-2.5" />
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        data-dock-action="true"
+                        data-dock-dismiss="true"
+                        data-testid={`bottom-dock-dismiss-${tab.id}`}
+                        aria-label={`Move ${tab.title} to Idle in Top Bar`}
+                        title={`Park "${tab.title}" to Idle in Top Bar (keeps tab open)`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          dismissDockedCanvasTabToIdle(tab.id);
+                        }}
+                        className="w-5 h-5 rounded-md inline-flex items-center justify-center text-[var(--theme-text-muted)] hover:bg-amber-500/15 hover:text-amber-600 dark:hover:text-amber-400 cursor-pointer shrink-0 transition-colors"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    </div>
                   </div>
 
                   {/* Row 2: Main 1-Tap Swap Body (Icon + Symmetric Title) */}

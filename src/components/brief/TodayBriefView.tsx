@@ -22,17 +22,7 @@ import {
   Target,
   Zap,
 } from 'lucide-react';
-import {
-  ArcElement,
-  BarController,
-  BarElement,
-  CategoryScale,
-  Chart,
-  DoughnutController,
-  Legend,
-  LinearScale,
-  Tooltip,
-} from 'chart.js';
+import type { Chart as ChartInstance } from 'chart.js';
 import { useStudy } from '../../context/StudyContext';
 import {
   buildConsistencyHeatmap,
@@ -44,21 +34,11 @@ import { addDaysISO, buildDailyBrief, formatLocalDateISO } from '../../lib/sched
 import { getSubjectColorTheme } from '../../lib/subjectColors';
 import { computeQuestStats } from '../../lib/canvasQuestEngine';
 import { getSectionMemory, patchSectionMemory } from '../../lib/sectionMemory';
+import { resolveResourceToCanvasTarget } from '../../lib/studyStudioEngine';
 import { useScrollMemory } from '../../lib/useScrollMemory';
-
-Chart.register(DoughnutController, ArcElement, BarController, BarElement, CategoryScale, LinearScale, Tooltip, Legend);
 
 type RadarFilter = 'all' | 'revisions' | 'study' | 'weak' | 'upcoming';
 type VaultTab = 'notes' | 'docs' | 'cards' | 'mcqs';
-
-const SUBJECT_ACCENTS = [
-  'border-t-indigo-500',
-  'border-t-emerald-500',
-  'border-t-amber-500',
-  'border-t-rose-500',
-  'border-t-cyan-500',
-  'border-t-purple-500',
-];
 
 const SUBJECT_BAR_COLORS = [
   '#6366f1',
@@ -87,6 +67,7 @@ export function TodayBriefView() {
     setSelectedMcqDeckId,
     toggleTopicComplete,
     logTopicRevision,
+    snoozeTopicNextRevision,
     rebalanceOverdue,
     launchTodayInCanvas,
     openTopicAllResourcesInCanvas,
@@ -105,7 +86,30 @@ export function TodayBriefView() {
     showToast,
   } = useStudy();
 
-  const today = formatLocalDateISO();
+  const [today, setToday] = useState<string>(() => formatLocalDateISO());
+
+  // Refresh local date automatically across midnight or when waking tablet from sleep
+  useEffect(() => {
+    const syncDate = () => {
+      const current = formatLocalDateISO();
+      setToday((prev) => (prev === current ? prev : current));
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') syncDate();
+    };
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'hidden') return;
+      syncDate();
+    }, 300_000);
+    window.addEventListener('focus', syncDate);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('focus', syncDate);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, []);
+
   const initialBriefMem = useRef(getSectionMemory().brief).current;
   const [radarFilter, setRadarFilter] = useState<RadarFilter>(initialBriefMem.radarFilter);
   const [vaultTab, setVaultTab] = useState<VaultTab>(initialBriefMem.vaultTab);
@@ -206,77 +210,105 @@ export function TodayBriefView() {
   const budget = preferences.dailyTimeBudget || { lectures: 3, revision: 1.5, recall: 1, mock: 0.5 };
   const budgetTotal = Math.max(0.5, Number((budget.lectures + budget.revision + budget.recall + budget.mock).toFixed(1)));
 
-  // Chart.js visual telemetry
+  // Lazy-loaded Chart.js visual telemetry (loads chart.js chunk only when user expands charts)
   useEffect(() => {
     if (!chartsExpanded) return;
 
-    let doughnutChart: Chart | null = null;
-    let barChart: Chart | null = null;
+    let cancelled = false;
+    let doughnutChart: ChartInstance | null = null;
+    let barChart: ChartInstance | null = null;
 
-    if (doughnutCanvasRef.current) {
-      const ctx = doughnutCanvasRef.current.getContext('2d');
-      if (ctx) {
-        const subjectHours = subjects.map((s) =>
-          topics.filter((t) => t.subjectId === s.id).reduce((sum, t) => sum + (Number(t.hours) || 2), 0)
+    void import('chart.js').then(
+      ({
+        ArcElement,
+        BarController,
+        BarElement,
+        CategoryScale,
+        Chart,
+        DoughnutController,
+        Legend,
+        LinearScale,
+        Tooltip,
+      }) => {
+        if (cancelled) return;
+        Chart.register(
+          DoughnutController,
+          ArcElement,
+          BarController,
+          BarElement,
+          CategoryScale,
+          LinearScale,
+          Tooltip,
+          Legend
         );
-        doughnutChart = new Chart(ctx, {
-          type: 'doughnut',
-          data: {
-            labels: subjects.map((s) => s.code),
-            datasets: [
-              {
-                data: subjectHours,
-                backgroundColor: subjects.map((_, idx) => SUBJECT_BAR_COLORS[idx % SUBJECT_BAR_COLORS.length]),
-                borderWidth: 0,
-              },
-            ],
-          },
-          options: {
-            responsive: true,
-            maintainAspectRatio: false,
-            cutout: '66%',
-            plugins: {
-              legend: {
-                position: 'bottom',
-                labels: { boxWidth: 10, font: { size: 11 } },
-              },
-            },
-          },
-        });
-      }
-    }
 
-    if (weeklyBarCanvasRef.current) {
-      const ctx = weeklyBarCanvasRef.current.getContext('2d');
-      if (ctx) {
-        const last7 = heatmapCells.slice(-7);
-        barChart = new Chart(ctx, {
-          type: 'bar',
-          data: {
-            labels: last7.map((c) => c.label),
-            datasets: [
-              {
-                label: 'Focus Mins',
-                data: last7.map((c) => c.focusMinutes),
-                backgroundColor: '#6366f1',
-                borderRadius: 6,
+        if (doughnutCanvasRef.current) {
+          const ctx = doughnutCanvasRef.current.getContext('2d');
+          if (ctx) {
+            const subjectHours = subjects.map((s) =>
+              topics.filter((t) => t.subjectId === s.id).reduce((sum, t) => sum + (Number(t.hours) || 2), 0)
+            );
+            doughnutChart = new Chart(ctx, {
+              type: 'doughnut',
+              data: {
+                labels: subjects.map((s) => s.code),
+                datasets: [
+                  {
+                    data: subjectHours,
+                    backgroundColor: subjects.map((_, idx) => SUBJECT_BAR_COLORS[idx % SUBJECT_BAR_COLORS.length]),
+                    borderWidth: 0,
+                  },
+                ],
               },
-            ],
-          },
-          options: {
-            responsive: true,
-            maintainAspectRatio: false,
-            plugins: { legend: { display: false } },
-            scales: {
-              y: { beginAtZero: true, ticks: { font: { size: 10 } } },
-              x: { ticks: { font: { size: 10 } } },
-            },
-          },
-        });
+              options: {
+                responsive: true,
+                maintainAspectRatio: false,
+                cutout: '66%',
+                plugins: {
+                  legend: {
+                    position: 'bottom',
+                    labels: { boxWidth: 10, font: { size: 11 } },
+                  },
+                },
+              },
+            });
+          }
+        }
+
+        if (weeklyBarCanvasRef.current) {
+          const ctx = weeklyBarCanvasRef.current.getContext('2d');
+          if (ctx) {
+            const last7 = heatmapCells.slice(-7);
+            barChart = new Chart(ctx, {
+              type: 'bar',
+              data: {
+                labels: last7.map((c) => c.label),
+                datasets: [
+                  {
+                    label: 'Focus Mins',
+                    data: last7.map((c) => c.focusMinutes),
+                    backgroundColor: '#6366f1',
+                    borderRadius: 6,
+                  },
+                ],
+              },
+              options: {
+                responsive: true,
+                maintainAspectRatio: false,
+                plugins: { legend: { display: false } },
+                scales: {
+                  y: { beginAtZero: true, ticks: { font: { size: 10 } } },
+                  x: { ticks: { font: { size: 10 } } },
+                },
+              },
+            });
+          }
+        }
       }
-    }
+    );
 
     return () => {
+      cancelled = true;
       doughnutChart?.destroy();
       barChart?.destroy();
     };
@@ -686,13 +718,23 @@ export function TodayBriefView() {
                         <Play className="w-3 h-3" /> Canvas
                       </button>
                       {kind === 'rev' ? (
-                        <button
-                          type="button"
-                          onClick={() => logTopicRevision(topic.id, 'good')}
-                          className="px-2.5 py-1.5 rounded-lg border border-emerald-300 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 text-[11px] font-bold cursor-pointer"
-                        >
-                          Log Rev
-                        </button>
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => logTopicRevision(topic.id, 'good')}
+                            className="px-2.5 py-1.5 rounded-lg border border-emerald-300 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 text-[11px] font-bold cursor-pointer"
+                          >
+                            Log Rev
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => snoozeTopicNextRevision(topic.id, 1)}
+                            title="Snooze next revision by 1 day"
+                            className="px-2 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 text-[11px] font-semibold hover:border-indigo-400 cursor-pointer"
+                          >
+                            +1d
+                          </button>
+                        </>
                       ) : (
                         <button
                           type="button"
@@ -785,10 +827,19 @@ export function TodayBriefView() {
 
             <div className="space-y-1.5 max-h-36 overflow-y-auto">
               {vaultTab === 'notes' &&
-                notes
-                  .filter((n) => !n.trashed)
-                  .slice(0, 4)
-                  .map((n) => (
+                (() => {
+                  const activeNotes = notes
+                    .filter((n) => !n.trashed)
+                    .sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) || b.updatedAt - a.updatedAt)
+                    .slice(0, 4);
+                  if (activeNotes.length === 0) {
+                    return (
+                      <div className="py-4 text-center text-xs text-slate-500">
+                        No notes yet. Use Quick Capture or + Note above to start.
+                      </div>
+                    );
+                  }
+                  return activeNotes.map((n) => (
                     <button
                       key={n.id}
                       type="button"
@@ -796,84 +847,136 @@ export function TodayBriefView() {
                         setSelectedNoteId(n.id);
                         setActiveSection('notes');
                       }}
-                      className="w-full text-left px-2.5 py-2 rounded-lg border border-slate-200 dark:border-slate-800 hover:border-indigo-400 flex items-center justify-between text-xs cursor-pointer"
+                      className="w-full text-left px-2.5 py-2 rounded-lg border border-slate-200 dark:border-slate-800 hover:border-indigo-400 flex items-center justify-between gap-2 text-xs cursor-pointer"
                     >
-                      <span className="truncate font-semibold">{n.title}</span>
+                      <span className="truncate font-semibold">
+                        {n.pinned ? '📌 ' : ''}
+                        {n.title}
+                      </span>
                       <span className="text-[10px] text-indigo-500 font-bold shrink-0">Open</span>
                     </button>
-                  ))}
+                  ));
+                })()}
               {vaultTab === 'docs' &&
-                resources.slice(0, 4).map((r) => (
-                  <button
-                    key={r.id}
-                    type="button"
-                    onClick={() =>
-                      openInCanvas({
-                        kind: r.kind === 'youtube' ? 'youtube' : r.kind === 'drive' || r.kind === 'web' ? 'web' : 'doc',
-                        entityId: r.id,
-                        title: r.title,
-                        url: r.url || undefined,
-                        targetPane: 'active',
-                      })
-                    }
-                    className="w-full text-left px-2.5 py-2 rounded-lg border border-slate-200 dark:border-slate-800 hover:border-emerald-400 flex items-center justify-between text-xs cursor-pointer"
-                  >
-                    <span className="truncate font-semibold flex items-center gap-1.5">
-                      <FolderOpen className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
-                      {r.title}
-                    </span>
-                    <span className="text-[10px] uppercase text-emerald-600 font-bold shrink-0">{r.kind}</span>
-                  </button>
-                ))}
+                (() => {
+                  const recentDocs = [...resources]
+                    .sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) || b.createdAt - a.createdAt)
+                    .slice(0, 4);
+                  if (recentDocs.length === 0) {
+                    return (
+                      <div className="py-4 text-center text-xs text-slate-500">
+                        No study resources saved yet.{' '}
+                        <button
+                          type="button"
+                          onClick={() => setActiveSection('resources')}
+                          className="text-indigo-600 dark:text-indigo-400 font-semibold hover:underline cursor-pointer"
+                        >
+                          Open Library
+                        </button>
+                      </div>
+                    );
+                  }
+                  return recentDocs.map((r) => (
+                    <button
+                      key={r.id}
+                      type="button"
+                      onClick={() => {
+                        const target = resolveResourceToCanvasTarget(r);
+                        openInCanvas({
+                          kind: target.kind,
+                          entityId: target.entityId,
+                          title: target.title,
+                          url: target.url,
+                          subjectId: r.subjectId,
+                          topicId: r.topicId,
+                          targetPane: 'active',
+                        });
+                      }}
+                      className="w-full text-left px-2.5 py-2 rounded-lg border border-slate-200 dark:border-slate-800 hover:border-emerald-400 flex items-center justify-between gap-2 text-xs cursor-pointer"
+                    >
+                      <span className="truncate font-semibold flex items-center gap-1.5">
+                        <FolderOpen className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
+                        {r.title}
+                      </span>
+                      <span className="text-[10px] uppercase text-emerald-600 font-bold shrink-0">{r.kind}</span>
+                    </button>
+                  ));
+                })()}
               {vaultTab === 'cards' &&
-                flashcards.slice(0, 4).map((d) => (
-                  <button
-                    key={d.id}
-                    type="button"
-                    onClick={() => {
-                      setSelectedFlashcardDeckId(d.id);
-                      openInCanvas({
-                        kind: 'flashcard',
-                        entityId: d.id,
-                        title: d.title,
-                        subjectId: d.subjectId,
-                        topicId: d.topicId,
-                        targetPane: 'active',
-                      });
-                    }}
-                    className="w-full text-left px-2.5 py-2 rounded-lg border border-slate-200 dark:border-slate-800 hover:border-pink-400 flex items-center justify-between text-xs cursor-pointer"
-                  >
-                    <span className="truncate font-semibold flex items-center gap-1.5">
-                      <BookOpen className="w-3.5 h-3.5 text-pink-500 shrink-0" />
-                      {d.title}
-                    </span>
-                    <span className="text-[10px] text-pink-600 font-bold shrink-0">{d.cards.length} cards</span>
-                  </button>
+                (flashcards.length === 0 ? (
+                  <div className="py-4 text-center text-xs text-slate-500">
+                    No flashcard decks yet.{' '}
+                    <button
+                      type="button"
+                      onClick={() => setActiveSection('practice')}
+                      className="text-indigo-600 dark:text-indigo-400 font-semibold hover:underline cursor-pointer"
+                    >
+                      Create Deck
+                    </button>
+                  </div>
+                ) : (
+                  flashcards.slice(0, 4).map((d) => (
+                    <button
+                      key={d.id}
+                      type="button"
+                      onClick={() => {
+                        setSelectedFlashcardDeckId(d.id);
+                        openInCanvas({
+                          kind: 'flashcard',
+                          entityId: d.id,
+                          title: d.title,
+                          subjectId: d.subjectId,
+                          topicId: d.topicId,
+                          targetPane: 'active',
+                        });
+                      }}
+                      className="w-full text-left px-2.5 py-2 rounded-lg border border-slate-200 dark:border-slate-800 hover:border-pink-400 flex items-center justify-between gap-2 text-xs cursor-pointer"
+                    >
+                      <span className="truncate font-semibold flex items-center gap-1.5">
+                        <BookOpen className="w-3.5 h-3.5 text-pink-500 shrink-0" />
+                        {d.title}
+                      </span>
+                      <span className="text-[10px] text-pink-600 font-bold shrink-0">{d.cards.length} cards</span>
+                    </button>
+                  ))
                 ))}
               {vaultTab === 'mcqs' &&
-                mcqs.slice(0, 4).map((m) => (
-                  <button
-                    key={m.id}
-                    type="button"
-                    onClick={() => {
-                      setSelectedMcqDeckId(m.id);
-                      openInCanvas({
-                        kind: 'mcq',
-                        entityId: m.id,
-                        title: m.title,
-                        subjectId: m.subjectId,
-                        topicId: m.topicId,
-                        targetPane: 'active',
-                      });
-                    }}
-                    className="w-full text-left px-2.5 py-2 rounded-lg border border-slate-200 dark:border-slate-800 hover:border-amber-400 flex items-center justify-between text-xs cursor-pointer"
-                  >
-                    <span className="truncate font-semibold flex items-center gap-1.5">
-                      <ListChecks className="w-3.5 h-3.5 text-amber-500 shrink-0" />
-                      {m.title}
-                    </span>
-                    <span className="text-[10px] text-amber-600 font-bold shrink-0">{m.questions.length} Qs</span>
-                  </button>
+                (mcqs.length === 0 ? (
+                  <div className="py-4 text-center text-xs text-slate-500">
+                    No MCQ practice sets yet.{' '}
+                    <button
+                      type="button"
+                      onClick={() => setActiveSection('practice')}
+                      className="text-indigo-600 dark:text-indigo-400 font-semibold hover:underline cursor-pointer"
+                    >
+                      Open Practice
+                    </button>
+                  </div>
+                ) : (
+                  mcqs.slice(0, 4).map((m) => (
+                    <button
+                      key={m.id}
+                      type="button"
+                      onClick={() => {
+                        setSelectedMcqDeckId(m.id);
+                        openInCanvas({
+                          kind: 'mcq',
+                          entityId: m.id,
+                          title: m.title,
+                          subjectId: m.subjectId,
+                          topicId: m.topicId,
+                          targetPane: 'active',
+                        });
+                      }}
+                      className="w-full text-left px-2.5 py-2 rounded-lg border border-slate-200 dark:border-slate-800 hover:border-amber-400 flex items-center justify-between gap-2 text-xs cursor-pointer"
+                    >
+                      <span className="truncate font-semibold flex items-center gap-1.5">
+                        <ListChecks className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+                        {m.title}
+                      </span>
+                      <span className="text-[10px] text-amber-600 font-bold shrink-0">{m.questions.length} Qs</span>
+                    </button>
+                  ))
                 ))}
             </div>
           </div>
@@ -1019,7 +1122,10 @@ export function TodayBriefView() {
                   </button>
                   <button
                     type="button"
-                    onClick={() => setActiveSection('syllabus')}
+                    onClick={() => {
+                      patchSectionMemory('syllabus', { subjectFilter: sub.id });
+                      setActiveSection('syllabus');
+                    }}
                     className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-[11px] font-bold cursor-pointer"
                   >
                     Matrix

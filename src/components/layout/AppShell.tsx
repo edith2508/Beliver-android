@@ -20,6 +20,7 @@ import {
   Play,
   RotateCcw,
   Settings,
+  ShieldCheck,
   Shuffle,
   SlidersHorizontal,
   Sparkles,
@@ -43,21 +44,28 @@ import {
   subscribeAndroidKeyboardRestore,
   subscribeAndroidSharedContent,
   subscribeAndroidShortcutDeepLink,
+  subscribeNativeNotificationTap,
   syncAndroidStatusBar,
   triggerNativeHaptic,
   updateAndroidStudyWidget,
   type NativeSharedContentEvent,
 } from '../../lib/androidBridge';
 import {
+  acknowledgeAutoBackupNotice,
+  buildActionableStudyNotifications,
   classifySharedContent,
+  formatAutoBackupCountsSummary,
+  getOrCreateAppSessionId,
   parseDeepLinkIntent,
   readAutoBackupConfig,
   readPrivacyLockConfig,
   readReminderConfig,
   recordAutoBackupRun,
   shouldRunDailyAutoBackup,
+  shouldShowAutoBackupNoticeOnOpen,
   writeAutoBackupConfig,
   writeLocalAutoBackupSnapshot,
+  type PendingAutoBackupNotice,
   type PrivacyLockConfig,
   type RevisionReminderConfig,
 } from '../../lib/androidPowerEngine';
@@ -66,8 +74,14 @@ import { handleNativeBrowserHardwareBack } from '../../lib/canvasBrowserBridge';
 import { resolveVideoProgressKey } from '../../lib/canvasHelpers';
 import { flushPendingDbWrites } from '../../lib/db';
 import { clampGeminiKeyIndex, normalizeGeminiKeys } from '../../lib/geminiEngine';
+import { computeSyllabusTelemetry } from '../../lib/dashboardHelpers';
 import { buildDailyBrief, formatLocalDateISO } from '../../lib/scheduler';
 import { THEME_CATALOG } from '../../lib/themeCatalog';
+import {
+  buildAndroidBackgroundBriefSnapshot,
+  readCustomChecklistItems,
+  readStickyNotes,
+} from '../../lib/widgetSuiteEngine';
 import type { WorkspaceSection } from '../../types/study';
 import { ContextualAiDrawer } from '../ai/ContextualAiDrawer';
 import { PersistentYouTubeLayer } from '../canvas/PersistentYouTubeLayer';
@@ -689,6 +703,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     preferences,
     scheduleConfig,
     updateScheduleConfig,
+    recalculateCompletedTopicsSchedule,
     updatePreferences,
     setThemeId,
     cycleNextTheme,
@@ -697,6 +712,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     canvasWorkspace,
     subjects,
     topics,
+    notes,
     flashcards,
     openInCanvas,
     createNote,
@@ -720,6 +736,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const [isAppFullscreen, setIsAppFullscreen] = useState(false);
   const [themePopoverOpen, setThemePopoverOpen] = useState(false);
   const [confirmResetProgress, setConfirmResetProgress] = useState(false);
+  const [cutoffRecalcPrompt, setCutoffRecalcPrompt] = useState(false);
   const [tabletRailExpanded, setTabletRailExpanded] = useState(false);
   const [reminderConfig, setReminderConfig] = useState<RevisionReminderConfig>(() =>
     readReminderConfig()
@@ -731,6 +748,16 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     const cfg = readPrivacyLockConfig();
     return Boolean(cfg.enabled && (cfg.pinHash || (isNativeAndroid() && cfg.useDeviceBiometric)));
   });
+  const [pendingAutoBackupNotice, setPendingAutoBackupNotice] = useState<PendingAutoBackupNotice | null>(() => {
+    const cfg = readAutoBackupConfig();
+    const sessionId = getOrCreateAppSessionId();
+    return shouldShowAutoBackupNoticeOnOpen(cfg, sessionId) ? cfg.pendingNotice || null : null;
+  });
+  const handleDismissAutoBackupNotice = () => {
+    const cfg = readAutoBackupConfig();
+    writeAutoBackupConfig(acknowledgeAutoBackupNotice(cfg));
+    setPendingAutoBackupNotice(null);
+  };
   const privacyConfigRef = useRef(privacyConfig);
   privacyConfigRef.current = privacyConfig;
   const sectionHistoryRef = useRef<WorkspaceSection[]>([]);
@@ -746,10 +773,19 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     }
   }, [activeSection]);
 
-  // Compute live study metrics for Android Home-Screen Widget & Daily Revision Reminders
-  const widgetSummary = useMemo(() => {
+  const [widgetSyncTick, setWidgetSyncTick] = useState(0);
+  useEffect(() => {
+    const onWidgetUpdate = () => setWidgetSyncTick((v) => v + 1);
+    window.addEventListener('beliver-widgets-updated', onWidgetUpdate);
+    return () => window.removeEventListener('beliver-widgets-updated', onWidgetUpdate);
+  }, []);
+
+  // Compute live study metrics + actionable Android notifications + 4-widget native snapshot
+  const { widgetSummary, notificationPlan } = useMemo(() => {
     const todayISO = formatLocalDateISO();
     const brief = buildDailyBrief(topics, subjects, flashcards, scheduleConfig, todayISO);
+    const telemetry = computeSyllabusTelemetry(topics, subjects, scheduleConfig, todayISO, preferences.targetEndDate);
+    const subjectCodeMap = new Map(subjects.map((s) => [s.id, s.code || s.name]));
     const dueRevisions = brief.revisionsDueToday.length + brief.revisionsOverdue.length;
     const dueTopics = brief.studyDueToday.length + brief.studyOverdue.length;
     const countdownLabel =
@@ -774,29 +810,130 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         break;
       }
     }
-    return {
-      examName: preferences.targetExam || brief.nearestExamLabel || 'BELIVER Study',
-      countdownLabel,
-      dueRevisions,
-      dueTopics,
+    const examName = preferences.targetExam || brief.nearestExamLabel || 'BELIVER Study';
+    const upcomingExamDates = [
+      ...subjects.map((s) => s.examDate).filter((d): d is string => Boolean(d && d >= todayISO)),
+      ...(scheduleConfig.examCutoffDate && scheduleConfig.examCutoffDate >= todayISO
+        ? [scheduleConfig.examCutoffDate]
+        : []),
+    ].sort();
+    const nearestExamDateISO = upcomingExamDates[0] || '';
+
+    const snap = buildAndroidBackgroundBriefSnapshot({
+      examTitle: examName,
+      examDateISO: nearestExamDateISO,
+      countdownDays: brief.nearestExamDays,
+      completionPct: telemetry.overallCompletionPct,
+      requiredDailyPace: telemetry.requiredDailyPace,
+      topics,
+      subjects,
+      flashcardsDue: brief.flashcardsDueCount,
       streakDays,
       focusMinutes,
+      todayISO,
+      stickyNotes: readStickyNotes(),
+      customChecklist: readCustomChecklistItems(todayISO),
+    });
+
+    const parseHHMM = (raw: string, fallbackH: number, fallbackM: number) => {
+      const [h, m] = (raw || '').split(':').map((n) => Number(n));
+      return {
+        h: Number.isFinite(h) && h >= 0 && h <= 23 ? Math.floor(h) : fallbackH,
+        m: Number.isFinite(m) && m >= 0 && m <= 59 ? Math.floor(m) : fallbackM,
+      };
     };
-  }, [flashcards, preferences.studyLogDates, preferences.targetExam, scheduleConfig, subjects, topics]);
+    const mTime = parseHHMM(reminderConfig.morningTime, 8, 30);
+    const eTime = parseHHMM(reminderConfig.eveningTime, 20, 0);
 
-  // Keep native Android Home-Screen Study Widget & Daily Reminders synchronized
+    const plan = buildActionableStudyNotifications({
+      examName,
+      nearestExamDays: brief.nearestExamDays,
+      overdueRevisions: brief.revisionsOverdue.map((t) => ({
+        title: t.chapter,
+        subjectCode: subjectCodeMap.get(t.subjectId),
+        cycleLabel: `R${(t.revisionLevel || 0) + 1}`,
+        isOverdue: true,
+      })),
+      dueTodayRevisions: brief.revisionsDueToday.map((t) => ({
+        title: t.chapter,
+        subjectCode: subjectCodeMap.get(t.subjectId),
+        cycleLabel: `R${(t.revisionLevel || 0) + 1}`,
+      })),
+      plannedStudyTopics: [...brief.studyOverdue, ...brief.studyDueToday].map((t) => ({
+        title: t.chapter,
+        subjectCode: subjectCodeMap.get(t.subjectId),
+        hours: t.hours,
+        isOverdue: Boolean(t.assignedDate && t.assignedDate < todayISO),
+      })),
+      flashcardsDueCount: brief.flashcardsDueCount,
+      streakDays,
+      focusMinutesToday: focusMinutes,
+    });
+    return {
+      widgetSummary: {
+        examName,
+        examTitle: examName,
+        examDateISO: snap.examDateISO,
+        countdownLabel,
+        countdownDays: snap.countdownDays,
+        completionPct: snap.completionPct,
+        requiredDailyPace: snap.requiredDailyPace,
+        dueRevisions,
+        dueTopics,
+        flashcardsDue: snap.flashcardsDue,
+        streakDays,
+        focusMinutes,
+        checklistLinesJson: JSON.stringify(snap.checklistLines),
+        revisionQueueLinesJson: JSON.stringify(snap.revisionQueueLines),
+        pinnedStickyText: snap.pinnedStickyText,
+        scheduledTopicsJson: JSON.stringify(snap.scheduledTopics),
+        remindersEnabled: reminderConfig.enabled,
+        morningEnabled: reminderConfig.morningEnabled,
+        eveningEnabled: reminderConfig.eveningEnabled,
+        morningHour: mTime.h,
+        morningMin: mTime.m,
+        eveningHour: eTime.h,
+        eveningMin: eTime.m,
+      },
+      notificationPlan: plan,
+    };
+  }, [
+    flashcards,
+    preferences.studyLogDates,
+    preferences.targetEndDate,
+    preferences.targetExam,
+    reminderConfig,
+    scheduleConfig,
+    subjects,
+    topics,
+    widgetSyncTick,
+  ]);
+
+  const lastSyncedWidgetHashRef = useRef<string>('');
+
+  // Keep native Android 6-Widget Suite & Dynamic Multi-Day Daily Reminders synchronized (debounced & deduplicated)
   useEffect(() => {
-    updateAndroidStudyWidget(widgetSummary);
-    if (isNativeAndroid() && reminderConfig.enabled) {
-      void scheduleDailyRevisionReminders(reminderConfig, {
-        dueRevisions: widgetSummary.dueRevisions,
-        dueTopics: widgetSummary.dueTopics,
-        examName: widgetSummary.examName,
-      });
-    }
-  }, [reminderConfig, widgetSummary]);
+    const syncKey = JSON.stringify(widgetSummary);
+    if (syncKey === lastSyncedWidgetHashRef.current) return;
+    const timer = window.setTimeout(() => {
+      lastSyncedWidgetHashRef.current = syncKey;
+      updateAndroidStudyWidget(widgetSummary);
+      if (isNativeAndroid()) {
+        void scheduleDailyRevisionReminders(reminderConfig, notificationPlan);
+      }
+    }, 450);
+    return () => window.clearTimeout(timer);
+  }, [notificationPlan, reminderConfig, widgetSummary]);
 
-  // Automatic Daily Local Backup Safety Net (runs quietly once per calendar day after boot)
+  const backupCountsRef = useRef({ subjects: 0, topics: 0, notes: 0, flashcards: 0 });
+  backupCountsRef.current = {
+    subjects: subjects.length,
+    topics: topics.length,
+    notes: notes.filter((n) => !n.trashed).length,
+    flashcards: flashcards.length,
+  };
+
+  // Automatic Daily Local Backup Safety Net (runs quietly once per calendar day and queues next-open notice)
   useEffect(() => {
     const timer = window.setTimeout(() => {
       const cfg = readAutoBackupConfig();
@@ -807,12 +944,22 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           const json = await exportBackupArchive();
           const nativeRes = await saveRollingAutoBackupNative(todayISO, json);
           writeLocalAutoBackupSnapshot(json);
-          const nextCfg = recordAutoBackupRun(cfg, {
-            dateISO: todayISO,
-            savedAt: Date.now(),
-            filename: nativeRes.filename,
-            location: nativeRes.saved ? 'android-documents' : 'local-vault',
-          });
+          const summaryText = formatAutoBackupCountsSummary(backupCountsRef.current);
+          const nextCfg = recordAutoBackupRun(
+            cfg,
+            {
+              dateISO: todayISO,
+              savedAt: Date.now(),
+              filename: nativeRes.filename,
+              location: nativeRes.saved ? 'android-documents' : 'local-vault',
+              summaryText,
+            },
+            {
+              sessionId: getOrCreateAppSessionId(),
+              summaryText,
+              queueNextOpenNotice: true,
+            }
+          );
           writeAutoBackupConfig(nextCfg);
         } catch {
           // Silent background safety net — never interrupt user study flow
@@ -921,6 +1068,9 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     const unsubShortcut = subscribeAndroidShortcutDeepLink((url) => {
       handleShortcutDeepLinkRef.current(url);
     });
+    const unsubNotifTap = subscribeNativeNotificationTap((url) => {
+      handleShortcutDeepLinkRef.current(url);
+    });
 
     const unsubKeyboardRestore = subscribeAndroidKeyboardRestore();
     const unsubLifecycle = subscribeAndroidAppLifecycle({
@@ -929,6 +1079,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       },
       onResume: () => {
         void syncAndroidStatusBar(preferences.themeId);
+        const backupCfg = readAutoBackupConfig();
+        if (backupCfg.pendingNotice && backupCfg.pendingNotice.savedAt > (backupCfg.acknowledgedBackupAt || 0)) {
+          setPendingAutoBackupNotice(backupCfg.pendingNotice);
+        }
         const cfg = privacyConfigRef.current;
         if (cfg.enabled && cfg.lockOnResume && (cfg.pinHash || cfg.useDeviceBiometric)) {
           setAppLocked(true);
@@ -941,6 +1095,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     return () => {
       unsubShare();
       unsubShortcut();
+      unsubNotifTap();
       unsubKeyboardRestore();
       unsubLifecycle();
     };
@@ -1508,6 +1663,54 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           </header>
         )}
 
+        {/* Next-Open Auto-Backup Completion Notice (Dismissible, Non-Blocking) */}
+        {pendingAutoBackupNotice && !hideChromeForSectionFocus && (
+          <div
+            role="status"
+            data-testid="auto-backup-notice-banner"
+            className="px-3 sm:px-4 py-2 border-b border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/90 dark:bg-emerald-950/50 text-emerald-950 dark:text-emerald-100 flex flex-wrap items-center justify-between gap-2 text-xs shrink-0 no-print"
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              <ShieldCheck className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+              <div className="min-w-0">
+                <span className="font-bold">Auto-backup saved</span>
+                <span className="text-emerald-800/80 dark:text-emerald-200/80">
+                  {' '}
+                  · {new Date(pendingAutoBackupNotice.savedAt).toLocaleString([], {
+                    month: 'short',
+                    day: '2-digit',
+                    hour: '2-digit',
+                    minute: '2-digit',
+                  })}{' '}
+                  ({pendingAutoBackupNotice.location === 'android-documents' ? 'Android Documents' : 'Local Vault'})
+                  {pendingAutoBackupNotice.summaryText ? ` · ${pendingAutoBackupNotice.summaryText}` : ''}
+                </span>
+              </div>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                data-testid="auto-backup-notice-open-btn"
+                onClick={() => {
+                  handleDismissAutoBackupNotice();
+                  setBackupModalOpen(true);
+                }}
+                className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold cursor-pointer"
+              >
+                Open Backups
+              </button>
+              <button
+                type="button"
+                data-testid="auto-backup-notice-dismiss-btn"
+                onClick={handleDismissAutoBackupNotice}
+                className="px-2 py-1 rounded-lg border border-emerald-300 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200 hover:bg-emerald-100 dark:hover:bg-emerald-900/40 text-[11px] font-semibold cursor-pointer"
+              >
+                Dismiss
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* Persistent Alarm Banner when Focus Session Ends */}
         {alarmActive && (
           <div className="px-4 py-2 bg-gradient-to-r from-rose-600 to-amber-600 text-white flex items-center justify-between gap-3 text-xs font-bold shadow-md z-40 shrink-0 no-print">
@@ -1756,8 +1959,14 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 <span>Exam Cutoff Date</span>
                 <input
                   type="date"
+                  data-testid="settings-exam-cutoff-input"
                   value={scheduleConfig.examCutoffDate}
-                  onChange={(e) => updateScheduleConfig({ examCutoffDate: e.target.value })}
+                  onChange={(e) => {
+                    updateScheduleConfig({ examCutoffDate: e.target.value });
+                    if (topics.some((t) => t.completed)) {
+                      setCutoffRecalcPrompt(true);
+                    }
+                  }}
                   className="w-full px-3 py-2 rounded-lg border text-xs"
                 />
               </label>
@@ -1773,6 +1982,37 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 />
               </label>
             </div>
+
+            {cutoffRecalcPrompt && topics.some((t) => t.completed) && (
+              <div
+                data-testid="settings-cutoff-recalc-prompt"
+                className="rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50/90 dark:bg-amber-950/40 px-3 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs"
+              >
+                <span className="font-semibold text-amber-900 dark:text-amber-200">
+                  Exam cutoff updated. Recalculate revision dates for {topics.filter((t) => t.completed).length} completed topic(s)?
+                </span>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    data-testid="settings-cutoff-recalc-btn"
+                    onClick={() => {
+                      recalculateCompletedTopicsSchedule(scheduleConfig);
+                      setCutoffRecalcPrompt(false);
+                    }}
+                    className="px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-bold cursor-pointer"
+                  >
+                    Recalculate Now
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setCutoffRecalcPrompt(false)}
+                    className="px-2 py-1 rounded-lg border border-amber-300 dark:border-amber-700 text-amber-800 dark:text-amber-200 text-[11px] font-semibold cursor-pointer"
+                  >
+                    Dismiss
+                  </button>
+                </div>
+              </div>
+            )}
 
             <div className="space-y-1.5">
               <div className="text-xs font-semibold">Off-Weekdays (Skipped in Catch-Up & Daily Pace)</div>
@@ -1806,11 +2046,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             <SettingsPowerSection
               reminderConfig={reminderConfig}
               onChangeReminderConfig={setReminderConfig}
-              reminderSummary={{
-                dueRevisions: widgetSummary.dueRevisions,
-                dueTopics: widgetSummary.dueTopics,
-                examName: widgetSummary.examName,
-              }}
+              notificationPlan={notificationPlan}
               privacyConfig={privacyConfig}
               onChangePrivacyConfig={setPrivacyConfig}
               onLockNow={() => {

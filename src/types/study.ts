@@ -76,14 +76,14 @@ export interface SyllabusTopic {
 }
 
 export type RevisionScopeType = 'global' | 'subject' | 'bundle' | 'topic';
-export type RevisionHorizonMode = 'exam_date' | 'max_count' | 'custom_date';
+export type RevisionHorizonMode = 'exam_date' | 'max_count' | 'custom_date' | 'exact_list';
 
 export interface RevisionRuleBundle {
   id: string;
   name: string;
   subjectId: string;
   topicIds: string[];
-  intervals: number[]; // Days after completion e.g. [1, 3, 7, 15, 30]
+  intervals: number[]; // Gap days after previous revision e.g. [1, 3, 7, 7]
 }
 
 export interface RevisionScheduleConfig {
@@ -98,6 +98,7 @@ export interface RevisionScheduleConfig {
   horizonMode?: RevisionHorizonMode;
   horizonCount?: number;
   horizonCustomDate?: string;
+  skipOffWeekdaysForRevisions?: boolean;
 }
 
 export type StudyStudioToolId =
@@ -857,7 +858,7 @@ export type CanvasBrowserLinkOpenPolicy =
 export type CanvasBrowserClipConnectionPolicy =
   | 'auto-append-companion-note'
   | 'prompt-target';
-export type CanvasWindowPowerProfile = 'cool-saver' | 'balanced' | 'keep-warm';
+export type CanvasWindowPowerProfile = 'adaptive' | 'cool-saver' | 'high-multitask';
 
 export interface CanvasStudySettings {
   splitMode: CanvasSplitPolicyMode;
@@ -902,6 +903,7 @@ export interface CanvasWorkspaceState {
   virtualViewport?: CanvasVirtualViewport;
   windowMetrics?: Record<string, CanvasWindowMetric>;
   hibernatedTabIds?: string[];
+  lockedTabIds?: string[];
   canvasV3MigratedAt?: number;
   activeBoardId?: string;
   boards?: CanvasStudyBoard[];

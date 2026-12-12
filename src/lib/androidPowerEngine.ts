@@ -170,8 +170,174 @@ export function writeReminderConfig(cfg: RevisionReminderConfig): void {
   }
 }
 
+export interface ActionableStudyTopicItem {
+  title: string;
+  subjectCode?: string;
+  cycleLabel?: string;
+  hours?: number;
+  isOverdue?: boolean;
+}
+
+export interface ActionableStudyNotificationInput {
+  examName: string;
+  nearestExamDays: number | null;
+  overdueRevisions: ActionableStudyTopicItem[];
+  dueTodayRevisions: ActionableStudyTopicItem[];
+  plannedStudyTopics: ActionableStudyTopicItem[];
+  flashcardsDueCount: number;
+  streakDays: number;
+  focusMinutesToday: number;
+}
+
+export interface ActionableStudyNotificationPlan {
+  morningTitle: string;
+  morningBody: string;
+  morningLargeBody: string;
+  morningInboxLines: string[];
+  eveningTitle: string;
+  eveningBody: string;
+  eveningLargeBody: string;
+  eveningInboxLines: string[];
+  summaryText: string;
+}
+
+function formatActionTopic(item: ActionableStudyTopicItem): string {
+  const code = item.subjectCode ? `[${item.subjectCode}] ` : '';
+  const cycle = item.cycleLabel ? ` (${item.cycleLabel})` : '';
+  const hrs = typeof item.hours === 'number' && item.hours > 0 ? ` (${item.hours}h)` : '';
+  const cleanTitle = (item.title || 'Untitled Topic').trim();
+  const shortTitle = cleanTitle.length > 42 ? `${cleanTitle.slice(0, 39).trim()}...` : cleanTitle;
+  return `${code}${shortTitle}${cycle}${hrs}`;
+}
+
+/**
+ * Pure builder for real, actionable Android morning & evening study notifications.
+ * Tells the student exactly WHICH topics to revise, WHICH chapters to study,
+ * overdue items, flashcards due, and exam countdown — never generic boilerplate.
+ */
+export function buildActionableStudyNotifications(
+  input: ActionableStudyNotificationInput
+): ActionableStudyNotificationPlan {
+  const examLabel = (input.examName || 'BELIVER Study').trim();
+  const countdownTag =
+    typeof input.nearestExamDays === 'number' && input.nearestExamDays >= 0
+      ? `${input.nearestExamDays}d left`
+      : '';
+  const summaryText = countdownTag ? `${examLabel} · ${countdownTag}` : examLabel;
+
+  const totalDueRevs = input.overdueRevisions.length + input.dueTodayRevisions.length;
+  const totalStudy = input.plannedStudyTopics.length;
+  const cardsDue = Math.max(0, Math.round(input.flashcardsDueCount || 0));
+
+  // Build morning inbox lines (up to 5 concrete actionable lines)
+  const morningInboxLines: string[] = [];
+  if (input.overdueRevisions.length > 0) {
+    const firstOv = input.overdueRevisions[0];
+    const extra = input.overdueRevisions.length > 1 ? ` +${input.overdueRevisions.length - 1} more` : '';
+    morningInboxLines.push(`Overdue rev: ${formatActionTopic(firstOv)}${extra}`);
+  }
+  for (const rev of input.dueTodayRevisions.slice(0, input.overdueRevisions.length > 0 ? 1 : 2)) {
+    morningInboxLines.push(`Revise: ${formatActionTopic(rev)}`);
+  }
+  if (input.dueTodayRevisions.length > (input.overdueRevisions.length > 0 ? 1 : 2)) {
+    const shown = input.overdueRevisions.length > 0 ? 1 : 2;
+    morningInboxLines.push(`+ ${input.dueTodayRevisions.length - shown} more revision(s) due today`);
+  }
+  for (const topic of input.plannedStudyTopics.slice(0, 2)) {
+    morningInboxLines.push(`Study: ${formatActionTopic(topic)}`);
+  }
+  if (input.plannedStudyTopics.length > 2) {
+    morningInboxLines.push(`+ ${input.plannedStudyTopics.length - 2} more planned topic(s)`);
+  }
+  if (cardsDue > 0 && morningInboxLines.length < 5) {
+    morningInboxLines.push(`Flashcards: ${cardsDue} card${cardsDue === 1 ? '' : 's'} ready for active recall`);
+  }
+  if (morningInboxLines.length === 0) {
+    morningInboxLines.push('All scheduled revisions are clear — pick your next syllabus topic or start a 25m sprint.');
+  }
+
+  // Morning collapsed title & body
+  const morningTitle = countdownTag
+    ? `Today's Study Plan · ${countdownTag}`
+    : `Today's Study Plan · ${examLabel}`;
+
+  const morningParts: string[] = [];
+  const leadRev = input.overdueRevisions[0] || input.dueTodayRevisions[0];
+  if (leadRev) {
+    const moreRevs = totalDueRevs - 1;
+    morningParts.push(
+      `Revise ${formatActionTopic(leadRev)}${moreRevs > 0 ? ` (+${moreRevs})` : ''}`
+    );
+  }
+  if (input.plannedStudyTopics.length > 0) {
+    const leadStudy = input.plannedStudyTopics[0];
+    const moreStudy = totalStudy - 1;
+    morningParts.push(
+      `Study ${formatActionTopic(leadStudy)}${moreStudy > 0 ? ` (+${moreStudy})` : ''}`
+    );
+  }
+  if (cardsDue > 0 && morningParts.length < 2) {
+    morningParts.push(`${cardsDue} flashcard${cardsDue === 1 ? '' : 's'} due`);
+  }
+
+  const morningBody =
+    morningParts.length > 0
+      ? morningParts.join(' · ')
+      : `All revisions clear for ${examLabel}. Tap to plan today's study block.`;
+
+  const morningLargeBody = morningInboxLines.map((l) => `• ${l}`).join('\n');
+
+  // Evening check-in (remaining work + streak & focus progress)
+  const pendingCount = totalDueRevs + totalStudy;
+  const eveningInboxLines: string[] = [];
+  if (input.overdueRevisions.length > 0) {
+    eveningInboxLines.push(
+      `Clear overdue: ${formatActionTopic(input.overdueRevisions[0])}${input.overdueRevisions.length > 1 ? ` (+${input.overdueRevisions.length - 1})` : ''}`
+    );
+  }
+  if (input.dueTodayRevisions.length > 0) {
+    eveningInboxLines.push(
+      `Finish rev: ${formatActionTopic(input.dueTodayRevisions[0])}${input.dueTodayRevisions.length > 1 ? ` (+${input.dueTodayRevisions.length - 1})` : ''}`
+    );
+  }
+  if (input.plannedStudyTopics.length > 0) {
+    eveningInboxLines.push(
+      `Wrap up: ${formatActionTopic(input.plannedStudyTopics[0])}${input.plannedStudyTopics.length > 1 ? ` (+${input.plannedStudyTopics.length - 1})` : ''}`
+    );
+  }
+  if (cardsDue > 0) {
+    eveningInboxLines.push(`Quick recall: ${cardsDue} flashcard${cardsDue === 1 ? '' : 's'} still due`);
+  }
+  const progressLine = `Today's focus: ${Math.max(0, Math.round(input.focusMinutesToday || 0))}m logged · ${Math.max(0, Math.round(input.streakDays || 0))}d streak`;
+  eveningInboxLines.push(progressLine);
+
+  const eveningTitle =
+    pendingCount > 0
+      ? `Evening Check-In · ${pendingCount} task${pendingCount === 1 ? '' : 's'} left`
+      : `Evening Check-In · All clear!`;
+
+  const eveningBody =
+    pendingCount > 0
+      ? `${eveningInboxLines[0]} · ${progressLine}`
+      : `Great work! All revisions complete today (${progressLine}).`;
+
+  const eveningLargeBody = eveningInboxLines.map((l) => `• ${l}`).join('\n');
+
+  return {
+    morningTitle,
+    morningBody,
+    morningLargeBody,
+    morningInboxLines: morningInboxLines.slice(0, 5),
+    eveningTitle,
+    eveningBody,
+    eveningLargeBody,
+    eveningInboxLines: eveningInboxLines.slice(0, 5),
+    summaryText,
+  };
+}
+
 // ============================================================================
-// 4. Automatic Local Backup Safety Net
+// 4. Automatic Local Backup Safety Net + Next-Open In-App Notification
 // ============================================================================
 
 export interface AutoBackupHistoryItem {
@@ -179,6 +345,16 @@ export interface AutoBackupHistoryItem {
   savedAt: number;
   filename: string;
   location: 'android-documents' | 'local-vault';
+  summaryText?: string;
+}
+
+export interface PendingAutoBackupNotice {
+  dateISO: string;
+  savedAt: number;
+  filename: string;
+  location: 'android-documents' | 'local-vault';
+  summaryText: string;
+  sessionId: string;
 }
 
 export interface AutoBackupConfig {
@@ -186,16 +362,50 @@ export interface AutoBackupConfig {
   lastBackupDateISO: string;
   lastBackupAt: number;
   history: AutoBackupHistoryItem[];
+  pendingNotice?: PendingAutoBackupNotice | null;
+  acknowledgedBackupAt?: number;
 }
 
 const AUTO_BACKUP_STORAGE_KEY = 'beliver_auto_backup_cfg_v1';
 const AUTO_BACKUP_SNAPSHOT_KEY = 'beliver_auto_backup_latest_json_v1';
+const APP_SESSION_ID_KEY = 'beliver_app_session_id_v1';
+
+let fallbackMemorySessionId = '';
+
+export function getOrCreateAppSessionId(): string {
+  try {
+    if (typeof window !== 'undefined' && window.sessionStorage) {
+      const existing = window.sessionStorage.getItem(APP_SESSION_ID_KEY);
+      if (existing) return existing;
+      const fresh = `sess-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+      window.sessionStorage.setItem(APP_SESSION_ID_KEY, fresh);
+      return fresh;
+    }
+  } catch {
+    // fallback below
+  }
+  if (!fallbackMemorySessionId) {
+    fallbackMemorySessionId = `sess-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+  }
+  return fallbackMemorySessionId;
+}
+
+export function formatAutoBackupCountsSummary(counts: {
+  subjects: number;
+  topics: number;
+  notes: number;
+  flashcards: number;
+}): string {
+  return `${counts.subjects} subject${counts.subjects === 1 ? '' : 's'} · ${counts.topics} topic${counts.topics === 1 ? '' : 's'} · ${counts.notes} note${counts.notes === 1 ? '' : 's'} · ${counts.flashcards} deck${counts.flashcards === 1 ? '' : 's'}`;
+}
 
 export const DEFAULT_AUTO_BACKUP_CONFIG: AutoBackupConfig = {
   enabled: true,
   lastBackupDateISO: '',
   lastBackupAt: 0,
   history: [],
+  pendingNotice: null,
+  acknowledgedBackupAt: 0,
 };
 
 export function shouldRunDailyAutoBackup(cfg: AutoBackupConfig, todayISO: string): boolean {
@@ -205,14 +415,62 @@ export function shouldRunDailyAutoBackup(cfg: AutoBackupConfig, todayISO: string
 
 export function recordAutoBackupRun(
   cfg: AutoBackupConfig,
-  entry: AutoBackupHistoryItem
+  entry: AutoBackupHistoryItem,
+  options?: { sessionId?: string; summaryText?: string; queueNextOpenNotice?: boolean }
 ): AutoBackupConfig {
   const deduped = cfg.history.filter((h) => h.dateISO !== entry.dateISO);
+  const summaryText = options?.summaryText || entry.summaryText || 'Full study vault snapshot saved';
+  const enrichedEntry: AutoBackupHistoryItem = {
+    ...entry,
+    summaryText,
+  };
+  const nextPendingNotice: PendingAutoBackupNotice | null =
+    options?.queueNextOpenNotice === false
+      ? cfg.pendingNotice || null
+      : {
+          dateISO: entry.dateISO,
+          savedAt: entry.savedAt,
+          filename: entry.filename,
+          location: entry.location,
+          summaryText,
+          sessionId: options?.sessionId || getOrCreateAppSessionId(),
+        };
+
   return {
     ...cfg,
     lastBackupDateISO: entry.dateISO,
     lastBackupAt: entry.savedAt,
-    history: [entry, ...deduped].slice(0, 7),
+    history: [enrichedEntry, ...deduped].slice(0, 7),
+    pendingNotice: nextPendingNotice,
+  };
+}
+
+/**
+ * Returns true when an automatic backup completed in a previous app session
+ * and has not yet been acknowledged/dismissed by the user on the next open.
+ */
+export function shouldShowAutoBackupNoticeOnOpen(
+  cfg: AutoBackupConfig,
+  currentSessionId: string
+): boolean {
+  const notice = cfg.pendingNotice;
+  if (!notice || !notice.savedAt) return false;
+  if (notice.savedAt <= (cfg.acknowledgedBackupAt || 0)) return false;
+  if (notice.sessionId && currentSessionId && notice.sessionId === currentSessionId) {
+    return false;
+  }
+  return true;
+}
+
+export function acknowledgeAutoBackupNotice(cfg: AutoBackupConfig): AutoBackupConfig {
+  const ackAt = Math.max(
+    cfg.acknowledgedBackupAt || 0,
+    cfg.pendingNotice?.savedAt || cfg.lastBackupAt || Date.now()
+  );
+  return {
+    ...cfg,
+    pendingNotice: null,
+    acknowledgedBackupAt: ackAt,
   };
 }
 
@@ -221,11 +479,28 @@ export function readAutoBackupConfig(): AutoBackupConfig {
     const raw = window.localStorage.getItem(AUTO_BACKUP_STORAGE_KEY);
     if (!raw) return DEFAULT_AUTO_BACKUP_CONFIG;
     const parsed = JSON.parse(raw) as Partial<AutoBackupConfig>;
+    const rawNotice = parsed.pendingNotice;
+    const pendingNotice: PendingAutoBackupNotice | null =
+      rawNotice &&
+      typeof rawNotice === 'object' &&
+      typeof rawNotice.savedAt === 'number' &&
+      typeof rawNotice.filename === 'string'
+        ? {
+            dateISO: typeof rawNotice.dateISO === 'string' ? rawNotice.dateISO : '',
+            savedAt: rawNotice.savedAt,
+            filename: rawNotice.filename,
+            location: rawNotice.location === 'android-documents' ? 'android-documents' : 'local-vault',
+            summaryText: typeof rawNotice.summaryText === 'string' ? rawNotice.summaryText : '',
+            sessionId: typeof rawNotice.sessionId === 'string' ? rawNotice.sessionId : '',
+          }
+        : null;
     return {
       enabled: typeof parsed.enabled === 'boolean' ? parsed.enabled : true,
       lastBackupDateISO: typeof parsed.lastBackupDateISO === 'string' ? parsed.lastBackupDateISO : '',
       lastBackupAt: typeof parsed.lastBackupAt === 'number' ? parsed.lastBackupAt : 0,
       history: Array.isArray(parsed.history) ? parsed.history.slice(0, 7) : [],
+      pendingNotice,
+      acknowledgedBackupAt: typeof parsed.acknowledgedBackupAt === 'number' ? parsed.acknowledgedBackupAt : 0,
     };
   } catch {
     return DEFAULT_AUTO_BACKUP_CONFIG;

@@ -548,6 +548,14 @@ export function mergeStudyStates(
       scheduleConfig = {
         ...current.scheduleConfig,
         ...incoming.scheduleConfig,
+        subjectIntervals: {
+          ...(current.scheduleConfig.subjectIntervals || {}),
+          ...(incoming.scheduleConfig.subjectIntervals || {}),
+        },
+        topicIntervals: {
+          ...(current.scheduleConfig.topicIntervals || {}),
+          ...(incoming.scheduleConfig.topicIntervals || {}),
+        },
         bundles: mergeById(
           current.scheduleConfig.bundles || [],
           incoming.scheduleConfig.bundles || []

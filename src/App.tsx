@@ -1,31 +1,52 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import { StudyProvider, useStudy } from './context/StudyContext';
 import { AppShell } from './components/layout/AppShell';
 import { TodayBriefView } from './components/brief/TodayBriefView';
-import { SyllabusView } from './components/syllabus/SyllabusView';
-import { ResourceLibraryView } from './components/resources/ResourceLibraryView';
-import { CanvasStudyView } from './components/canvas/CanvasStudyView';
-import { NotesView } from './components/notes/NotesView';
-import { StudyStudioView } from './components/practice/StudyStudioView';
 import { ErrorBoundary } from './components/common/ErrorBoundary';
 import { CANVAS_IDLE_HIBERNATE_MS, computeCanvasRetentionDecision } from './lib/sectionMemory';
 
+const SyllabusView = lazy(() =>
+  import('./components/syllabus/SyllabusView').then((m) => ({ default: m.SyllabusView }))
+);
+const ResourceLibraryView = lazy(() =>
+  import('./components/resources/ResourceLibraryView').then((m) => ({ default: m.ResourceLibraryView }))
+);
+const CanvasStudyView = lazy(() =>
+  import('./components/canvas/CanvasStudyView').then((m) => ({ default: m.CanvasStudyView }))
+);
+const NotesView = lazy(() =>
+  import('./components/notes/NotesView').then((m) => ({ default: m.NotesView }))
+);
+const StudyStudioView = lazy(() =>
+  import('./components/practice/StudyStudioView').then((m) => ({ default: m.StudyStudioView }))
+);
+
+function SectionLoadingFallback() {
+  return (
+    <div className="h-full w-full flex items-center justify-center text-xs font-medium text-slate-500 dark:text-slate-400">
+      Loading workspace module...
+    </div>
+  );
+}
+
 function WorkspaceRouter() {
-  const { loaded, activeSection, canvasWorkspace } = useStudy();
+  const { loaded, activeSection, canvasWorkspace, pipYoutube } = useStudy();
   const [canvasMounted, setCanvasMounted] = useState(activeSection === 'canvas');
   const canvasHiddenSinceRef = useRef<number | null>(null);
-  const hasPersistentDocOrDriveTabs = canvasWorkspace.tabs.some(
-    (t) => t.kind === 'doc' || t.kind === 'web' || t.kind === 'youtube'
-  );
 
-  // Adaptive low-power Canvas lifecycle: keep warm while Drive/Doc/Video sessions are open so links & positions never refresh
+  // Only bypass idle Canvas hibernation when the user explicitly locked a window Keep-Awake
+  // or has an active Picture-in-Picture video session running. Otherwise release heavy Canvas
+  // DOM & WebView memory gracefully after CANVAS_IDLE_HIBERNATE_MS while preserving saved state.
+  const hasProtectedBackgroundCanvas =
+    (canvasWorkspace.lockedTabIds || []).length > 0 || Boolean(pipYoutube);
+
   useEffect(() => {
     if (activeSection === 'canvas') {
       canvasHiddenSinceRef.current = null;
       setCanvasMounted(true);
       return;
     }
-    if (!canvasMounted || hasPersistentDocOrDriveTabs) return;
+    if (!canvasMounted || hasProtectedBackgroundCanvas) return;
 
     if (canvasHiddenSinceRef.current === null) {
       canvasHiddenSinceRef.current = Date.now();
@@ -46,7 +67,7 @@ function WorkspaceRouter() {
       setCanvasMounted(false);
     }, decision.remainingWarmMs);
     return () => window.clearTimeout(timer);
-  }, [activeSection, canvasMounted, hasPersistentDocOrDriveTabs]);
+  }, [activeSection, canvasMounted, hasProtectedBackgroundCanvas]);
 
   if (!loaded) {
     return (
@@ -68,14 +89,18 @@ function WorkspaceRouter() {
       {activeSection === 'syllabus' && (
         <div data-workspace-section="syllabus" className="h-full">
           <ErrorBoundary fallbackTitle="Syllabus Matrix" resetKey="syllabus">
-            <SyllabusView />
+            <Suspense fallback={<SectionLoadingFallback />}>
+              <SyllabusView />
+            </Suspense>
           </ErrorBoundary>
         </div>
       )}
       {activeSection === 'resources' && (
         <div data-workspace-section="resources" className="h-full">
           <ErrorBoundary fallbackTitle="Resource Library" resetKey="resources">
-            <ResourceLibraryView />
+            <Suspense fallback={<SectionLoadingFallback />}>
+              <ResourceLibraryView />
+            </Suspense>
           </ErrorBoundary>
         </div>
       )}
@@ -86,21 +111,27 @@ function WorkspaceRouter() {
           className={activeSection === 'canvas' ? 'h-full' : 'hidden'}
         >
           <ErrorBoundary fallbackTitle="Canvas Studio" resetKey="canvas">
-            <CanvasStudyView />
+            <Suspense fallback={<SectionLoadingFallback />}>
+              <CanvasStudyView />
+            </Suspense>
           </ErrorBoundary>
         </div>
       )}
       {activeSection === 'notes' && (
         <div data-workspace-section="notes" className="h-full">
           <ErrorBoundary fallbackTitle="Smart Notes" resetKey="notes">
-            <NotesView />
+            <Suspense fallback={<SectionLoadingFallback />}>
+              <NotesView />
+            </Suspense>
           </ErrorBoundary>
         </div>
       )}
       {activeSection === 'practice' && (
         <div data-workspace-section="practice" className="h-full">
           <ErrorBoundary fallbackTitle="Study Studio" resetKey="practice">
-            <StudyStudioView />
+            <Suspense fallback={<SectionLoadingFallback />}>
+              <StudyStudioView />
+            </Suspense>
           </ErrorBoundary>
         </div>
       )}

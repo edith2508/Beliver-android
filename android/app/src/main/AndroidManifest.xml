@@ -71,6 +71,81 @@
                 android:resource="@xml/beliver_widget_info" />
         </receiver>
 
+        <!-- Native Android Exam Countdown Widget -->
+        <receiver
+            android:name=".BeliverCountdownWidgetProvider"
+            android:exported="true"
+            android:label="@string/widget_countdown_name">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/beliver_countdown_widget_info" />
+        </receiver>
+
+        <!-- Native Android Today's Study Checklist Widget -->
+        <receiver
+            android:name=".BeliverChecklistWidgetProvider"
+            android:exported="true"
+            android:label="@string/widget_checklist_name">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/beliver_checklist_widget_info" />
+        </receiver>
+
+        <!-- Native Android Pinned Sticky Note Widget -->
+        <receiver
+            android:name=".BeliverStickyNoteWidgetProvider"
+            android:exported="true"
+            android:label="@string/widget_sticky_name">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/beliver_sticky_widget_info" />
+        </receiver>
+
+        <!-- Native Android Spaced Revision Queue Widget -->
+        <receiver
+            android:name=".BeliverRevisionQueueWidgetProvider"
+            android:exported="true"
+            android:label="@string/widget_revisions_name">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/beliver_revisions_widget_info" />
+        </receiver>
+
+        <!-- Native Android Streak & Focus Widget -->
+        <receiver
+            android:name=".BeliverStreakFocusWidgetProvider"
+            android:exported="true"
+            android:label="@string/widget_streak_name">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/beliver_streak_widget_info" />
+        </receiver>
+
+        <!-- Native Daily Study Brief & Widget Background Refresh Receiver -->
+        <receiver
+            android:name=".BeliverDailyBriefReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.beliver.studio.ACTION_DAILY_STUDY_BRIEF" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
+
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.fileprovider"

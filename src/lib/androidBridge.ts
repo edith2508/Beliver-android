@@ -10,9 +10,9 @@ import { StatusBar, Style } from '@capacitor/status-bar';
 import { THEME_CATALOG } from './themeCatalog';
 import type { ThemeCatalogId, WorkspaceSection } from '../types/study';
 
-import {
-  parseHourMinute,
-  type RevisionReminderConfig,
+import type {
+  ActionableStudyNotificationPlan,
+  RevisionReminderConfig,
 } from './androidPowerEngine';
 
 export interface NativeSharedContentEvent {
@@ -23,12 +23,37 @@ export interface NativeSharedContentEvent {
 
 export interface StudyWidgetPayload {
   examName: string;
+  examTitle?: string;
+  examDateISO?: string;
   countdownLabel: string;
+  countdownDays?: number;
+  completionPct?: number;
+  requiredDailyPace?: number;
   dueRevisions: number;
   dueTopics: number;
+  flashcardsDue?: number;
   streakDays: number;
   focusMinutes: number;
+  checklistLinesJson?: string;
+  revisionQueueLinesJson?: string;
+  pinnedStickyText?: string;
+  scheduledTopicsJson?: string;
+  remindersEnabled?: boolean;
+  morningEnabled?: boolean;
+  eveningEnabled?: boolean;
+  morningHour?: number;
+  morningMin?: number;
+  eveningHour?: number;
+  eveningMin?: number;
 }
+
+export type AndroidHomeWidgetKey =
+  | 'brief'
+  | 'countdown'
+  | 'checklist'
+  | 'revisions'
+  | 'sticky'
+  | 'streak';
 
 interface BeliverNativePluginInterface {
   printHtml(options: { html: string; jobName: string }): Promise<{ started: boolean }>;
@@ -43,6 +68,18 @@ interface BeliverNativePluginInterface {
   consumePendingShare(): Promise<{ hasShare: boolean; text?: string; subject?: string; mimeType?: string }>;
   consumePendingDeepLink(): Promise<{ hasDeepLink: boolean; url?: string }>;
   updateWidgetData(options: StudyWidgetPayload): Promise<{ updated: boolean }>;
+  requestPinAppWidget(options: {
+    widgetKey: AndroidHomeWidgetKey;
+  }): Promise<{ requested: boolean; supported: boolean }>;
+  showRichStudyNotification(options: {
+    id?: number;
+    title: string;
+    body: string;
+    largeBody?: string;
+    summaryText?: string;
+    lines?: string[];
+    route?: string;
+  }): Promise<{ posted: boolean }>;
   isDeviceLockAvailable(): Promise<{ available: boolean }>;
   authenticateDeviceLock(options: {
     title?: string;
@@ -585,7 +622,31 @@ export function subscribeAndroidShortcutDeepLink(
 
 export function updateAndroidStudyWidget(payload: StudyWidgetPayload): void {
   if (!isNativeAndroid()) return;
-  void BeliverNative.updateWidgetData(payload).catch(() => {});
+  const parsedDays =
+    typeof payload.countdownDays === 'number'
+      ? payload.countdownDays
+      : (() => {
+          const m = /(\d+)/.exec(payload.countdownLabel || '');
+          return m ? Number(m[1]) : -1;
+        })();
+  void BeliverNative.updateWidgetData({
+    ...payload,
+    examTitle: payload.examTitle || payload.examName,
+    countdownDays: parsedDays,
+  }).catch(() => {});
+}
+
+export async function pinAndroidHomeWidget(
+  widgetKey: AndroidHomeWidgetKey
+): Promise<{ requested: boolean; supported: boolean }> {
+  if (!isNativeAndroid()) {
+    return { requested: false, supported: false };
+  }
+  try {
+    return await BeliverNative.requestPinAppWidget({ widgetKey });
+  } catch {
+    return { requested: false, supported: false };
+  }
 }
 
 export async function isAndroidDeviceLockAvailable(): Promise<boolean> {
@@ -612,13 +673,118 @@ export async function authenticateAndroidDeviceLock(
 
 const MORNING_REMINDER_ID = 7101;
 const EVENING_REMINDER_ID = 7102;
+const STUDY_BRIEF_CHANNEL_ID = 'beliver_study_brief';
+
+export async function ensureStudyBriefNotificationChannel(): Promise<void> {
+  if (!isNativeAndroid()) return;
+  try {
+    await LocalNotifications.createChannel({
+      id: STUDY_BRIEF_CHANNEL_ID,
+      name: 'Daily Study Brief & Revisions',
+      description: 'Actionable daily revision topics, planned chapters, and evening check-ins',
+      importance: 4,
+      visibility: 1,
+      vibration: true,
+    });
+  } catch {
+    // Ignore on older Android APIs where channels do not exist
+  }
+}
+
+export function subscribeNativeNotificationTap(
+  onDeepLink: (url: string) => void
+): () => void {
+  if (!isNativeAndroid()) return () => {};
+  let handle: PluginListenerHandle | null = null;
+  let disposed = false;
+
+  void LocalNotifications.addListener('localNotificationActionPerformed', (action) => {
+    const extra = action?.notification?.extra as { route?: string } | undefined;
+    const route = typeof extra?.route === 'string' && extra.route ? extra.route : 'beliver://brief';
+    onDeepLink(route);
+  })
+    .then((h) => {
+      if (disposed) {
+        void h.remove();
+      } else {
+        handle = h;
+      }
+    })
+    .catch(() => {});
+
+  return () => {
+    disposed = true;
+    if (handle) {
+      void handle.remove();
+      handle = null;
+    }
+  };
+}
 
 /**
- * Schedules true daily repeating Android notifications for BELIVER spaced-repetition revisions.
+ * Fires an immediate rich native Android study brief notification with real actionable tasks
+ * (expandable InboxStyle / BigTextStyle + tap-to-open Today's Brief).
+ */
+export async function showRichNativeStudyBriefNotification(
+  plan: ActionableStudyNotificationPlan
+): Promise<{ posted: boolean; permissionDenied?: boolean }> {
+  if (!isNativeAndroid()) return { posted: false };
+  try {
+    const perms = await LocalNotifications.checkPermissions();
+    if (perms.display !== 'granted') {
+      const requested = await LocalNotifications.requestPermissions();
+      if (requested.display !== 'granted') {
+        return { posted: false, permissionDenied: true };
+      }
+    }
+    try {
+      const res = await BeliverNative.showRichStudyNotification({
+        id: 7109,
+        title: plan.morningTitle,
+        body: plan.morningBody,
+        largeBody: plan.morningLargeBody,
+        summaryText: plan.summaryText,
+        lines: plan.morningInboxLines,
+        route: 'beliver://brief',
+      });
+      if (res?.posted) return { posted: true };
+    } catch {
+      // Fallback to Capacitor LocalNotifications below
+    }
+
+    await ensureStudyBriefNotificationChannel();
+    await LocalNotifications.schedule({
+      notifications: [
+        {
+          id: 7109,
+          title: plan.morningTitle,
+          body: plan.morningBody,
+          largeBody: plan.morningLargeBody,
+          summaryText: plan.summaryText,
+          inboxList: plan.morningInboxLines,
+          channelId: STUDY_BRIEF_CHANNEL_ID,
+          extra: { route: 'beliver://brief' },
+          schedule: { at: new Date(Date.now() + 200) },
+          smallIcon: 'ic_stat_beliver',
+          iconColor: '#4f46e5',
+        },
+      ],
+    });
+    return { posted: true };
+  } catch {
+    return { posted: false };
+  }
+}
+
+/**
+ * Schedules true daily repeating Android notifications with real actionable study tasks
+ * (named due revisions, planned chapters, overdue alerts, flashcards & exam countdown).
  */
 export async function scheduleDailyRevisionReminders(
   cfg: RevisionReminderConfig,
-  summary: { dueRevisions: number; dueTopics: number; examName: string }
+  _summary:
+    | ActionableStudyNotificationPlan
+    | { dueRevisions: number; dueTopics: number; examName: string }
 ): Promise<{ scheduledCount: number; permissionDenied?: boolean }> {
   if (!isNativeAndroid()) {
     const count = cfg.enabled
@@ -627,6 +793,8 @@ export async function scheduleDailyRevisionReminders(
     return { scheduledCount: count };
   }
   try {
+    // Cancel any legacy static Capacitor repeating reminders so the dynamic native
+    // BeliverDailyBriefReceiver owns daily firing without duplicate notifications.
     await LocalNotifications.cancel({
       notifications: [{ id: MORNING_REMINDER_ID }, { id: EVENING_REMINDER_ID }],
     }).catch(() => {});
@@ -643,48 +811,9 @@ export async function scheduleDailyRevisionReminders(
       }
     }
 
-    const notifications: Array<{
-      id: number;
-      title: string;
-      body: string;
-      schedule: { on: { hour: number; minute: number }; repeats: boolean; allowWhileIdle: boolean };
-      smallIcon: string;
-      iconColor: string;
-    }> = [];
-
-    const revText =
-      summary.dueRevisions > 0
-        ? `${summary.dueRevisions} revision${summary.dueRevisions === 1 ? '' : 's'} due`
-        : 'Stay ahead on your revision curve';
-
-    if (cfg.morningEnabled) {
-      const { hour, minute } = parseHourMinute(cfg.morningTime, 8, 30);
-      notifications.push({
-        id: MORNING_REMINDER_ID,
-        title: `BELIVER Morning Brief · ${summary.examName || 'Study'}`,
-        body: `${revText} today (${summary.dueTopics} planned topic${summary.dueTopics === 1 ? '' : 's'}). Open Today's Brief to begin.`,
-        schedule: { on: { hour, minute }, repeats: true, allowWhileIdle: true },
-        smallIcon: 'ic_stat_beliver',
-        iconColor: '#4f46e5',
-      });
-    }
-
-    if (cfg.eveningEnabled) {
-      const { hour, minute } = parseHourMinute(cfg.eveningTime, 20, 0);
-      notifications.push({
-        id: EVENING_REMINDER_ID,
-        title: 'BELIVER Evening Revision Check-In',
-        body: 'Protect your study streak! Wrap up pending spaced-repetition revisions before bedtime.',
-        schedule: { on: { hour, minute }, repeats: true, allowWhileIdle: true },
-        smallIcon: 'ic_stat_beliver',
-        iconColor: '#4f46e5',
-      });
-    }
-
-    if (notifications.length > 0) {
-      await LocalNotifications.schedule({ notifications });
-    }
-    return { scheduledCount: notifications.length };
+    await ensureStudyBriefNotificationChannel();
+    const count = (cfg.morningEnabled ? 1 : 0) + (cfg.eveningEnabled ? 1 : 0);
+    return { scheduledCount: count };
   } catch {
     return { scheduledCount: 0 };
   }

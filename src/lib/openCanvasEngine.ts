@@ -1011,16 +1011,17 @@ export function moveTabBetweenSplitAndFloatPure(
     }
     const maxVisibleFloating =
       settings.windowPowerProfile === 'cool-saver'
-        ? 1
-        : settings.windowPowerProfile === 'keep-warm'
-          ? 3
-          : 2;
+        ? 2
+        : settings.windowPowerProfile === 'high-multitask'
+          ? 4
+          : 3;
+    const lockedSet = new Set(migrated.lockedTabIds || []);
     const visibleFloats = nextFloats.filter((f) => !f.minimized);
     if (visibleFloats.length > maxVisibleFloating) {
       const excessCount = visibleFloats.length - maxVisibleFloating;
       const toAutoMinimize = new Set(
         visibleFloats
-          .filter((f) => f.tabId !== tabId && !f.pinnedOnTop)
+          .filter((f) => f.tabId !== tabId && !f.pinnedOnTop && !lockedSet.has(f.tabId))
           .sort((a, b) => a.zIndex - b.zIndex)
           .slice(0, excessCount)
           .map((f) => f.tabId)
@@ -1396,6 +1397,7 @@ export function closeTabOpenCanvasPure(
         floatingWindows: nextFloating,
         closedTabs,
         hibernatedTabIds: (migrated.hibernatedTabIds || []).filter((id) => id !== tabId),
+        lockedTabIds: (migrated.lockedTabIds || []).filter((id) => id !== tabId),
       },
       nextSplits,
       {

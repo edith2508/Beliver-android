@@ -153,9 +153,9 @@ export function createSeedDataset() {
   ];
 
   const scheduleConfig: RevisionScheduleConfig = {
-    globalIntervals: [1, 3, 7, 15, 30],
+    globalIntervals: [1, 3, 7, 7],
     subjectIntervals: {
-      sub1: [1, 3, 7, 14, 28],
+      sub1: [1, 3, 7, 14],
     },
     bundles: [
       {
@@ -163,13 +163,14 @@ export function createSeedDataset() {
         name: 'Core Accounting Standards',
         subjectId: 'sub1',
         topicIds: ['acc1', 'acc2'],
-        intervals: [1, 2, 5, 10, 21],
+        intervals: [1, 2, 5, 7],
       },
     ],
     topicIntervals: {},
     dailyRevisionCap: 6,
     dailyStudyHours: 6,
     offWeekdays: [0],
+    skipOffWeekdaysForRevisions: false,
     examCutoffDate: addDaysISO(today, 64),
     horizonMode: 'exam_date',
     horizonCount: 5,
@@ -600,13 +601,14 @@ export function createSeedDataset() {
 export function createEmptyStudyState() {
   const today = formatLocalDateISO();
   const scheduleConfig: RevisionScheduleConfig = {
-    globalIntervals: [1, 3, 7, 15, 30],
+    globalIntervals: [1, 3, 7, 7],
     subjectIntervals: {},
     bundles: [],
     topicIntervals: {},
     dailyRevisionCap: 6,
     dailyStudyHours: 6,
     offWeekdays: [0],
+    skipOffWeekdaysForRevisions: false,
     examCutoffDate: '',
     horizonMode: 'max_count',
     horizonCount: 5,

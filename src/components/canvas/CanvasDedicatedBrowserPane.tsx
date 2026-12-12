@@ -22,6 +22,7 @@ import {
   Loader2,
   Lock,
   LogIn,
+  Moon,
   MoreVertical,
   Pin,
   Plus,
@@ -32,6 +33,7 @@ import {
   ShieldOff,
   Sparkles,
   Star,
+  Unlock,
   UserCheck,
   X,
   Youtube,
@@ -51,9 +53,11 @@ import {
   deleteBrowserTabGroupList,
   deleteOfflineArticleList,
   duplicateInnerBrowserTab,
+  evaluateInnerBrowserTabsLifecycle,
   extractInnerBrowserTab,
   formatBrowserTabTitle,
   getFaviconUrlForSite,
+  getInnerBrowserActivitySnapshot,
   getStableNativeBrowserKey,
   isBrowserHomeUrl,
   isGoogleAuthUrl,
@@ -74,6 +78,7 @@ import {
   receiveInnerBrowserTab,
   recordBrowserDownloadList,
   recordBrowserHistoryList,
+  recordInnerBrowserTabActive,
   removeBrowserDownloadList,
   removeBrowserHistoryEntry,
   resolveBrowserInputToUrl,
@@ -84,6 +89,7 @@ import {
   selectInnerBrowserTab,
   stepInnerBrowserTabHistory,
   toggleBrowserBookmarkList,
+  toggleInnerBrowserTabLock,
   updateInnerBrowserTabMeta,
   writeAdBlockEnabled,
   writeBrowserBookmarks,
@@ -102,6 +108,11 @@ import {
   type InnerBrowserPaneState,
   type OfflineWebArticle,
 } from '../../lib/canvasBrowserEngine';
+import {
+  getDeviceMemorySnapshot,
+  subscribeDeviceMemoryTelemetry,
+  type DeviceMemorySnapshot,
+} from '../../lib/deviceMemoryTelemetry';
 import {
   addConnectedSiteToAccount,
   addShieldCustomBlockedHost,
@@ -409,6 +420,93 @@ export function CanvasDedicatedBrowserPane({
       paneState.tabs.find((t) => t.id === paneState.activeTabId) || paneState.tabs[0]
     );
   }, [paneState]);
+
+  // 4-Stage Android / Samsung / OnePlus Internal Multi-Tab Browser Lifecycle
+  const [deviceMemory, setDeviceMemory] = useState<DeviceMemorySnapshot>(() =>
+    getDeviceMemorySnapshot()
+  );
+  const [innerLifecycleClockMs, setInnerLifecycleClockMs] = useState<number>(() => Date.now());
+  const prevSleepingInnerIdsRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    const syncMem = () => {
+      setDeviceMemory(getDeviceMemorySnapshot());
+      setInnerLifecycleClockMs(Date.now());
+    };
+    return subscribeDeviceMemoryTelemetry(syncMem);
+  }, []);
+
+  // Mark ONLY the actively viewed inner tab as touched so restored background tabs boot Cold Dormant (0% battery)
+  useEffect(() => {
+    if (!activeInnerTab?.id) return;
+    recordInnerBrowserTabActive(activeInnerTab.id);
+    setInnerLifecycleClockMs(Date.now());
+  }, [activeInnerTab?.id]);
+
+  const innerLifecyclePlan = useMemo(
+    () =>
+      evaluateInnerBrowserTabsLifecycle({
+        tabs: paneState.tabs,
+        activeTabId: activeInnerTab.id,
+        lastActiveAtMap: getInnerBrowserActivitySnapshot(),
+        hardwareTier: deviceMemory.hardwareTier,
+        pressureLevel: deviceMemory.pressureLevel,
+        nowMs: innerLifecycleClockMs,
+      }),
+    [
+      paneState.tabs,
+      activeInnerTab.id,
+      deviceMemory.hardwareTier,
+      deviceMemory.pressureLevel,
+      innerLifecycleClockMs,
+    ]
+  );
+
+  // Low-power sweep timer ONLY when >=1 inner tab is sitting in warm-frozen waiting for grace timeout
+  useEffect(() => {
+    if (innerLifecyclePlan.counts.warmFrozen === 0 || innerLifecyclePlan.warmSleepAfterMs <= 0) {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'hidden') return;
+      setInnerLifecycleClockMs(Date.now());
+    }, 30_000);
+    return () => window.clearInterval(timer);
+  }, [innerLifecyclePlan.counts.warmFrozen, innerLifecyclePlan.warmSleepAfterMs]);
+
+  // When an inner tab transitions into Deep Sleep on native Android, immediately release its Chromium WebView RAM
+  // while keeping its URL, title, history, zoom & desktop mode intact in paneState for 1-tap wake!
+  useEffect(() => {
+    const nextSleeping = new Set(innerLifecyclePlan.sleepingInnerTabIds);
+    if (isNativeAndroidBrowser) {
+      for (const id of nextSleeping) {
+        if (!prevSleepingInnerIdsRef.current.has(id)) {
+          nativeBrowserCloseTab(getStableNativeBrowserKey(id));
+        }
+      }
+    }
+    prevSleepingInnerIdsRef.current = nextSleeping;
+  }, [innerLifecyclePlan.sleepingInnerTabIds, isNativeAndroidBrowser]);
+
+  const handleToggleInnerTabLock = useCallback(
+    (innerTabId: string) => {
+      const target = paneState.tabs.find((t) => t.id === innerTabId);
+      if (!target) return;
+      const willLock = !target.locked;
+      if (willLock) {
+        recordInnerBrowserTabActive(innerTabId);
+      }
+      setPaneState((prev) => toggleInnerBrowserTabLock(prev, innerTabId, willLock));
+      setInnerLifecycleClockMs(Date.now());
+      showToast(
+        willLock
+          ? 'Browser tab locked awake — protected from sleep'
+          : 'Browser tab unlocked — will freeze & sleep when idle',
+        'info'
+      );
+    },
+    [paneState.tabs, showToast]
+  );
 
   const activeNativeKey = getStableNativeBrowserKey(activeInnerTab.id);
   const activeNativeMeta = nativeMetaMap[activeNativeKey];
@@ -2277,6 +2375,9 @@ export function CanvasDedicatedBrowserPane({
           const tabKey = getStableNativeBrowserKey(innerTab.id);
           const tabLoading = Boolean(nativeMetaMap[tabKey]?.loading);
           const tabIsHome = isBrowserHomeUrl(innerTab.url);
+          const tabTier = innerLifecyclePlan.tierByInnerTabId[innerTab.id] || (isSelected ? 'active' : 'deep-sleep');
+          const isSleepingTab = !isSelected && !tabIsHome && tabTier === 'deep-sleep';
+          const isLockedTab = Boolean(innerTab.locked);
           const label = tabIsHome
             ? 'New Tab'
             : formatBrowserTabTitle(nativeMetaMap[tabKey]?.title || innerTab.title, innerTab.url);
@@ -2286,6 +2387,8 @@ export function CanvasDedicatedBrowserPane({
               key={innerTab.id}
               data-testid={`browser-inner-tab-${idx}`}
               data-active={isSelected ? 'true' : 'false'}
+              data-lifecycle={tabTier}
+              data-locked={isLockedTab ? 'true' : 'false'}
               onContextMenu={(e) => {
                 e.preventDefault();
                 setStudyMenuOpen(false);
@@ -2311,20 +2414,36 @@ export function CanvasDedicatedBrowserPane({
                   longPressTimerRef.current = null;
                 }
               }}
-              className={`group flex items-center gap-1 pl-2 pr-1 py-1 rounded-t-lg rounded-b-md border text-[11px] max-w-[185px] min-w-[96px] shrink-0 transition-colors ${
+              className={`group flex items-center gap-1 pl-2 pr-1 py-1 rounded-t-lg rounded-b-md border text-[11px] max-w-[195px] min-w-[96px] shrink-0 transition-colors ${
                 isSelected
                   ? 'bg-[var(--theme-bg-surface)] border-[var(--theme-border-strong)] text-[var(--theme-text-primary)] font-semibold shadow-2xs'
-                  : 'bg-transparent border-transparent text-[var(--theme-text-muted)] hover:bg-[var(--theme-bg-surface)]/55 hover:text-[var(--theme-text-primary)]'
+                  : isSleepingTab
+                    ? 'bg-transparent border-transparent text-[var(--theme-text-muted)] opacity-75 hover:opacity-100 hover:bg-[var(--theme-bg-surface)]/55 hover:text-[var(--theme-text-primary)]'
+                    : 'bg-transparent border-transparent text-[var(--theme-text-muted)] hover:bg-[var(--theme-bg-surface)]/55 hover:text-[var(--theme-text-primary)]'
               }`}
             >
               <button
                 type="button"
                 onClick={() => handleSelectInnerTab(innerTab.id)}
                 className="flex-1 min-w-0 flex items-center gap-1.5 text-left cursor-pointer"
-                title={isSelected ? `${label} — click for tab menu` : label}
+                title={
+                  isSelected
+                    ? `${label} — click for tab menu`
+                    : isLockedTab
+                      ? `${label} (Locked Awake)`
+                      : isSleepingTab
+                        ? `${label} (Sleeping — 0% power, tap to wake)`
+                        : `${label} (Frozen in RAM — instant return)`
+                }
               >
                 <BrowserSiteFavicon url={innerTab.url} isHome={tabIsHome} loading={tabLoading} />
                 <span className="truncate">{label}</span>
+                {isLockedTab && (
+                  <Lock className="w-2.5 h-2.5 text-amber-500 shrink-0" aria-label="Locked awake" />
+                )}
+                {!isLockedTab && isSleepingTab && (
+                  <Moon className="w-2.5 h-2.5 text-slate-400 shrink-0" aria-label="Sleeping tab" />
+                )}
               </button>
               <button
                 type="button"
@@ -2335,7 +2454,7 @@ export function CanvasDedicatedBrowserPane({
                   setStudyMenuOpen(false);
                   setTabMenuTargetId((prev) => (prev === innerTab.id ? null : innerTab.id));
                 }}
-                title="Tab actions & Move to Window"
+                title="Tab actions, Lock Awake & Move to Window"
                 className={`p-0.5 rounded hover:bg-[var(--theme-bg-elevated)] text-[var(--theme-text-muted)] hover:text-[var(--theme-text-primary)] cursor-pointer shrink-0 ${
                   isSelected || tabMenuTargetId === innerTab.id
                     ? 'opacity-100'
@@ -2401,6 +2520,28 @@ export function CanvasDedicatedBrowserPane({
             </div>
 
             <div className="flex flex-wrap items-center gap-1.5">
+              {!isBrowserHomeUrl(tabMenuTarget.url) && (
+                <button
+                  type="button"
+                  data-testid={`browser-tab-lock-${tab.id}`}
+                  onClick={() => handleToggleInnerTabLock(tabMenuTarget.id)}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] font-semibold cursor-pointer ${
+                    tabMenuTarget.locked
+                      ? 'border-amber-500/40 bg-amber-500/12 text-amber-600 dark:text-amber-400'
+                      : 'border-[var(--theme-border)] bg-[var(--theme-bg-surface)] hover:border-amber-500/40'
+                  }`}
+                >
+                  {tabMenuTarget.locked ? (
+                    <>
+                      <Unlock className="w-3 h-3" /> Unlock Tab
+                    </>
+                  ) : (
+                    <>
+                      <Lock className="w-3 h-3" /> Lock Awake
+                    </>
+                  )}
+                </button>
+              )}
               {!isBrowserHomeUrl(tabMenuTarget.url) && (
                 <button
                   type="button"

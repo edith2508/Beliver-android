@@ -16,6 +16,8 @@ import {
   HelpCircle,
   Layers,
   ListChecks,
+  Lock,
+  LockOpen,
   Maximize2,
   Minimize2,
   MoreHorizontal,
@@ -106,13 +108,19 @@ export function FloatingEdgeIconRail({
     bringFloatingWindowFront,
     moveTabBetweenSplitAndFloat,
     hideCanvasTabToIdle,
+    toggleCanvasTabLock,
     setEdgeDockSide,
   } = useStudy();
 
   const [menuTabId, setMenuTabId] = useState<string | null>(null);
   const anchorRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+  const railLongPressRef = useRef<number | null>(null);
 
   const windows = canvasWorkspace.floatingWindows || [];
+  const lockedSet = useMemo(
+    () => new Set(canvasWorkspace.lockedTabIds || []),
+    [canvasWorkspace.lockedTabIds]
+  );
   const tabMap = useMemo(
     () => new Map(canvasWorkspace.tabs.map((t) => [t.id, t])),
     [canvasWorkspace.tabs]
@@ -125,6 +133,7 @@ export function FloatingEdgeIconRail({
   if (minimizedWindows.length === 0) return null;
 
   const activeTab = menuTabId ? tabMap.get(menuTabId) || null : null;
+  const activeTabLocked = activeTab ? lockedSet.has(activeTab.id) : false;
   const railMenuItems: CanvasContextMenuItem[] = activeTab
     ? [
         {
@@ -135,6 +144,17 @@ export function FloatingEdgeIconRail({
             toggleMinimizeFloating(activeTab.id);
             bringFloatingWindowFront(activeTab.id);
           },
+        },
+        {
+          id: 'rail-lock-awake',
+          label: activeTabLocked ? 'Unlock (Allow Auto-Sleep)' : 'Lock Awake (Keep in Memory)',
+          icon: activeTabLocked ? (
+            <Lock className="w-3.5 h-3.5 text-amber-500" />
+          ) : (
+            <LockOpen className="w-3.5 h-3.5 text-[var(--theme-text-muted)]" />
+          ),
+          checked: activeTabLocked,
+          onSelect: () => toggleCanvasTabLock(activeTab.id),
         },
         {
           id: 'rail-split',
@@ -185,6 +205,7 @@ export function FloatingEdgeIconRail({
         {minimizedWindows.map((fw) => {
           const tab = tabMap.get(fw.tabId);
           if (!tab) return null;
+          const isLocked = lockedSet.has(fw.tabId);
           return (
             <button
               key={`edge-icon-${fw.tabId}`}
@@ -194,9 +215,31 @@ export function FloatingEdgeIconRail({
               type="button"
               draggable
               data-testid={`floating-edge-icon-${fw.tabId}`}
-              aria-label={`Restore floating window ${tab.title}`}
-              title={`${tab.title} — Click to restore · Drag onto Stage to Split · Right-click for options`}
+              data-locked={isLocked ? 'true' : 'false'}
+              aria-label={`Restore floating window ${tab.title}${isLocked ? ' (Locked Awake)' : ''}`}
+              title={`${tab.title}${isLocked ? ' · Locked Awake' : ''} — Tap to restore · Hold or right-click to Lock/Unlock`}
+              onPointerDown={(e) => {
+                if (e.pointerType === 'mouse' && e.button !== 0) return;
+                if (railLongPressRef.current !== null) window.clearTimeout(railLongPressRef.current);
+                railLongPressRef.current = window.setTimeout(() => {
+                  railLongPressRef.current = null;
+                  setMenuTabId(fw.tabId);
+                }, 460);
+              }}
+              onPointerUp={() => {
+                if (railLongPressRef.current !== null) {
+                  window.clearTimeout(railLongPressRef.current);
+                  railLongPressRef.current = null;
+                }
+              }}
+              onPointerCancel={() => {
+                if (railLongPressRef.current !== null) {
+                  window.clearTimeout(railLongPressRef.current);
+                  railLongPressRef.current = null;
+                }
+              }}
               onClick={() => {
+                if (menuTabId === fw.tabId) return;
                 toggleMinimizeFloating(fw.tabId);
                 bringFloatingWindowFront(fw.tabId);
               }}
@@ -206,6 +249,10 @@ export function FloatingEdgeIconRail({
                 setMenuTabId(fw.tabId);
               }}
               onDragStart={(e) => {
+                if (railLongPressRef.current !== null) {
+                  window.clearTimeout(railLongPressRef.current);
+                  railLongPressRef.current = null;
+                }
                 onDragTabStart?.(fw.tabId);
                 setActiveCardDragPayload({
                   kind: tab.kind,
@@ -222,9 +269,22 @@ export function FloatingEdgeIconRail({
                 onDragTabEnd?.();
                 setActiveCardDragPayload(null);
               }}
-              className="relative w-9 h-9 rounded-xl border border-[var(--theme-border-strong)] bg-[var(--theme-bg-elevated)] hover:border-[var(--theme-accent)] hover:bg-[var(--theme-bg-surface)] flex items-center justify-center shadow-xs cursor-pointer active:cursor-grabbing transition-all group shrink-0"
+              className={`relative w-9 h-9 rounded-xl border ${
+                isLocked
+                  ? 'border-amber-500/70 bg-amber-500/10'
+                  : 'border-[var(--theme-border-strong)] bg-[var(--theme-bg-elevated)]'
+              } hover:border-[var(--theme-accent)] hover:bg-[var(--theme-bg-surface)] flex items-center justify-center shadow-xs cursor-pointer active:cursor-grabbing transition-all group shrink-0`}
             >
               {iconForFloatingTab(tab.kind)}
+              {isLocked && (
+                <span
+                  data-testid={`floating-edge-lock-badge-${fw.tabId}`}
+                  title="Locked Awake"
+                  className="absolute top-0.5 right-0.5 w-3.5 h-3.5 rounded-full bg-amber-500 text-white flex items-center justify-center shadow-xs"
+                >
+                  <Lock className="w-2 h-2" />
+                </span>
+              )}
               <span
                 className="absolute -bottom-0.5 left-1/2 -translate-x-1/2 w-2.5 h-0.5 rounded-full bg-[var(--theme-accent)] opacity-75 group-hover:opacity-100"
                 aria-hidden="true"
@@ -274,10 +334,16 @@ export function CanvasFloatingWindowLayer({
     toggleMinimizeFloating,
     toggleMaximizeFloating,
     togglePinFloatingOnTop,
+    toggleCanvasTabLock,
     toggleFloatingCompact,
     setFloatingGroup,
     setEdgeDockSide,
   } = useStudy();
+
+  const lockedTabSet = useMemo(
+    () => new Set(canvasWorkspace.lockedTabIds || []),
+    [canvasWorkspace.lockedTabIds]
+  );
 
   const layerRef = useRef<HTMLDivElement | null>(null);
   const splitDockZoneRef = useRef<HTMLDivElement | null>(null);
@@ -794,6 +860,19 @@ export function CanvasFloatingWindowLayer({
             onSelect: () => togglePinFloatingOnTop(activeMenuFw.tabId),
           },
           {
+            id: 'lock-keep-awake',
+            label: lockedTabSet.has(activeMenuFw.tabId)
+              ? 'Unlock (Allow Smart Auto-Sleep)'
+              : 'Lock Awake (Keep in Memory)',
+            icon: lockedTabSet.has(activeMenuFw.tabId) ? (
+              <Lock className="w-3.5 h-3.5 text-amber-500" />
+            ) : (
+              <LockOpen className="w-3.5 h-3.5 text-[var(--theme-text-muted)]" />
+            ),
+            checked: lockedTabSet.has(activeMenuFw.tabId),
+            onSelect: () => toggleCanvasTabLock(activeMenuFw.tabId),
+          },
+          {
             id: 'compact-header',
             label: 'Compact Titlebar',
             icon: <SlidersHorizontal className="w-3.5 h-3.5 text-sky-500" />,
@@ -1152,6 +1231,33 @@ export function CanvasFloatingWindowLayer({
                 >
                   <Columns2 className="w-3 h-3" />
                   <span>Split</span>
+                </button>
+                <button
+                  type="button"
+                  data-testid={`floating-lock-btn-${fw.tabId}`}
+                  aria-pressed={lockedTabSet.has(fw.tabId)}
+                  aria-label={
+                    lockedTabSet.has(fw.tabId)
+                      ? `Unlock ${tab.title} to allow auto-sleep`
+                      : `Lock ${tab.title} awake in memory`
+                  }
+                  onClick={() => toggleCanvasTabLock(fw.tabId)}
+                  title={
+                    lockedTabSet.has(fw.tabId)
+                      ? 'Locked Awake (won’t auto-sleep) · Tap to unlock'
+                      : 'Lock Awake (keep in memory even when minimized)'
+                  }
+                  className={`p-1 rounded-md cursor-pointer transition-colors ${
+                    lockedTabSet.has(fw.tabId)
+                      ? 'text-amber-600 dark:text-amber-400 bg-amber-500/15 hover:bg-amber-500/25'
+                      : 'text-[var(--theme-text-muted)] hover:text-amber-600 dark:hover:text-amber-400 hover:bg-[var(--theme-bg-surface)]'
+                  }`}
+                >
+                  {lockedTabSet.has(fw.tabId) ? (
+                    <Lock className="w-3 h-3" />
+                  ) : (
+                    <LockOpen className="w-3 h-3" />
+                  )}
                 </button>
                 <button
                   type="button"

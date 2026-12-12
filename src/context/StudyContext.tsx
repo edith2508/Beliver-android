@@ -38,9 +38,12 @@ import {
   computeNextFlashcardReview,
   formatLocalDateISO,
   logTopicRevisionWithConfidence,
+  pruneOrphanedScheduleConfig,
   rebalanceOverdueTopics,
+  recalculateCompletedTopicsSchedulePure,
   reorderTopicsByDrop,
   reorderTopicsWithinSubject,
+  resolveEffectiveStopHorizon,
   snoozeTopicNextRevision as snoozeTopicRevisionPure,
 } from '../lib/scheduler';
 import { setClientGeminiConfig, setClientGeminiFallbackHandler } from '../lib/aiClient';
@@ -352,6 +355,7 @@ interface StudyContextValue {
   addTopic: (input: Omit<SyllabusTopic, 'id' | 'completed' | 'completionDate' | 'revisionLevel' | 'revisionDates' | 'revisionHistory'>) => SyllabusTopic;
   updateTopic: (id: string, patch: Partial<SyllabusTopic>) => void;
   deleteTopic: (id: string) => void;
+  restoreTopic: (topic: SyllabusTopic, index?: number) => void;
   toggleTopicComplete: (id: string) => void;
   logTopicRevision: (id: string, confidence: TopicConfidence) => void;
   recalculateCompletedTopicsSchedule: (overrideConfig?: RevisionScheduleConfig) => void;
@@ -478,6 +482,7 @@ interface StudyContextValue {
   closeOtherCanvasTabs: (keepTabId: string) => void;
   closeUnpinnedCanvasTabs: () => void;
   togglePinCanvasTab: (tabId: string) => void;
+  toggleCanvasTabLock: (tabId: string) => void;
   reorderCanvasTab: (dragTabId: string, targetTabId: string) => void;
   closedCanvasTabsCount: number;
   reopenLastClosedCanvasTab: (tabId?: string) => void;
@@ -1190,16 +1195,31 @@ export function StudyProvider({ children }: { children: React.ReactNode }) {
     [showToast, subjects.length]
   );
 
-  const updateSubject = useCallback((id: string, patch: Partial<Subject>) => {
-    setSubjects((prev) =>
-      prev.map((s) => {
-        if (s.id !== id) return s;
-        const next = { ...s, ...patch };
-        void upsertStoreItem('subjects', next);
-        return next;
-      })
-    );
-  }, []);
+  const updateSubject = useCallback(
+    (id: string, patch: Partial<Subject>) => {
+      let nextSubjectsSnapshot: Subject[] = [];
+      setSubjects((prev) => {
+        nextSubjectsSnapshot = prev.map((s) => {
+          if (s.id !== id) return s;
+          const next = { ...s, ...patch };
+          void upsertStoreItem('subjects', next);
+          return next;
+        });
+        return nextSubjectsSnapshot;
+      });
+      if (patch.examDate !== undefined && (scheduleConfig.horizonMode || 'exam_date') === 'exam_date') {
+        const today = formatLocalDateISO();
+        const updatedSubjects = subjects.map((s) => (s.id === id ? { ...s, ...patch } : s));
+        setTopics((prev) => {
+          if (!prev.some((t) => t.completed && t.subjectId === id)) return prev;
+          const result = recalculateCompletedTopicsSchedulePure(prev, updatedSubjects, scheduleConfig, today);
+          void replaceStoreItems('topics', result.nextTopics);
+          return result.nextTopics;
+        });
+      }
+    },
+    [scheduleConfig, subjects]
+  );
 
   const cycleSubjectColorTheme = useCallback(
     (id: string) => {
@@ -1218,28 +1238,43 @@ export function StudyProvider({ children }: { children: React.ReactNode }) {
 
   const deleteSubject = useCallback(
     (id: string) => {
-      setSubjects((prev) => prev.filter((s) => s.id !== id));
-      setTopics((prev) => {
-        const remaining = prev.filter((t) => t.subjectId !== id);
-        void replaceStoreItems('topics', remaining);
-        return remaining;
-      });
+      const remainingSubjects = subjects.filter((s) => s.id !== id);
+      const remainingTopics = topics.filter((t) => t.subjectId !== id);
+      const validSubjectIds = new Set(remainingSubjects.map((s) => s.id));
+      const validTopicIds = new Set(remainingTopics.map((t) => t.id));
+      setSubjects(remainingSubjects);
+      setTopics(remainingTopics);
+      void replaceStoreItems('topics', remainingTopics);
       void deleteStoreItem('subjects', id);
+      setScheduleConfig((prevCfg) => {
+        const pruned = pruneOrphanedScheduleConfig(prevCfg, validSubjectIds, validTopicIds);
+        if (pruned !== prevCfg) {
+          void putMeta('scheduleConfig', pruned);
+        }
+        return pruned;
+      });
       showToast('Subject and its syllabus topics removed', 'info');
     },
-    [showToast]
+    [subjects, topics, showToast]
   );
 
   const clearSubjectTopics = useCallback(
     (subjectId: string) => {
-      setTopics((prev) => {
-        const remaining = prev.filter((t) => t.subjectId !== subjectId);
-        void replaceStoreItems('topics', remaining);
-        return remaining;
+      const remainingTopics = topics.filter((t) => t.subjectId !== subjectId);
+      const validSubjectIds = new Set(subjects.map((s) => s.id));
+      const validTopicIds = new Set(remainingTopics.map((t) => t.id));
+      setTopics(remainingTopics);
+      void replaceStoreItems('topics', remainingTopics);
+      setScheduleConfig((prevCfg) => {
+        const pruned = pruneOrphanedScheduleConfig(prevCfg, validSubjectIds, validTopicIds);
+        if (pruned !== prevCfg) {
+          void putMeta('scheduleConfig', pruned);
+        }
+        return pruned;
       });
       showToast('Cleared all topics in subject', 'info');
     },
-    [showToast]
+    [subjects, topics, showToast]
   );
 
   // Topic & Scheduler Actions
@@ -1280,9 +1315,37 @@ export function StudyProvider({ children }: { children: React.ReactNode }) {
 
   const deleteTopic = useCallback(
     (id: string) => {
-      setTopics((prev) => prev.filter((t) => t.id !== id));
+      const remainingTopics = topics.filter((t) => t.id !== id);
+      const validSubjectIds = new Set(subjects.map((s) => s.id));
+      const validTopicIds = new Set(remainingTopics.map((t) => t.id));
+      setTopics(remainingTopics);
       void deleteStoreItem('topics', id);
+      setScheduleConfig((prevCfg) => {
+        const pruned = pruneOrphanedScheduleConfig(prevCfg, validSubjectIds, validTopicIds);
+        if (pruned !== prevCfg) {
+          void putMeta('scheduleConfig', pruned);
+        }
+        return pruned;
+      });
       showToast('Topic deleted', 'info');
+    },
+    [subjects, topics, showToast]
+  );
+
+  const restoreTopic = useCallback(
+    (topic: SyllabusTopic, index?: number) => {
+      setTopics((prev) => {
+        if (prev.some((t) => t.id === topic.id)) return prev;
+        const next = [...prev];
+        if (typeof index === 'number' && index >= 0 && index <= next.length) {
+          next.splice(index, 0, topic);
+        } else {
+          next.push(topic);
+        }
+        return next;
+      });
+      void upsertStoreItem('topics', topic);
+      showToast(`Restored "${topic.chapter}"`, 'success');
     },
     [showToast]
   );
@@ -1301,6 +1364,8 @@ export function StudyProvider({ children }: { children: React.ReactNode }) {
                 completionDate: '',
                 revisionDates: [],
                 revisionLevel: 0,
+                revisionHistory: [],
+                lastConfidence: undefined,
               }
             : completeTopicStudy(t, today, prev, scheduleConfig, subjectExamMap.get(t.subjectId));
           void upsertStoreItem('topics', next);
@@ -1340,42 +1405,20 @@ export function StudyProvider({ children }: { children: React.ReactNode }) {
     (overrideConfig?: RevisionScheduleConfig) => {
       const activeCfg = overrideConfig || scheduleConfig;
       const today = formatLocalDateISO();
-      const subjectExamMap = new Map(subjects.map((s) => [s.id, s.examDate]));
-      let touched = 0;
+      const completedCount = topics.filter((t) => t.completed).length;
       setTopics((prev) => {
-        let working = [...prev];
-        working = working.map((t) => {
-          if (!t.completed) return t;
-          touched += 1;
-          const baseDate = t.completionDate || today;
-          const rebuilt = completeTopicStudy(
-            { ...t, revisionLevel: 0 },
-            baseDate,
-            working,
-            activeCfg,
-            subjectExamMap.get(t.subjectId)
-          );
-          const remainingFuture = rebuilt.revisionDates.slice(
-            Math.min(t.revisionLevel, Math.max(0, rebuilt.revisionDates.length - 1))
-          );
-          return {
-            ...t,
-            revisionDates: remainingFuture.filter((d) => d >= today).length > 0
-              ? remainingFuture.filter((d) => d >= today)
-              : rebuilt.revisionDates.filter((d) => d >= today),
-          };
-        });
-        void replaceStoreItems('topics', working);
-        return working;
+        const result = recalculateCompletedTopicsSchedulePure(prev, subjects, activeCfg, today);
+        void replaceStoreItems('topics', result.nextTopics);
+        return result.nextTopics;
       });
       showToast(
-        touched > 0
-          ? `Rescheduled spaced revision loops for ${touched} completed topic(s)`
+        completedCount > 0
+          ? `Rescheduled spaced revision loops for ${completedCount} completed topic(s)`
           : 'Revision rule saved (no completed topics yet)',
         'success'
       );
     },
-    [scheduleConfig, showToast, subjects]
+    [scheduleConfig, showToast, subjects, topics]
   );
 
   const reorderTopicInSubject = useCallback(
@@ -1410,18 +1453,15 @@ export function StudyProvider({ children }: { children: React.ReactNode }) {
       setTopics((prev) =>
         prev.map((t) => {
           if (t.id !== topicId) return t;
-          const cutoff =
-            scheduleConfig.horizonMode === 'custom_date'
-              ? scheduleConfig.horizonCustomDate || subjectExamMap.get(t.subjectId) || scheduleConfig.examCutoffDate
-              : subjectExamMap.get(t.subjectId) || scheduleConfig.examCutoffDate;
-          const next = snoozeTopicRevisionPure(t, days, cutoff || undefined);
+          const horizon = resolveEffectiveStopHorizon(scheduleConfig, subjectExamMap.get(t.subjectId));
+          const next = snoozeTopicRevisionPure(t, days, horizon.cutoffDateISO);
           void upsertStoreItem('topics', next);
           return next;
         })
       );
       showToast(`Next revision snoozed +${days}d`, 'info');
     },
-    [scheduleConfig.examCutoffDate, scheduleConfig.horizonCustomDate, scheduleConfig.horizonMode, showToast, subjects]
+    [scheduleConfig, showToast, subjects]
   );
 
   const applyAiPlannerOperations = useCallback(
@@ -2960,6 +3000,31 @@ export function StudyProvider({ children }: { children: React.ReactNode }) {
     [commitCanvas]
   );
 
+  const toggleCanvasTabLock = useCallback(
+    (tabId: string) => {
+      let lockedNow = false;
+      commitCanvas((prev) => {
+        const current = prev.lockedTabIds || [];
+        const exists = current.includes(tabId);
+        lockedNow = !exists;
+        const nextLocked = exists
+          ? current.filter((id) => id !== tabId)
+          : [...current, tabId];
+        return {
+          ...prev,
+          lockedTabIds: nextLocked,
+        };
+      });
+      showToast(
+        lockedNow
+          ? 'Window locked awake — protected from auto-sleep'
+          : 'Window unlocked — returns to smart auto-sleep',
+        'info'
+      );
+    },
+    [commitCanvas, showToast]
+  );
+
   const reorderCanvasTab = useCallback(
     (dragTabId: string, targetTabId: string) => {
       commitCanvas((prev) => ({
@@ -3292,13 +3357,14 @@ export function StudyProvider({ children }: { children: React.ReactNode }) {
             : fw
         );
         if (restoring) {
-          const profile = prev.canvasSettings?.windowPowerProfile || 'balanced';
-          const cap = profile === 'cool-saver' ? 1 : profile === 'keep-warm' ? 3 : 2;
+          const profile = prev.canvasSettings?.windowPowerProfile || 'adaptive';
+          const cap = profile === 'cool-saver' ? 2 : profile === 'high-multitask' ? 4 : 3;
+          const lockedSet = new Set(prev.lockedTabIds || []);
           const visible = nextList.filter((f) => !f.minimized);
           if (visible.length > cap) {
             const toMin = new Set(
               visible
-                .filter((f) => f.tabId !== tabId && !f.pinnedOnTop)
+                .filter((f) => f.tabId !== tabId && !f.pinnedOnTop && !lockedSet.has(f.tabId))
                 .sort((a, b) => a.zIndex - b.zIndex)
                 .slice(0, visible.length - cap)
                 .map((f) => f.tabId)
@@ -6009,6 +6075,7 @@ export function StudyProvider({ children }: { children: React.ReactNode }) {
       addTopic,
       updateTopic,
       deleteTopic,
+      restoreTopic,
       toggleTopicComplete,
       logTopicRevision,
       recalculateCompletedTopicsSchedule,
@@ -6078,6 +6145,7 @@ export function StudyProvider({ children }: { children: React.ReactNode }) {
       closeOtherCanvasTabs,
       closeUnpinnedCanvasTabs,
       togglePinCanvasTab,
+      toggleCanvasTabLock,
       reorderCanvasTab,
       closedCanvasTabsCount: (canvasWorkspace.closedTabs || []).length,
       reopenLastClosedCanvasTab,

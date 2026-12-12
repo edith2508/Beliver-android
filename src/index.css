@@ -846,3 +846,21 @@ html.android-native .w-screen {
   width: 100%;
 }
 
+/* Battery & Thermal GPU Tuning: avoid costly full-screen backdrop-blur framebuffer passes on mobile/tablet touchscreens */
+@media (pointer: coarse) {
+  .backdrop-blur-xl,
+  .backdrop-blur-lg,
+  .backdrop-blur-md {
+    -webkit-backdrop-filter: none !important;
+    backdrop-filter: none !important;
+  }
+}
+
+/* Skip off-screen layout & GPU paint work on long card lists while preserving crisp smooth scrolling */
+.beliver-cv-auto {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 112px;
+}
+
+
+
