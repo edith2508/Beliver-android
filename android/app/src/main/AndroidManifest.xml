@@ -6,6 +6,8 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.VIBRATE" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
 
     <application
         android:allowBackup="true"
@@ -91,11 +93,18 @@
             android:label="@string/widget_checklist_name">
             <intent-filter>
                 <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                <action android:name="com.beliver.studio.ACTION_TOGGLE_CHECKLIST_ITEM" />
             </intent-filter>
             <meta-data
                 android:name="android.appwidget.provider"
                 android:resource="@xml/beliver_checklist_widget_info" />
         </receiver>
+
+        <!-- Scrollable RemoteViewsService for Today's Study Checklist Widget -->
+        <service
+            android:name=".BeliverChecklistWidgetService"
+            android:exported="false"
+            android:permission="android.permission.BIND_REMOTEVIEWS" />
 
         <!-- Native Android Pinned Sticky Note Widget -->
         <receiver
@@ -136,13 +145,20 @@
                 android:resource="@xml/beliver_streak_widget_info" />
         </receiver>
 
-        <!-- Native Daily Study Brief & Widget Background Refresh Receiver -->
+        <!-- Native Daily Study Brief, Custom Recurring Reminders & Midnight Widget Rollover Receiver -->
         <receiver
             android:name=".BeliverDailyBriefReceiver"
-            android:exported="false">
+            android:exported="true">
             <intent-filter>
                 <action android:name="com.beliver.studio.ACTION_DAILY_STUDY_BRIEF" />
+                <action android:name="com.beliver.studio.ACTION_CUSTOM_REMINDER" />
+                <action android:name="com.beliver.studio.ACTION_REMINDER_SNOOZE" />
+                <action android:name="com.beliver.studio.ACTION_REMINDER_MARK_DONE" />
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                <action android:name="android.intent.action.TIME_SET" />
+                <action android:name="android.intent.action.TIMEZONE_CHANGED" />
+                <action android:name="android.intent.action.DATE_CHANGED" />
             </intent-filter>
         </receiver>
 

@@ -22,6 +22,12 @@ import {
   resolveSelectedModelId,
   type GeminiClientRuntimeConfig,
 } from './geminiEngine';
+import { cleanGeneratedNotesHtml, isGeneratedNotesBlank } from './aiAssistEngine';
+import {
+  createNotesStreamBuffer,
+  createRequestAbortScope,
+  parseStructuredJsonReply,
+} from './aiStreamParser';
 
 function resolveThinkingLevel(
   modelId: string,
@@ -39,7 +45,13 @@ function resolveThinkingLevel(
 function resolveStandaloneConfig(cfg: GeminiClientRuntimeConfig) {
   const primaryModel = resolveSelectedModelId(cfg.model, cfg.customModel);
   const models = resolveModelFallbackChain(primaryModel, cfg.fallbackOrder);
-  const keys = resolveKeyCandidateOrder(cfg.keys, cfg.activeKeyIndex, undefined);
+  const keys = resolveKeyCandidateOrder(
+    cfg.keys,
+    cfg.activeKeyIndex,
+    undefined,
+    cfg.keyFallbackOrder,
+    cfg.perKeyModelSequences
+  );
   return { primaryModel, models, keys };
 }
 
@@ -54,16 +66,7 @@ function requireUserKeys(cfg: GeminiClientRuntimeConfig) {
 }
 
 function parseJsonSafe<T>(text: string, fallback: T): T {
-  const cleaned = text
-    .trim()
-    .replace(/^```(?:json)?\s*/i, '')
-    .replace(/\s*```$/i, '')
-    .trim();
-  try {
-    return JSON.parse(cleaned) as T;
-  } catch {
-    return fallback;
-  }
+  return parseStructuredJsonReply(text, fallback);
 }
 
 export function getStandaloneAiStatus(cfg: GeminiClientRuntimeConfig) {
@@ -111,6 +114,7 @@ export async function streamChatStandalone(
     targetExam: string;
     thinkingMode: AiThinkingMode;
     onChunk: (delta: string) => void;
+    onReset?: () => void;
     signal?: AbortSignal;
   },
   onMeta?: (meta: AiExecutionMeta) => void
@@ -123,7 +127,7 @@ export async function streamChatStandalone(
   const systemInstruction = `You are BELIVER AI Mentor, an expert study strategist for ${params.targetExam || 'competitive exams'}. Answer clearly, concisely, and accurately using structured Markdown, LaTeX math when relevant, and grounded context provided by the user.`;
 
   const contents = [
-    ...(params.history || []).slice(-12).map((h) => ({
+    ...(params.history || []).slice(-16).map((h) => ({
       role: h.role === 'model' ? 'model' : 'user',
       parts: [{ text: h.text }],
     })),
@@ -139,32 +143,68 @@ export async function streamChatStandalone(
     },
   ];
 
-  const exec = await executeWithGeminiFallback({
-    models,
-    keys,
-    run: async (apiKey, model) => {
-      const ai = new GoogleGenAI({ apiKey });
-      const stream = await ai.models.generateContentStream({
-        model,
-        contents,
-        config: {
-          systemInstruction,
-          thinkingConfig: { thinkingLevel: resolveThinkingLevel(model, params.thinkingMode, false) },
-        },
-      });
-      for await (const chunk of stream) {
-        if (params.signal?.aborted) break;
-        if (chunk.text) params.onChunk(chunk.text);
-      }
-      return true;
-    },
-  });
+  const scope = createRequestAbortScope(params.signal, 120_000);
+  try {
+    const exec = await executeWithGeminiFallback({
+      models,
+      keys,
+      signal: scope.signal,
+      run: async (apiKey, model) => {
+        const ai = new GoogleGenAI({ apiKey });
+        let emitted = false;
+        const stream = await ai.models.generateContentStream({
+          model,
+          contents,
+          config: {
+            systemInstruction,
+            abortSignal: scope.signal,
+            thinkingConfig: { thinkingLevel: resolveThinkingLevel(model, params.thinkingMode, false) },
+          },
+        });
+        try {
+          for await (const chunk of stream) {
+            if (scope.signal.aborted) {
+              const abortErr = new Error('Chat generation stopped.');
+              abortErr.name = 'AbortError';
+              throw abortErr;
+            }
+            if (chunk.text) {
+              emitted = true;
+              params.onChunk(chunk.text);
+            }
+          }
+          if (!emitted) {
+            throw Object.assign(
+              new Error(`Model ${model} returned an empty response. Trying next fallback model...`),
+              { statusCode: 503 }
+            );
+          }
+          return true;
+        } catch (streamErr) {
+          if (emitted && !scope.signal.aborted) {
+            throw Object.assign(
+              new Error(streamErr instanceof Error ? streamErr.message : 'Chat stream interrupted.'),
+              { statusCode: 500, fatalNoRetry: true }
+            );
+          }
+          throw streamErr;
+        }
+      },
+    });
 
-  onMeta?.({
-    usedModel: exec.usedModel,
-    usedKeySlot: exec.usedKeySlot,
-    fallbackNotes: exec.fallbackNotes,
-  });
+    onMeta?.({
+      usedModel: exec.usedModel,
+      usedKeySlot: exec.usedKeySlot,
+      fallbackNotes: exec.fallbackNotes,
+    });
+  } catch (err) {
+    if (scope.didTimeout()) {
+      throw new Error('AI response timed out. Please try again or switch to a faster Gemini model.');
+    }
+    throw err;
+  } finally {
+    scope.cleanup();
+  }
 }
 
 export async function streamMasterNotesStandalone(
@@ -175,45 +215,109 @@ export async function streamMasterNotesStandalone(
     genType: NotesGenType;
     personaInstruction?: string;
     extraDirectives?: string;
+    sourceIssues?: string[];
+    allowKnowledgeFallback?: boolean;
     targetExam: string;
     thinkingMode: AiThinkingMode;
     onChunk: (delta: string) => void;
+    onReset?: () => void;
     signal?: AbortSignal;
   },
   onMeta?: (meta: AiExecutionMeta) => void
 ): Promise<void> {
   const { models, keys } = requireUserKeys(cfg);
+  const fallbackGuidance =
+    params.allowKnowledgeFallback !== false
+      ? `\nIMPORTANT SOURCE FALLBACK RULE: If any attached link, YouTube URL, Drive file, or workspace excerpt cannot be read directly or is insufficient for complete depth, DO NOT return blank output or refuse. Automatically draw on authoritative internet and textbook knowledge for "${params.topic}" (${params.targetExam || 'exam preparation'}) to produce complete, rich semantic HTML study notes.`
+      : '';
+  const issuesBlock =
+    params.sourceIssues && params.sourceIssues.length > 0
+      ? `\nSource readability notes:\n- ${params.sourceIssues.join('\n- ')}\n`
+      : '';
+
   const prompt = `Create ${params.genType} study notes on "${params.topic}"${
     params.subjectName ? ` (${params.subjectName})` : ''
   } for ${params.targetExam || 'exam preparation'}.\n${
     params.personaInstruction ? `Style: ${params.personaInstruction}\n` : ''
-  }${params.extraDirectives ? `Extra instructions: ${params.extraDirectives}\n` : ''}Return clean semantic HTML (headings, paragraphs, bullet lists, tables, callouts) without markdown code fences.`;
+  }${params.extraDirectives ? `Extra instructions: ${params.extraDirectives}\n` : ''}${issuesBlock}${fallbackGuidance}\nReturn clean semantic HTML (headings, paragraphs, bullet lists, tables, callouts) without markdown code fences.`;
 
-  const exec = await executeWithGeminiFallback({
-    models,
-    keys,
-    run: async (apiKey, model) => {
-      const ai = new GoogleGenAI({ apiKey });
-      const stream = await ai.models.generateContentStream({
-        model,
-        contents: prompt,
-        config: {
-          thinkingConfig: { thinkingLevel: resolveThinkingLevel(model, params.thinkingMode, true) },
-        },
-      });
-      for await (const chunk of stream) {
-        if (params.signal?.aborted) break;
-        if (chunk.text) params.onChunk(chunk.text);
-      }
-      return true;
-    },
-  });
+  const scope = createRequestAbortScope(params.signal, 150_000);
+  try {
+    const exec = await executeWithGeminiFallback({
+      models,
+      keys,
+      signal: scope.signal,
+      run: async (apiKey, model) => {
+        const ai = new GoogleGenAI({ apiKey });
+        const buffered = createNotesStreamBuffer(isGeneratedNotesBlank, (chunk) => {
+          params.onChunk(chunk);
+        });
+        const stream = await ai.models.generateContentStream({
+          model,
+          contents: prompt,
+          config: {
+            abortSignal: scope.signal,
+            thinkingConfig: { thinkingLevel: resolveThinkingLevel(model, params.thinkingMode, true) },
+          },
+        });
+        try {
+          for await (const chunk of stream) {
+            if (scope.signal.aborted) {
+              const abortErr = new Error('Master Notes generation stopped.');
+              abortErr.name = 'AbortError';
+              throw abortErr;
+            }
+            if (chunk.text) {
+              buffered.push(chunk.text);
+            }
+          }
+          if (isGeneratedNotesBlank(buffered.getCollected())) {
+            // Single fallback retry using clean general-knowledge synthesis without stub pollution
+            const fallbackRes = await ai.models.generateContent({
+              model,
+              contents: `Write complete, detailed, exam-ready semantic HTML study notes on "${params.topic}" (${params.subjectName || params.targetExam || 'General'}) using authoritative textbook and internet knowledge. Include <h1>, <h2>, concise explanations, key rules/formulas, and exam takeaways. Return raw HTML only.`,
+              config: {
+                abortSignal: scope.signal,
+                thinkingConfig: { thinkingLevel: resolveThinkingLevel(model, 'auto', false) },
+              },
+            });
+            const retryClean = cleanGeneratedNotesHtml(fallbackRes.text || '');
+            if (!isGeneratedNotesBlank(retryClean)) {
+              if (buffered.hasReleased()) params.onReset?.();
+              params.onChunk(retryClean);
+              return true;
+            }
+            throw Object.assign(
+              new Error(`Model ${model} returned empty notes for "${params.topic}". Switching fallback model...`),
+              { statusCode: 404 }
+            );
+          }
+          return true;
+        } catch (streamErr) {
+          if (buffered.hasReleased() && !scope.signal.aborted) {
+            throw Object.assign(
+              new Error(streamErr instanceof Error ? streamErr.message : 'Master Notes stream interrupted.'),
+              { statusCode: 500 }
+            );
+          }
+          throw streamErr;
+        }
+      },
+    });
 
-  onMeta?.({
-    usedModel: exec.usedModel,
-    usedKeySlot: exec.usedKeySlot,
-    fallbackNotes: exec.fallbackNotes,
-  });
+    onMeta?.({
+      usedModel: exec.usedModel,
+      usedKeySlot: exec.usedKeySlot,
+      fallbackNotes: exec.fallbackNotes,
+    });
+  } catch (err) {
+    if (scope.didTimeout()) {
+      throw new Error('Master Notes synthesis timed out. Click Retry with Internet Knowledge or pick another model.');
+    }
+    throw err;
+  } finally {
+    scope.cleanup();
+  }
 }
 
 export async function generateFlashcardsStandalone(
@@ -233,7 +337,7 @@ export async function generateFlashcardsStandalone(
   const srcBlock = (params.sources || [])
     .map((s) => `[${s.title}]\n${s.content.slice(0, 8000)}`)
     .join('\n\n');
-  const prompt = `Generate ${Math.max(3, Math.min(30, params.count || 10))} high-yield active-recall flashcards for "${params.topic}" (${params.subjectName}, target: ${params.targetExam}).\n${
+  const prompt = `Generate ${Math.max(5, Math.min(60, params.count || 10))} high-yield active-recall flashcards for "${params.topic}" (${params.subjectName}, target: ${params.targetExam}).\n${
     params.customInstruction ? `Directives: ${params.customInstruction}\n` : ''
   }${srcBlock ? `Sources:\n${srcBlock}\n` : ''}`;
 
@@ -411,6 +515,7 @@ export async function assistNoteTextStandalone(
     extra?: string;
     personaInstruction?: string;
     thinkingMode: AiThinkingMode;
+    signal?: AbortSignal;
   },
   onMeta?: (meta: AiExecutionMeta) => void
 ): Promise<string> {
@@ -421,28 +526,35 @@ export async function assistNoteTextStandalone(
     params.personaInstruction ? ` Style: ${params.personaInstruction}` : ''
   }\nReturn clean semantic HTML without markdown fences.\n\nExcerpt:\n${params.selectedText}`;
 
-  const exec = await executeWithGeminiFallback({
-    models,
-    keys,
-    run: async (apiKey, model) => {
-      const ai = new GoogleGenAI({ apiKey });
-      const res = await ai.models.generateContent({
-        model,
-        contents: prompt,
-        config: {
-          thinkingConfig: { thinkingLevel: resolveThinkingLevel(model, params.thinkingMode, false) },
-        },
-      });
-      return (res.text || '').replace(/^```(?:html)?\s*/i, '').replace(/\s*```$/i, '').trim();
-    },
-  });
+  const scope = createRequestAbortScope(params.signal, 90_000);
+  try {
+    const exec = await executeWithGeminiFallback({
+      models,
+      keys,
+      signal: scope.signal,
+      run: async (apiKey, model) => {
+        const ai = new GoogleGenAI({ apiKey });
+        const res = await ai.models.generateContent({
+          model,
+          contents: prompt,
+          config: {
+            abortSignal: scope.signal,
+            thinkingConfig: { thinkingLevel: resolveThinkingLevel(model, params.thinkingMode, false) },
+          },
+        });
+        return (res.text || '').replace(/^```(?:html)?\s*/i, '').replace(/\s*```$/i, '').trim();
+      },
+    });
 
-  onMeta?.({
-    usedModel: exec.usedModel,
-    usedKeySlot: exec.usedKeySlot,
-    fallbackNotes: exec.fallbackNotes,
-  });
-  return exec.result;
+    onMeta?.({
+      usedModel: exec.usedModel,
+      usedKeySlot: exec.usedKeySlot,
+      fallbackNotes: exec.fallbackNotes,
+    });
+    return exec.result;
+  } finally {
+    scope.cleanup();
+  }
 }
 
 export async function runAiPlannerStandalone(

@@ -136,10 +136,14 @@ import {
   normalizeUrlKey,
   readAccountRecords,
   readBookmarkGroups,
+  readLastSavedBookmarkGroupId,
   readPasswordVaultStorage,
   readShieldConfig,
   removeConnectedSiteFromAccount,
   removeShieldCustomBlockedHost,
+  resolveDefaultBookmarkGroupId,
+  resolveEffectivePrivateDns,
+  setShieldPrivateDns,
   SHIELD_MODE_PRESETS,
   toggleShieldHostAllowlist,
   updateBookmarkGroup,
@@ -148,6 +152,7 @@ import {
   upsertPasswordEntry,
   writeAccountRecords,
   writeBookmarkGroups,
+  writeLastSavedBookmarkGroupId,
   writePasswordVaultStorage,
   writeShieldConfig,
   type AccountAuthMethod,
@@ -161,7 +166,11 @@ import {
   type BrowserShieldConfig,
   type BrowserShieldMode,
   type PasswordEntryCategory,
+  encodeDnsWireQueryPure,
+  parseDnsWireResponsePure,
   type PasswordVaultStorageState,
+  type PrivateDnsConnectionTestResult,
+  type PrivateDnsConfig,
 } from '../../lib/browserVaultEngine';
 import {
   consumeSpawnedBrowserWindowTab,
@@ -173,6 +182,9 @@ import {
   isNativeBrowserAvailable,
   nativeBrowserClearCookiesAndData,
   nativeBrowserClearHistory,
+  nativeBrowserSetPrivateDns,
+  nativeBrowserSetShieldConfig,
+  nativeBrowserTestPrivateDns,
   nativeBrowserCloseTab,
   nativeBrowserExtractPage,
   nativeBrowserFindInPage,
@@ -290,6 +302,13 @@ export function CanvasDedicatedBrowserPane({
   const [bookmarkGroups, setBookmarkGroups] = useState<BrowserBookmarkGroup[]>(() =>
     readBookmarkGroups()
   );
+  const [lastSavedBookmarkGroupId, setLastSavedBookmarkGroupId] = useState<string>(() =>
+    readLastSavedBookmarkGroupId()
+  );
+  const defaultBookmarkGroupId = useMemo(
+    () => resolveDefaultBookmarkGroupId(bookmarkGroups, lastSavedBookmarkGroupId),
+    [bookmarkGroups, lastSavedBookmarkGroupId]
+  );
   const [historyItems, setHistoryItems] = useState<BrowserHistoryEntry[]>(() =>
     readBrowserHistory()
   );
@@ -344,6 +363,8 @@ export function CanvasDedicatedBrowserPane({
   const [findOpen, setFindOpen] = useState(false);
   const [findQuery, setFindQuery] = useState('');
   const [copiedUrl, setCopiedUrl] = useState(false);
+  const [dnsTestLoading, setDnsTestLoading] = useState(false);
+  const [dnsTestResult, setDnsTestResult] = useState<PrivateDnsConnectionTestResult | null>(null);
   const [reloadNonceMap, setReloadNonceMap] = useState<Record<string, number>>({});
   const [iframeFailedMap, setIframeFailedMap] = useState<Record<string, boolean>>({});
   const [nativeMetaMap, setNativeMetaMap] = useState<
@@ -373,12 +394,20 @@ export function CanvasDedicatedBrowserPane({
     ownedTabIdsRef.current = new Set(paneState.tabs.map((t) => t.id));
   }, [paneState.tabs]);
 
-  // Sync optional Ad Blocker preference to native Android engine on mount/change
+  // Sync full Shield config (mode, categories, allowlist, custom blocklist) to native Android engine
   useEffect(() => {
     if (isNativeAndroidBrowser) {
-      nativeBrowserSetAdBlock(adBlockEnabled && shieldConfig.mode !== 'off');
+      const effectiveEnabled = adBlockEnabled && shieldConfig.mode !== 'off';
+      nativeBrowserSetAdBlock(effectiveEnabled);
+      nativeBrowserSetShieldConfig({
+        enabled: effectiveEnabled,
+        mode: shieldConfig.mode,
+        categories: shieldConfig.categories,
+        allowlistedHosts: shieldConfig.allowlistedHosts,
+        customBlockedHosts: shieldConfig.customBlockedHosts,
+      });
     }
-  }, [adBlockEnabled, shieldConfig.mode, isNativeAndroidBrowser]);
+  }, [adBlockEnabled, shieldConfig, isNativeAndroidBrowser]);
 
   // Persist inner tabs cleanly per Canvas browser pane
   useEffect(() => {
@@ -1141,6 +1170,142 @@ export function CanvasDedicatedBrowserPane({
     [shieldConfig]
   );
 
+  const handleChangePrivateDns = useCallback(
+    (nextDns: PrivateDnsConfig) => {
+      const next = setShieldPrivateDns(shieldConfig, nextDns);
+      setShieldConfig(next);
+      writeShieldConfig(next);
+      setDnsTestResult(null);
+      const effective = resolveEffectivePrivateDns(next.privateDns);
+      if (isNativeAndroidBrowser) {
+        nativeBrowserSetPrivateDns({
+          provider: effective.enabled ? effective.provider : 'off',
+          dohUrl: effective.dohUrl,
+          hostname: effective.hostname,
+        });
+      }
+      showToast(
+        effective.enabled ? `Private DNS active: ${effective.label}` : 'Private DNS set to System Default',
+        'success'
+      );
+    },
+    [shieldConfig, isNativeAndroidBrowser, showToast]
+  );
+
+  const handleTestPrivateDns = useCallback(
+    async (dnsCfg: PrivateDnsConfig) => {
+      const effective = resolveEffectivePrivateDns(dnsCfg);
+      if (!effective.enabled || !effective.dohUrl) {
+        showToast('Select AdGuard, Cloudflare, Quad9, or a valid Custom HTTPS DoH URL first.', 'info');
+        return;
+      }
+      setDnsTestLoading(true);
+      setDnsTestResult(null);
+      try {
+        if (isNativeAndroidBrowser) {
+          const nativeRes = await nativeBrowserTestPrivateDns({
+            provider: effective.provider,
+            dohUrl: effective.dohUrl,
+            hostname: effective.hostname,
+          });
+          setDnsTestResult({
+            ok: nativeRes.ok,
+            provider: effective.provider,
+            hostname: effective.hostname,
+            dohUrl: effective.dohUrl,
+            latencyMs: nativeRes.latencyMs,
+            resolvedIp: nativeRes.resolvedIp,
+            adTestBlocked: nativeRes.adTestBlocked,
+            error: nativeRes.error,
+          });
+          return;
+        }
+
+        const res = await fetch('/api/browser/doh-test', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            provider: effective.provider,
+            dohUrl: effective.dohUrl,
+          }),
+        });
+        if (res.status === 404) {
+          // Fallback: attempt direct CORS RFC 8484 DoH POST (e.g. Cloudflare 1.1.1.1) when backend route isn't mounted yet
+          const packet = encodeDnsWireQueryPure('example.com', 1);
+          const startedAt = Date.now();
+          try {
+            const directRes = await fetch(effective.dohUrl, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/dns-message',
+                Accept: 'application/dns-message',
+              },
+              body: packet.slice().buffer,
+            });
+            const latencyMs = Date.now() - startedAt;
+            if (directRes.ok) {
+              const parsed = parseDnsWireResponsePure(new Uint8Array(await directRes.arrayBuffer()));
+              setDnsTestResult({
+                ok: true,
+                provider: effective.provider,
+                hostname: effective.hostname,
+                dohUrl: effective.dohUrl,
+                latencyMs,
+                resolvedIp: parsed.answers[0] || 'Resolved',
+                adTestBlocked: false,
+              });
+              return;
+            }
+          } catch {
+            // Direct cross-origin DoH blocked by upstream CORS policy
+          }
+          setDnsTestResult({
+            ok: false,
+            provider: effective.provider,
+            hostname: effective.hostname,
+            dohUrl: effective.dohUrl,
+            latencyMs: 0,
+            error: 'Server proxy unavailable until server restart.',
+          });
+          return;
+        }
+        const data = (await res.json()) as Partial<PrivateDnsConnectionTestResult>;
+        setDnsTestResult({
+          ok: Boolean(data.ok),
+          provider: effective.provider,
+          hostname: data.hostname || effective.hostname,
+          dohUrl: data.dohUrl || effective.dohUrl,
+          latencyMs: typeof data.latencyMs === 'number' ? data.latencyMs : 0,
+          resolvedIp: data.resolvedIp,
+          adTestBlocked: data.adTestBlocked,
+          error: data.error,
+        });
+      } catch {
+        setDnsTestResult({
+          ok: false,
+          provider: effective.provider,
+          hostname: effective.hostname,
+          dohUrl: effective.dohUrl,
+          latencyMs: 0,
+          error: 'Private DNS probe could not reach resolver.',
+        });
+      } finally {
+        setDnsTestLoading(false);
+      }
+    },
+    [isNativeAndroidBrowser, showToast]
+  );
+
+  useEffect(() => {
+    if (!isNativeAndroidBrowser) return;
+    const effective = resolveEffectivePrivateDns(shieldConfig.privateDns);
+    nativeBrowserSetPrivateDns({
+      provider: effective.enabled ? effective.provider : 'off',
+      dohUrl: effective.dohUrl,
+      hostname: effective.hostname,
+    });
+  }, [isNativeAndroidBrowser, shieldConfig.privateDns]);
+
   const handleAdjustZoom = useCallback(
     (delta: number) => {
       const nextZoom =
@@ -1432,14 +1597,15 @@ export function CanvasDedicatedBrowserPane({
         id: existing?.id,
         title: existing?.title || formatBrowserTabTitle(targetTitle || '', targetUrl),
         url: existing?.url || targetUrl,
-        groupId: existing?.groupId || '',
+        // Default to the last group where a bookmark was actually stored (NOT last group created) (#22)
+        groupId: existing ? existing.groupId || '' : defaultBookmarkGroupId,
         notes: existing?.notes || '',
         creatingGroup: false,
         newGroupName: '',
         newGroupColor: 'indigo',
       });
     },
-    [bookmarks]
+    [bookmarks, defaultBookmarkGroupId]
   );
 
   const handleToggleBookmark = useCallback(() => {
@@ -1456,11 +1622,15 @@ export function CanvasDedicatedBrowserPane({
 
   const handleUpsertBookmark = useCallback(
     (entry: { id?: string; url: string; title: string; groupId?: string; notes?: string }) => {
+      const storedGroupId = (entry.groupId || '').trim();
       setBookmarks((prev) => {
         const next = upsertBookmarkWithGroup(prev, entry);
         writeBrowserBookmarks(next);
         return next;
       });
+      // Record last group where a bookmark was actually stored (#22)
+      setLastSavedBookmarkGroupId(storedGroupId);
+      writeLastSavedBookmarkGroupId(storedGroupId);
       showToast('Bookmark saved', 'success');
     },
     [showToast]
@@ -1472,6 +1642,7 @@ export function CanvasDedicatedBrowserPane({
       if (!res.created) return null;
       setBookmarkGroups(res.groups);
       writeBookmarkGroups(res.groups);
+      // Intentionally do NOT change lastSavedBookmarkGroupId on group creation (#22)
       showToast(`Created bookmark group "${res.created.name}"`, 'success');
       return res.created;
     },
@@ -1497,9 +1668,13 @@ export function CanvasDedicatedBrowserPane({
       writeBookmarkGroups(res.groups);
       setBookmarks(res.bookmarks);
       writeBrowserBookmarks(res.bookmarks);
+      if (lastSavedBookmarkGroupId === groupId) {
+        setLastSavedBookmarkGroupId('');
+        writeLastSavedBookmarkGroupId('');
+      }
       showToast('Bookmark group removed', 'info');
     },
-    [bookmarkGroups, bookmarks, showToast]
+    [bookmarkGroups, bookmarks, lastSavedBookmarkGroupId, showToast]
   );
 
   const handleBatchMoveBookmarks = useCallback(
@@ -3550,6 +3725,10 @@ export function CanvasDedicatedBrowserPane({
           onToggleShieldAllowlistHost={handleToggleShieldAllowlistHost}
           onAddShieldCustomBlockHost={handleAddShieldCustomBlockHost}
           onRemoveShieldCustomBlockHost={handleRemoveShieldCustomBlockHost}
+          onChangePrivateDns={handleChangePrivateDns}
+          dnsTestLoading={dnsTestLoading}
+          dnsTestResult={dnsTestResult}
+          onTestPrivateDns={(cfg) => void handleTestPrivateDns(cfg)}
           zoomPercent={zoomPercent}
           canZoomOut={activeInnerTab.zoom > 0.6}
           canZoomIn={activeInnerTab.zoom < 2.0}
@@ -3567,6 +3746,7 @@ export function CanvasDedicatedBrowserPane({
           onClearCookiesAndData={() => void handleClearCookiesAndData()}
           bookmarks={bookmarks}
           bookmarkGroups={bookmarkGroups}
+          defaultBookmarkGroupId={defaultBookmarkGroupId}
           onNavigateUrl={navigateActiveTabToInput}
           onOpenNewTab={openUrlInNewInnerTab}
           onRemoveBookmark={handleRemoveBookmark}

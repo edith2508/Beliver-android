@@ -6,7 +6,6 @@ import android.appwidget.AppWidgetProvider;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
-import android.content.SharedPreferences;
 import android.net.Uri;
 import android.os.Build;
 import android.widget.RemoteViews;
@@ -32,10 +31,10 @@ public class BeliverStreakFocusWidgetProvider extends AppWidgetProvider {
     }
 
     private static void updateSingleWidget(Context context, AppWidgetManager manager, int appWidgetId) {
-        SharedPreferences prefs = context.getSharedPreferences(BeliverWidgetProvider.PREFS_NAME, Context.MODE_PRIVATE);
-        int streakDays = Math.max(0, prefs.getInt("streakDays", 0));
-        int focusMinutes = Math.max(0, prefs.getInt("focusMinutes", 0));
-        int flashcardsDue = Math.max(0, prefs.getInt("flashcardsDue", 0));
+        BeliverWidgetDataHelper.LiveWidgetState live = BeliverWidgetDataHelper.computeLiveState(context);
+        int streakDays = Math.max(0, live.streakDays);
+        int focusMinutes = Math.max(0, live.focusMinutes);
+        int flashcardsDue = Math.max(0, live.flashcardsDue);
 
         RemoteViews views = new RemoteViews(context.getPackageName(), R.layout.widget_beliver_streak);
         views.setTextViewText(R.id.widget_streak_days, streakDays + "d Streak");

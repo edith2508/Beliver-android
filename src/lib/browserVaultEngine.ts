@@ -12,12 +12,14 @@
  */
 
 import { isSafeHttpUrl, type BrowserBookmark, type BrowserDownloadRecord } from './canvasBrowserEngine';
+import { isProtectedYoutubePlaybackRequest } from './browserYoutubeCompat';
 import type { ResourceKind } from '../types/study';
 
 // ---------------------------------------------------------------------------
 // Storage Keys (Versioned for forward migration)
 // ---------------------------------------------------------------------------
 export const BOOKMARK_GROUPS_STORAGE_KEY = 'beliver:browser-bookmark-groups-v1';
+export const LAST_SAVED_BOOKMARK_GROUP_KEY = 'beliver:browser-last-saved-bookmark-group-v1';
 export const SHIELD_CONFIG_STORAGE_KEY = 'beliver:browser-shield-config-v2';
 export const PASSWORD_VAULT_STORAGE_KEY = 'beliver:browser-password-vault-v1';
 export const ACCOUNT_MANAGER_STORAGE_KEY = 'beliver:browser-account-manager-v1';
@@ -102,6 +104,48 @@ export function writeBookmarkGroups(groups: BrowserBookmarkGroup[]): void {
   } catch {
     // ignore storage quota errors
   }
+}
+
+/**
+ * Reads the last bookmark group ID where a bookmark was actually stored (#22).
+ * Never updated merely by creating a group.
+ */
+export function readLastSavedBookmarkGroupId(): string {
+  if (typeof window === 'undefined') return '';
+  try {
+    const raw = window.localStorage.getItem(LAST_SAVED_BOOKMARK_GROUP_KEY);
+    return typeof raw === 'string' ? raw.trim() : '';
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Persists the group ID where a bookmark was most recently stored (#22).
+ * Empty string means the user last stored a bookmark as Ungrouped.
+ */
+export function writeLastSavedBookmarkGroupId(groupId?: string): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const clean = (groupId || '').trim();
+    window.localStorage.setItem(LAST_SAVED_BOOKMARK_GROUP_KEY, clean);
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+/**
+ * Resolves the default bookmark group when opening the Save Bookmark form (#22):
+ * Returns `lastSavedGroupId` if it still exists in `groups`; otherwise `''` (Ungrouped).
+ * Crucially NEVER selects the most recently created group unless a bookmark was stored in it.
+ */
+export function resolveDefaultBookmarkGroupId(
+  groups: BrowserBookmarkGroup[],
+  lastSavedGroupId?: string | null
+): string {
+  const clean = (lastSavedGroupId || '').trim();
+  if (!clean) return '';
+  return groups.some((g) => g.id === clean) ? clean : '';
 }
 
 export function createBookmarkGroup(
@@ -257,6 +301,70 @@ export function exportBookmarksPayload(
 
 export type BrowserShieldMode = 'off' | 'standard' | 'strict' | 'study-focus';
 
+export type PrivateDnsProviderId = 'off' | 'adguard' | 'cloudflare' | 'quad9' | 'custom';
+
+export interface PrivateDnsConfig {
+  provider: PrivateDnsProviderId;
+  customUrl: string;
+}
+
+export interface PrivateDnsPresetMeta {
+  id: PrivateDnsProviderId;
+  label: string;
+  shortLabel: string;
+  dohUrl: string;
+  hostname: string;
+  description: string;
+}
+
+export const PRIVATE_DNS_PRESETS: Record<PrivateDnsProviderId, PrivateDnsPresetMeta> = {
+  off: {
+    id: 'off',
+    label: 'System Default (Off)',
+    shortLabel: 'Off',
+    dohUrl: '',
+    hostname: '',
+    description: 'Uses your device or Wi-Fi network default DNS resolver.',
+  },
+  adguard: {
+    id: 'adguard',
+    label: 'AdGuard DNS',
+    shortLabel: 'AdGuard',
+    dohUrl: 'https://dns.adguard-dns.com/dns-query',
+    hostname: 'dns.adguard-dns.com',
+    description: 'Blocks ads, trackers, and phishing domains at the DNS layer.',
+  },
+  cloudflare: {
+    id: 'cloudflare',
+    label: 'Cloudflare (1.1.1.1)',
+    shortLabel: 'Cloudflare',
+    dohUrl: 'https://cloudflare-dns.com/dns-query',
+    hostname: 'one.one.one.one',
+    description: 'Fast, privacy-first encrypted DNS-over-HTTPS resolver.',
+  },
+  quad9: {
+    id: 'quad9',
+    label: 'Quad9 (9.9.9.9)',
+    shortLabel: 'Quad9',
+    dohUrl: 'https://dns.quad9.net/dns-query',
+    hostname: 'dns.quad9.net',
+    description: 'Security-focused encrypted DNS blocking malware & scam hosts.',
+  },
+  custom: {
+    id: 'custom',
+    label: 'Custom Private DNS',
+    shortLabel: 'Custom',
+    dohUrl: '',
+    hostname: '',
+    description: 'Use your own encrypted DNS-over-HTTPS (https://...) endpoint.',
+  },
+};
+
+export const DEFAULT_PRIVATE_DNS_CONFIG: PrivateDnsConfig = {
+  provider: 'off',
+  customUrl: '',
+};
+
 export interface BrowserShieldCategories {
   ads: boolean;
   trackers: boolean;
@@ -271,6 +379,7 @@ export interface BrowserShieldConfig {
   allowlistedHosts: string[];
   customBlockedHosts: string[];
   totalBlockedLifetime: number;
+  privateDns: PrivateDnsConfig;
 }
 
 export const SHIELD_MODE_PRESETS: Record<
@@ -333,6 +442,7 @@ export const DEFAULT_SHIELD_CONFIG: BrowserShieldConfig = {
   allowlistedHosts: [],
   customBlockedHosts: [],
   totalBlockedLifetime: 0,
+  privateDns: { ...DEFAULT_PRIVATE_DNS_CONFIG },
 };
 
 const SHIELD_AD_DOMAINS = [
@@ -384,14 +494,287 @@ const SHIELD_DISTRACTION_DOMAINS = [
   'twitch.tv',
 ];
 
+function isPrivateOrLocalDnsHost(host: string): boolean {
+  const clean = host.toLowerCase().replace(/^\[|\]$/g, '');
+  if (!clean) return true;
+  if (
+    clean === 'localhost' ||
+    clean === '0.0.0.0' ||
+    clean === '::1' ||
+    clean === '::' ||
+    clean.endsWith('.local') ||
+    clean.endsWith('.internal')
+  ) {
+    return true;
+  }
+  if (/^127\./.test(clean) || /^10\./.test(clean) || /^192\.168\./.test(clean) || /^169\.254\./.test(clean)) {
+    return true;
+  }
+  if (/^172\.(1[6-9]|2\d|3[0-1])\./.test(clean)) {
+    return true;
+  }
+  if (/^(fe80:|fc[0-9a-f]{2}:|fd[0-9a-f]{2}:|::ffff:)/i.test(clean)) {
+    return true;
+  }
+  return false;
+}
+
+export function validatePrivateDnsCustomUrl(raw: string): {
+  valid: boolean;
+  normalized: string;
+  hostname: string;
+  error?: string;
+} {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) {
+    return { valid: false, normalized: '', hostname: '', error: 'Enter a custom HTTPS Private DNS URL.' };
+  }
+  if (/\s/.test(trimmed)) {
+    return { valid: false, normalized: '', hostname: '', error: 'Private DNS URL cannot contain spaces.' };
+  }
+  if (/^(javascript|data|file|ftp|vbscript|http):/i.test(trimmed)) {
+    return {
+      valid: false,
+      normalized: '',
+      hostname: '',
+      error: 'Private DNS requires an encrypted https:// endpoint.',
+    };
+  }
+  const candidate = /^https:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== 'https:') {
+      return {
+        valid: false,
+        normalized: '',
+        hostname: '',
+        error: 'Private DNS must use HTTPS (https://...).',
+      };
+    }
+    const host = parsed.hostname.toLowerCase();
+    if (!host || !host.includes('.') || isPrivateOrLocalDnsHost(host)) {
+      return {
+        valid: false,
+        normalized: '',
+        hostname: '',
+        error: 'Enter a valid public DNS hostname (e.g. https://dns.nextdns.io/your-id).',
+      };
+    }
+    const finalUrl =
+      parsed.pathname === '/' && !trimmed.includes('/')
+        ? `https://${host}/dns-query`
+        : parsed.toString();
+    return { valid: true, normalized: finalUrl, hostname: host };
+  } catch {
+    return {
+      valid: false,
+      normalized: '',
+      hostname: '',
+      error: 'Invalid Private DNS URL format.',
+    };
+  }
+}
+
+/**
+ * Encodes a valid domain name into an RFC 1035 / RFC 8484 DNS wireformat query (A=1 record).
+ * Compatible with all real DoH resolvers (AdGuard, Cloudflare, Quad9, NextDNS, Mullvad).
+ */
+export function encodeDnsWireQueryPure(domain: string, qtype = 1): Uint8Array {
+  const labels = (domain || '')
+    .trim()
+    .toLowerCase()
+    .replace(/\.+$/, '')
+    .split('.')
+    .filter((l) => l.length > 0 && l.length <= 63);
+  if (labels.length === 0) {
+    throw new Error('Invalid domain for DNS query');
+  }
+  let qnameLen = 1; // trailing zero byte
+  const encodedLabels: Uint8Array[] = [];
+  for (const label of labels) {
+    const bytes = new TextEncoder().encode(label);
+    if (bytes.length === 0 || bytes.length > 63) {
+      throw new Error('Invalid DNS label length');
+    }
+    encodedLabels.push(bytes);
+    qnameLen += 1 + bytes.length;
+  }
+
+  const out = new Uint8Array(12 + qnameLen + 4);
+  // Header: Transaction ID 0x0000 (RFC 8484 recommendation), RD=1 (0x0100), QDCOUNT=1
+  out[2] = 0x01;
+  out[3] = 0x00;
+  out[5] = 0x01;
+
+  let offset = 12;
+  for (const b of encodedLabels) {
+    out[offset++] = b.length;
+    out.set(b, offset);
+    offset += b.length;
+  }
+  out[offset++] = 0x00; // Root label
+  out[offset++] = (qtype >> 8) & 0xff;
+  out[offset++] = qtype & 0xff;
+  out[offset++] = 0x00;
+  out[offset] = 0x01; // QCLASS = IN
+  return out;
+}
+
+export interface ParsedDnsWireResponse {
+  rcode: number;
+  answers: string[];
+  blocked: boolean;
+}
+
+/**
+ * Parses an RFC 1035 / RFC 8484 binary DNS response packet and detects
+ * resolver-level blocking (NXDOMAIN rcode=3, sinkhole 0.0.0.0 / 127.0.0.1 / ::).
+ */
+export function parseDnsWireResponsePure(packet: Uint8Array): ParsedDnsWireResponse {
+  if (!packet || packet.length < 12) {
+    return { rcode: -1, answers: [], blocked: false };
+  }
+  const rcode = packet[3] & 0x0f;
+  const qdCount = (packet[4] << 8) | packet[5];
+  const anCount = (packet[6] << 8) | packet[7];
+
+  const skipName = (startOffset: number): number => {
+    let idx = startOffset;
+    let jumps = 0;
+    while (idx < packet.length && jumps < 64) {
+      const len = packet[idx];
+      if (len === 0) return idx + 1;
+      if ((len & 0xc0) === 0xc0) {
+        return Math.min(packet.length, idx + 2);
+      }
+      idx += 1 + len;
+      jumps += 1;
+    }
+    return packet.length;
+  };
+
+  let cursor = 12;
+  for (let i = 0; i < qdCount && cursor < packet.length; i += 1) {
+    cursor = skipName(cursor);
+    cursor += 4; // QTYPE + QCLASS
+  }
+
+  const answers: string[] = [];
+  for (let i = 0; i < anCount && cursor + 10 <= packet.length; i += 1) {
+    cursor = skipName(cursor);
+    if (cursor + 10 > packet.length) break;
+    const type = (packet[cursor] << 8) | packet[cursor + 1];
+    const rdLength = (packet[cursor + 8] << 8) | packet[cursor + 9];
+    cursor += 10;
+    if (cursor + rdLength > packet.length) break;
+
+    if (type === 1 && rdLength === 4) {
+      answers.push(
+        `${packet[cursor]}.${packet[cursor + 1]}.${packet[cursor + 2]}.${packet[cursor + 3]}`
+      );
+    } else if (type === 28 && rdLength === 16) {
+      const allZero = packet.subarray(cursor, cursor + 16).every((b) => b === 0);
+      const isLoopbackV6 =
+        packet.subarray(cursor, cursor + 15).every((b) => b === 0) && packet[cursor + 15] === 1;
+      answers.push(allZero ? '::' : isLoopbackV6 ? '::1' : 'ipv6');
+    }
+    cursor += rdLength;
+  }
+
+  const blocked = classifyDnsAnswerBlockedPure(rcode, answers);
+  return { rcode, answers, blocked };
+}
+
+export function classifyDnsAnswerBlockedPure(rcode: number, answers: string[]): boolean {
+  if (rcode === 3) return true; // NXDOMAIN sinkhole used by AdGuard/Quad9/NextDNS
+  return answers.some((ip) => ip === '0.0.0.0' || ip === '127.0.0.1' || ip === '::' || ip === '::1');
+}
+
+export interface PrivateDnsConnectionTestResult {
+  ok: boolean;
+  provider: PrivateDnsProviderId;
+  hostname: string;
+  dohUrl: string;
+  latencyMs: number;
+  resolvedIp?: string;
+  adTestBlocked?: boolean;
+  error?: string;
+}
+
+export function resolveEffectivePrivateDns(dns?: Partial<PrivateDnsConfig> | null): {
+  enabled: boolean;
+  provider: PrivateDnsProviderId;
+  label: string;
+  dohUrl: string;
+  hostname: string;
+} {
+  const provider: PrivateDnsProviderId =
+    dns?.provider && dns.provider in PRIVATE_DNS_PRESETS ? dns.provider : 'off';
+  if (provider === 'off') {
+    return {
+      enabled: false,
+      provider: 'off',
+      label: PRIVATE_DNS_PRESETS.off.label,
+      dohUrl: '',
+      hostname: '',
+    };
+  }
+  if (provider === 'custom') {
+    const validated = validatePrivateDnsCustomUrl(dns?.customUrl || '');
+    return {
+      enabled: validated.valid,
+      provider: 'custom',
+      label: validated.valid ? `Custom (${validated.hostname})` : 'Custom Private DNS',
+      dohUrl: validated.valid ? validated.normalized : '',
+      hostname: validated.valid ? validated.hostname : '',
+    };
+  }
+  const preset = PRIVATE_DNS_PRESETS[provider];
+  return {
+    enabled: true,
+    provider,
+    label: preset.label,
+    dohUrl: preset.dohUrl,
+    hostname: preset.hostname,
+  };
+}
+
+export function setShieldPrivateDns(
+  config: BrowserShieldConfig,
+  next: Partial<PrivateDnsConfig>
+): BrowserShieldConfig {
+  const provider: PrivateDnsProviderId =
+    next.provider && next.provider in PRIVATE_DNS_PRESETS
+      ? next.provider
+      : config.privateDns?.provider || 'off';
+  const customUrl =
+    next.customUrl !== undefined ? next.customUrl.trim() : config.privateDns?.customUrl || '';
+  return {
+    ...config,
+    privateDns: {
+      provider,
+      customUrl,
+    },
+  };
+}
+
 export function readShieldConfig(): BrowserShieldConfig {
-  if (typeof window === 'undefined') return { ...DEFAULT_SHIELD_CONFIG, categories: { ...DEFAULT_SHIELD_CONFIG.categories } };
+  const fallback = (): BrowserShieldConfig => ({
+    ...DEFAULT_SHIELD_CONFIG,
+    categories: { ...DEFAULT_SHIELD_CONFIG.categories },
+    privateDns: { ...DEFAULT_PRIVATE_DNS_CONFIG },
+  });
+  if (typeof window === 'undefined') return fallback();
   try {
     const raw = window.localStorage.getItem(SHIELD_CONFIG_STORAGE_KEY);
-    if (!raw) return { ...DEFAULT_SHIELD_CONFIG, categories: { ...DEFAULT_SHIELD_CONFIG.categories } };
+    if (!raw) return fallback();
     const parsed = JSON.parse(raw) as Partial<BrowserShieldConfig>;
     const mode: BrowserShieldMode =
       parsed.mode && parsed.mode in SHIELD_MODE_PRESETS ? parsed.mode : 'standard';
+    const rawDns = parsed.privateDns;
+    const dnsProvider: PrivateDnsProviderId =
+      rawDns?.provider && rawDns.provider in PRIVATE_DNS_PRESETS ? rawDns.provider : 'off';
+    const dnsCustomUrl = typeof rawDns?.customUrl === 'string' ? rawDns.customUrl.trim() : '';
     return {
       mode,
       categories: {
@@ -408,9 +791,13 @@ export function readShieldConfig(): BrowserShieldConfig {
         typeof parsed.totalBlockedLifetime === 'number' && Number.isFinite(parsed.totalBlockedLifetime)
           ? Math.max(0, Math.floor(parsed.totalBlockedLifetime))
           : 0,
+      privateDns: {
+        provider: dnsProvider,
+        customUrl: dnsCustomUrl,
+      },
     };
   } catch {
-    return { ...DEFAULT_SHIELD_CONFIG, categories: { ...DEFAULT_SHIELD_CONFIG.categories } };
+    return fallback();
   }
 }
 
@@ -494,6 +881,11 @@ export function evaluateShieldUrl(
   const pageHost = pageHostUrl ? extractDomainHost(pageHostUrl) : '';
   const targetHost = extractDomainHost(targetUrl);
   if (!targetHost) return { blocked: false, reason: 'allowed' };
+
+  // Never break YouTube Website playback/integrity handshakes (#20)
+  if (isProtectedYoutubePlaybackRequest(targetUrl, pageHostUrl)) {
+    return { blocked: false, reason: 'allowed' };
+  }
 
   if (pageHost && hostMatchesDomainList(pageHost, config.allowlistedHosts)) {
     return { blocked: false, reason: 'allowlisted' };

@@ -99,12 +99,15 @@ import {
   buildUniversalAnnotationBoxStyle,
   computeClampedPopoverPosition,
   computeNoteWordStats,
+  computeOutlineTopScrollOffset,
   extractNoteOutlineHeadings,
   findAndReplaceInHtml,
   htmlToMarkdown,
   NOTE_FONT_SIZE_MAX,
   NOTE_FONT_SIZE_MIN,
   normalizeNoteFontSizePx,
+  resolveOutlineIndexForNode,
+  resolveOutlineIndexForScroll,
   transformTextCase,
   type ClampedPopoverPosition,
   type TextCaseTransformMode,
@@ -113,6 +116,7 @@ import { isThemeDark } from '../../lib/themeCatalog';
 import { getContrastColor } from '../../lib/colorEngine';
 import { getNoteEditorMemory, patchNoteEditorMemory } from '../../lib/sectionMemory';
 import { useScrollMemory } from '../../lib/useScrollMemory';
+import { sanitizeNumericDraftPure } from '../../lib/numericInput';
 import type {
   NoteAccentColor,
   NoteReviewStage,
@@ -136,6 +140,8 @@ import {
 interface RichNoteEditorProps {
   note: StudyNote;
   compact?: boolean;
+  externalOutlineOpen?: boolean;
+  onExternalOutlineChange?: (open: boolean) => void;
 }
 
 interface SlashCommandItem {
@@ -286,6 +292,8 @@ function ResponsiveScrollToolRow({
 export const RichNoteEditor = React.memo(function RichNoteEditorInner({
   note,
   compact = false,
+  externalOutlineOpen,
+  onExternalOutlineChange,
 }: RichNoteEditorProps) {
   const {
     subjects,
@@ -451,6 +459,16 @@ export const RichNoteEditor = React.memo(function RichNoteEditorInner({
   const [commandQuery, setCommandQuery] = useState('');
   const [linksOpen, setLinksOpen] = useState(false);
   const [outlineDrawerOpen, setOutlineDrawerOpen] = useState(Boolean(initialEditorMem.outlineDrawerOpen));
+  const isOutlineVisible =
+    externalOutlineOpen !== undefined ? externalOutlineOpen : outlineDrawerOpen;
+  const setOutlineVisible = (next: boolean | ((prev: boolean) => boolean)) => {
+    const resolved = typeof next === 'function' ? next(isOutlineVisible) : next;
+    if (onExternalOutlineChange) {
+      onExternalOutlineChange(resolved);
+    } else {
+      setOutlineDrawerOpen(resolved);
+    }
+  };
   const [activeOutlineIndex, setActiveOutlineIndex] = useState<number>(initialEditorMem.activeOutlineIndex || 0);
   const [sourcesOpen, setSourcesOpen] = useState(Boolean(initialEditorMem.sourcesOpen));
   const [sourceResourcePickId, setSourceResourcePickId] = useState('');
@@ -462,6 +480,8 @@ export const RichNoteEditor = React.memo(function RichNoteEditorInner({
   const [activeBlockType, setActiveBlockType] = useState<DetectedBlockType | null>(null);
   const headerBarRef = useRef<HTMLDivElement | null>(null);
   const outlineRafRef = useRef<number | null>(null);
+  const outlineJumpLockUntilRef = useRef<number>(0);
+  const outlineDrawerListRef = useRef<HTMLDivElement | null>(null);
   const selRafRef = useRef<number | null>(null);
   const paperScrollRef = useRef<HTMLDivElement | null>(null);
   useScrollMemory(paperScrollRef, `editor:paper:${memoryKey}`, { restoreKey: note.id });
@@ -499,6 +519,7 @@ export const RichNoteEditor = React.memo(function RichNoteEditorInner({
   // Synced Notes TTS state (preserved when clicking toolbar/TTS controls)
   const [ttsSelectionText, setTtsSelectionText] = useState('');
   const [ttsCursorBlockIdx, setTtsCursorBlockIdx] = useState(0);
+  const [outlineDomVersion, setOutlineDomVersion] = useState(0);
 
   // Quick Action Bar metadata & inline annotator state for images/screenshots/audio
   const [activeMediaMeta, setActiveMediaMeta] = useState<{
@@ -760,6 +781,7 @@ export const RichNoteEditor = React.memo(function RichNoteEditorInner({
       el.innerHTML = initial;
       lastLoadedIdRef.current = note.id;
       lastSyncedHtmlRef.current = note.contentHtml;
+      setOutlineDomVersion((v) => v + 1);
       activeBlockRef.current = null;
       setActiveBlockType(null);
       if (noteChanged) {
@@ -1056,6 +1078,7 @@ export const RichNoteEditor = React.memo(function RichNoteEditorInner({
     if (!el || isLocked) return;
     const sanitized = sanitizeNoteHtml(serializeCleanEditorHtml(el));
     lastSyncedHtmlRef.current = sanitized;
+    setOutlineDomVersion((v) => v + 1);
     updateNote(note.id, { contentHtml: sanitized });
   };
 
@@ -1127,11 +1150,19 @@ export const RichNoteEditor = React.memo(function RichNoteEditorInner({
     }
   };
 
-  const placeCaretInsideParagraph = (p: HTMLElement, atEnd = false) => {
+  const placeCaretInsideParagraph = (
+    p: HTMLElement,
+    atEnd = false,
+    options?: { preventScroll?: boolean }
+  ) => {
     const el = editorRef.current;
     const sel = window.getSelection();
     if (!el || !sel) return;
-    el.focus();
+    if (options?.preventScroll) {
+      el.focus({ preventScroll: true });
+    } else {
+      el.focus();
+    }
     if (!p.firstChild) {
       p.innerHTML = '<br>';
     }
@@ -1148,10 +1179,12 @@ export const RichNoteEditor = React.memo(function RichNoteEditorInner({
     range.collapse(true);
     sel.removeAllRanges();
     sel.addRange(range);
-    try {
-      p.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
-    } catch {
-      // ignore
+    if (!options?.preventScroll) {
+      try {
+        p.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+      } catch {
+        // ignore
+      }
     }
   };
 
@@ -1352,21 +1385,43 @@ export const RichNoteEditor = React.memo(function RichNoteEditorInner({
     insertHtmlBlock(wrapped, savedFormatRangeRef.current, { isBlock: displayMode });
   };
 
-  const handleJumpToOutlineItem = (itemIdx: number) => {
-    const el = editorRef.current;
-    if (!el) return;
-    const targets = Array.from(
-      el.querySelectorAll<HTMLElement>('h1, h2, h3, h4, .callout-block')
+  const getLiveOutlineTargets = (editorEl: HTMLElement): HTMLElement[] =>
+    Array.from(
+      editorEl.querySelectorAll<HTMLElement>('h1, h2, h3, h4, .callout-block')
     ).filter((node) => {
       if (node.classList.contains('callout-block')) {
+        // Ignore nested callouts inside another callout-block to stay 1:1 with extractNoteOutlineHeadings
+        if (node.parentElement?.closest('.callout-block')) return false;
         return node.hasAttribute('data-callout-title');
       }
+      // Ignore headings nested inside a callout-block to stay 1:1 with extractNoteOutlineHeadings
+      if (node.closest('.callout-block')) return false;
       return Boolean((node.textContent || '').trim());
     });
+
+  const handleJumpToOutlineItem = (itemIdx: number) => {
+    const el = editorRef.current;
+    const scroller = paperScrollRef.current;
+    if (!el) return;
+    const targets = getLiveOutlineTargets(el);
     const target = targets[itemIdx];
     if (target) {
-      target.scrollIntoView({ behavior: 'smooth', block: 'center' });
-      placeCaretInsideParagraph(target);
+      setActiveOutlineIndex(itemIdx);
+      outlineJumpLockUntilRef.current = Date.now() + 750;
+      if (scroller) {
+        const targetRect = target.getBoundingClientRect();
+        const scrollerRect = scroller.getBoundingClientRect();
+        const nextTop = computeOutlineTopScrollOffset(
+          targetRect.top,
+          scrollerRect.top,
+          scroller.scrollTop,
+          16
+        );
+        scroller.scrollTo({ top: nextTop, behavior: 'smooth' });
+      } else {
+        target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
+      placeCaretInsideParagraph(target, false, { preventScroll: true });
       detectActiveBlock(target);
     }
     setToolbarPopover(null);
@@ -2671,37 +2726,71 @@ export const RichNoteEditor = React.memo(function RichNoteEditorInner({
     [note.contentHtml]
   );
 
-  const outlineHeadings = useMemo(
-    () => extractNoteOutlineHeadings(note.contentHtml || ''),
-    [note.contentHtml]
-  );
+  const outlineHeadings = useMemo(() => {
+    const liveHtml =
+      editorRef.current && lastLoadedIdRef.current === note.id
+        ? editorRef.current.innerHTML
+        : note.contentHtml || '';
+    return extractNoteOutlineHeadings(liveHtml || note.contentHtml || '');
+    // outlineDomVersion keeps outline strictly 1:1 with live contentEditable DOM while typing
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [note.contentHtml, note.id, outlineDomVersion]);
 
   const noteSources = note.sources || [];
 
+  const syncOutlineToCursor = (explicitNode?: Node | null) => {
+    if (outlineHeadings.length === 0) return;
+    const editorEl = editorRef.current;
+    if (!editorEl) return;
+    const targets = getLiveOutlineTargets(editorEl);
+    if (targets.length === 0) return;
+    let node: Node | null = explicitNode || null;
+    if (!node) {
+      const sel = window.getSelection();
+      if (sel && sel.rangeCount > 0 && editorEl.contains(sel.anchorNode)) {
+        node = sel.anchorNode;
+      }
+    }
+    if (!node || !editorEl.contains(node)) return;
+    const resolved = resolveOutlineIndexForNode(targets, node);
+    if (resolved >= 0) {
+      setActiveOutlineIndex((prev) => (prev === resolved ? prev : resolved));
+    }
+  };
+
   const syncOutlineScrollHighlight = () => {
-    if (!outlineDrawerOpen || outlineHeadings.length === 0) return;
+    if (!isOutlineVisible || outlineHeadings.length === 0) return;
+    if (Date.now() < outlineJumpLockUntilRef.current) return;
     if (outlineRafRef.current !== null) return;
     outlineRafRef.current = window.requestAnimationFrame(() => {
       outlineRafRef.current = null;
+      if (Date.now() < outlineJumpLockUntilRef.current) return;
       const scroller = paperScrollRef.current;
       const editorEl = editorRef.current;
       if (!scroller || !editorEl) return;
-      const targets = Array.from(
-        editorEl.querySelectorAll<HTMLElement>('h1, h2, h3, h4, .callout-block')
-      ).filter((node) =>
-        node.classList.contains('callout-block')
-          ? node.hasAttribute('data-callout-title')
-          : Boolean((node.textContent || '').trim())
-      );
+      const targets = getLiveOutlineTargets(editorEl);
+      if (targets.length === 0) return;
       const scrollerTop = scroller.getBoundingClientRect().top;
-      let bestIdx = 0;
-      targets.forEach((node, idx) => {
-        const dist = node.getBoundingClientRect().top - scrollerTop;
-        if (dist <= 90) bestIdx = idx;
-      });
+      const relativeTops = targets.map((node) => node.getBoundingClientRect().top - scrollerTop);
+      const bestIdx = resolveOutlineIndexForScroll(relativeTops, 48);
       setActiveOutlineIndex((prev) => (prev === bestIdx ? prev : bestIdx));
     });
   };
+
+  // Keep active outline item visible inside the Outline drawer list when navigating long documents
+  useEffect(() => {
+    if (!isOutlineVisible || !outlineDrawerListRef.current) return;
+    const activeBtn = outlineDrawerListRef.current.querySelector<HTMLElement>(
+      `[data-outline-idx="${activeOutlineIndex}"]`
+    );
+    if (activeBtn) {
+      try {
+        activeBtn.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+      } catch {
+        // ignore scroll errors
+      }
+    }
+  }, [activeOutlineIndex, isOutlineVisible]);
 
   const toggleLinkNote = (targetId: string) => {
     const cur = note.linkedNoteIds || [];
@@ -3191,6 +3280,7 @@ export const RichNoteEditor = React.memo(function RichNoteEditorInner({
   };
 
   const handleEditorInput = () => {
+    setOutlineDomVersion((v) => v + 1);
     scheduleCommitEditorHtml();
     if (typingUndoTimerRef.current) window.clearTimeout(typingUndoTimerRef.current);
     typingUndoTimerRef.current = window.setTimeout(() => {
@@ -3885,10 +3975,10 @@ export const RichNoteEditor = React.memo(function RichNoteEditorInner({
               className="md:col-span-2 px-2.5 py-1.5 rounded-lg border text-xs bg-white dark:bg-slate-950"
             />
             <input
-              type="number"
-              min={1}
+              type="text"
+              inputMode="numeric"
               value={sourcePageDraft}
-              onChange={(e) => setSourcePageDraft(e.target.value)}
+              onChange={(e) => setSourcePageDraft(sanitizeNumericDraftPure(e.target.value, false))}
               placeholder="Page / Sec"
               className="md:col-span-1 px-2 py-1.5 rounded-lg border text-xs bg-white dark:bg-slate-950"
             />
@@ -4833,20 +4923,34 @@ export const RichNoteEditor = React.memo(function RichNoteEditorInner({
                     }
                     return (
                       <div className="space-y-0.5 max-h-56 overflow-y-auto">
-                        {headings.map((item) => (
-                          <button
-                            key={`${item.kind}-${item.index}`}
-                            type="button"
-                            onClick={() => handleJumpToOutlineItem(item.index)}
-                            className="w-full text-left px-2 py-1 rounded-lg hover:bg-indigo-50 dark:hover:bg-indigo-950/40 flex items-center gap-1.5 cursor-pointer"
-                            style={{ paddingLeft: `${8 + (item.level - 1) * 10}px` }}
-                          >
-                            <span className="text-[9px] font-mono uppercase px-1 rounded bg-slate-100 dark:bg-slate-800 text-indigo-600 dark:text-indigo-300 shrink-0">
-                              {item.kind === 'callout' ? 'Box' : item.kind}
-                            </span>
-                            <span className="truncate font-medium">{item.text}</span>
-                          </button>
-                        ))}
+                        {headings.map((item) => {
+                          const isActive = item.index === activeOutlineIndex;
+                          return (
+                            <button
+                              key={`${item.kind}-${item.index}`}
+                              type="button"
+                              data-active={isActive ? 'true' : 'false'}
+                              onClick={() => handleJumpToOutlineItem(item.index)}
+                              className={`w-full text-left px-2 py-1 rounded-lg flex items-center gap-1.5 cursor-pointer ${
+                                isActive
+                                  ? 'bg-indigo-600 text-white font-semibold'
+                                  : 'hover:bg-indigo-50 dark:hover:bg-indigo-950/40'
+                              }`}
+                              style={{ paddingLeft: `${8 + (item.level - 1) * 10}px` }}
+                            >
+                              <span
+                                className={`text-[9px] font-mono uppercase px-1 rounded shrink-0 ${
+                                  isActive
+                                    ? 'bg-white/20 text-white'
+                                    : 'bg-slate-100 dark:bg-slate-800 text-indigo-600 dark:text-indigo-300'
+                                }`}
+                              >
+                                {item.kind === 'callout' ? 'Box' : item.kind}
+                              </span>
+                              <span className="truncate font-medium">{item.text}</span>
+                            </button>
+                          );
+                        })}
                       </div>
                     );
                   })()}
@@ -5806,11 +5910,15 @@ export const RichNoteEditor = React.memo(function RichNoteEditorInner({
         )}
 
         <div className="flex-1 min-w-0 min-h-0 flex overflow-hidden relative">
-          {/* Synchronized Collapsible Document Outline Side Drawer (LEFT Side) */}
-          {outlineDrawerOpen && !compact && (
+          {/* Synchronized Collapsible Document Outline Side Drawer (LEFT Side; overlay in compact/floating mode) */}
+          {isOutlineVisible && (!compact || externalOutlineOpen !== undefined) && (
             <aside
               data-testid="note-outline-drawer"
-              className="w-60 max-sm:absolute max-sm:inset-y-0 max-sm:left-0 max-sm:z-30 max-sm:shadow-2xl border-r border-slate-200 dark:border-slate-800 bg-white/95 dark:bg-slate-900/95 flex flex-col shrink-0 overflow-hidden"
+              className={`${
+                compact
+                  ? 'w-56 absolute inset-y-0 left-0 z-30 shadow-2xl'
+                  : 'w-60 max-sm:absolute max-sm:inset-y-0 max-sm:left-0 max-sm:z-30 max-sm:shadow-2xl'
+              } border-r border-slate-200 dark:border-slate-800 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md flex flex-col shrink-0 overflow-hidden`}
             >
               <div className="px-3 py-2 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between text-xs font-bold">
                 <span className="inline-flex items-center gap-1.5 text-slate-800 dark:text-slate-100">
@@ -5820,13 +5928,13 @@ export const RichNoteEditor = React.memo(function RichNoteEditorInner({
                 <button
                   type="button"
                   aria-label="Close document outline drawer"
-                  onClick={() => setOutlineDrawerOpen(false)}
+                  onClick={() => setOutlineVisible(false)}
                   className="p-0.5 text-slate-400 hover:text-slate-700 cursor-pointer"
                 >
                   <X className="w-3.5 h-3.5" />
                 </button>
               </div>
-              <div className="flex-1 overflow-y-auto p-2 space-y-1 text-xs">
+              <div ref={outlineDrawerListRef} className="flex-1 overflow-y-auto p-2 space-y-1 text-xs">
                 {outlineHeadings.length === 0 ? (
                   <p className="p-3 text-[11px] text-slate-500 leading-relaxed">
                     Add H1/H2/H3 headings or Annotation Boxes to navigate this document cleanly.
@@ -5838,8 +5946,10 @@ export const RichNoteEditor = React.memo(function RichNoteEditorInner({
                       <button
                         key={`${item.kind}-${item.index}`}
                         type="button"
+                        data-testid={`note-outline-item-${item.index}`}
+                        data-outline-idx={item.index}
+                        data-active={isActive ? 'true' : 'false'}
                         onClick={() => {
-                          setActiveOutlineIndex(item.index);
                           handleJumpToOutlineItem(item.index);
                         }}
                         style={{ paddingLeft: `${8 + (item.level - 1) * 10}px` }}
@@ -5900,7 +6010,7 @@ export const RichNoteEditor = React.memo(function RichNoteEditorInner({
             }}
             className={`note-paper-scroller min-w-0 min-h-0 flex-1 overflow-y-auto w-full ${note.paperStyle || 'paper-mode-lines'}`}
           >
-            <div className={focusWritingMode ? 'max-w-3xl mx-auto py-4' : ''}>
+            <div className={focusWritingMode ? 'max-w-3xl mx-auto py-4 pb-[55vh]' : 'pb-[55vh]'}>
               {/* Relocated Transparent Note Title Below Toolbar */}
               <div className="note-title-row px-4 sm:px-8 pt-3 sm:pt-5 pb-1.5 sm:pb-2 border-b border-slate-200/40 dark:border-slate-700/35">
                 <input
@@ -5934,12 +6044,12 @@ export const RichNoteEditor = React.memo(function RichNoteEditorInner({
                 onBlur={handleEditorBlur}
                 onClick={(e) => {
                   handleEditorSurfaceClick(e);
-                  syncOutlineScrollHighlight();
+                  syncOutlineToCursor(e.target as Node);
                 }}
                 onDoubleClick={handleEditorDoubleClick}
                 onKeyUp={(e) => {
                   detectActiveBlock(e.target);
-                  syncOutlineScrollHighlight();
+                  syncOutlineToCursor();
                 }}
                 onKeyDown={handleEditorKeyDown}
                 style={{ fontSize: `${fontSizePx}px` }}

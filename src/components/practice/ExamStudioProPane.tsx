@@ -22,6 +22,7 @@ import {
   X,
 } from 'lucide-react';
 import { useStudy } from '../../context/StudyContext';
+import { NumericDraftInput } from '../common/NumericDraftInput';
 import { exportExamPaperToPdf } from '../../lib/pdfExport';
 import {
   evaluateExamCopyViaApi,
@@ -606,20 +607,15 @@ export function ExamStudioProPane() {
                   <option value="custom">{totalMarks}M</option>
                 )}
               </select>
-              <input
-                type="number"
+              <NumericDraftInput
                 aria-label="Custom marks"
                 data-testid="exam-marks-input"
                 min={15}
                 max={150}
+                fallback={50}
                 value={totalMarks}
-                onChange={(e) => {
-                  const val = Number(e.target.value);
-                  if (Number.isFinite(val)) {
-                    setTotalMarks(Math.min(150, Math.max(15, Math.round(val))));
-                  }
-                }}
-                className="w-16 px-2 py-2 rounded-lg border border-[var(--theme-border)] bg-[var(--theme-bg-elevated)] text-xs font-mono font-semibold text-center tabular-nums"
+                onValueChange={(next) => setTotalMarks(next)}
+                className="w-16 px-2 py-2 rounded-lg border border-[var(--theme-border)] bg-[var(--theme-bg-elevated)] text-xs font-mono font-semibold text-center"
               />
             </div>
           </div>

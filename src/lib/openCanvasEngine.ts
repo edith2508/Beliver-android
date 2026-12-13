@@ -1,5 +1,6 @@
 import type {
   CanvasFloatingWindow,
+  CanvasSavedWorkspacePreset,
   CanvasSplitNode,
   CanvasStudySettings,
   CanvasTab,
@@ -1548,5 +1549,381 @@ export function resolveFloatingEdgeDockSide(params: {
   }
   return null;
 }
+
+export type FloatingBottomResizeEdge = 'sw' | 'se';
+
+/**
+ * Pure move resolver for floating windows dragged from the top-middle 3-dots handle.
+ * INVARIANT: Never changes width or height during a move gesture.
+ */
+export function computeFloatingMoveRectPure(
+  orig: { x: number; y: number; w: number; h: number },
+  dx: number,
+  dy: number,
+  bounds: WorkspaceBounds
+): { x: number; y: number; w: number; h: number } {
+  const safeBoundsW = Math.max(320, bounds.width || 1000);
+  const safeBoundsH = Math.max(240, bounds.height || 640);
+  const lockedW = Math.round(orig.w);
+  const lockedH = Math.round(orig.h);
+  const maxX = Math.max(6, safeBoundsW - lockedW - 6);
+  const maxY = Math.max(6, safeBoundsH - lockedH - 6);
+  const x = Math.max(6, Math.min(maxX, Math.round(orig.x + dx)));
+  const y = Math.max(6, Math.min(maxY, Math.round(orig.y + dy)));
+  return { x, y, w: lockedW, h: lockedH };
+}
+
+/**
+ * Pure bottom-corner-only resize resolver ('sw' bottom-left and 'se' bottom-right).
+ * Keeps the opposite anchor corner strictly fixed so resizing never drifts or slides the window.
+ */
+export function computeFloatingBottomResizeRectPure(
+  orig: { x: number; y: number; w: number; h: number },
+  edge: FloatingBottomResizeEdge,
+  dx: number,
+  dy: number,
+  bounds: WorkspaceBounds,
+  minW = 260,
+  minH = 180
+): { x: number; y: number; w: number; h: number } {
+  const safeBoundsW = Math.max(320, bounds.width || 1000);
+  const safeBoundsH = Math.max(240, bounds.height || 640);
+  const effMinW = Math.min(minW, Math.max(180, safeBoundsW - 16));
+  const effMinH = Math.min(minH, Math.max(140, safeBoundsH - 16));
+
+  const anchoredY = Math.max(6, Math.min(safeBoundsH - effMinH - 6, Math.round(orig.y)));
+  const maxH = Math.max(effMinH, safeBoundsH - 6 - anchoredY);
+  const nextH = Math.max(effMinH, Math.min(maxH, Math.round(orig.h + dy)));
+
+  if (edge === 'se') {
+    const anchoredX = Math.max(6, Math.min(safeBoundsW - effMinW - 6, Math.round(orig.x)));
+    const maxW = Math.max(effMinW, safeBoundsW - 6 - anchoredX);
+    const nextW = Math.max(effMinW, Math.min(maxW, Math.round(orig.w + dx)));
+    return { x: anchoredX, y: anchoredY, w: nextW, h: nextH };
+  }
+
+  // 'sw': anchor the right edge and top edge strictly in place
+  const origRight = Math.min(safeBoundsW - 6, Math.max(6 + effMinW, Math.round(orig.x + orig.w)));
+  const maxW = Math.max(effMinW, origRight - 6);
+  const nextW = Math.max(effMinW, Math.min(maxW, Math.round(orig.w - dx)));
+  const nextX = Math.max(6, origRight - nextW);
+  return { x: nextX, y: anchoredY, w: nextW, h: nextH };
+}
+
+/**
+ * Creates a complete Canvas Study Group snapshot capturing:
+ * - Active Split panes & ratios
+ * - All Floating windows (with exact geometry, minimized/maximized, pinned, opacity, groupId)
+ * - All Docked windows parked in the Bottom Dock
+ * - Tab definitions (`savedTabs`) so restoring works even if tabs were closed later
+ */
+export function createOpenCanvasSavedGroupPure(
+  prev: CanvasWorkspaceState,
+  name: string
+): CanvasSavedWorkspacePreset {
+  const migrated = prev.splitTree ? prev : migrateCanvasWorkspaceV2ToV3(prev);
+  const cleanName = name.trim() || `Study Group ${(migrated.savedWorkspaces?.length || 0) + 1}`;
+  const splitIds = extractOrderedSplitTabIds(migrated);
+  const dockedIds = extractOrderedDockedTabIds(migrated);
+  const tabMap = new Map(migrated.tabs.map((t) => [t.id, t]));
+  const floatingWindows: CanvasFloatingWindow[] = (migrated.floatingWindows || [])
+    .filter((fw) => tabMap.has(fw.tabId))
+    .map((fw) => ({ ...fw }));
+
+  const referencedIds = new Set<string>([
+    ...splitIds,
+    ...dockedIds,
+    ...floatingWindows.map((f) => f.tabId),
+  ]);
+  const savedTabs: CanvasTab[] = [];
+  for (const id of referencedIds) {
+    const tab = tabMap.get(id);
+    if (tab && tab.kind !== 'launchpad') {
+      savedTabs.push({ ...tab });
+    }
+  }
+
+  const paneTabIds: [string | null, string | null, string | null, string | null] = [
+    splitIds[0] || null,
+    splitIds[1] || null,
+    splitIds[2] || null,
+    null,
+  ];
+
+  return {
+    id: `cpreset-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    name: cleanName,
+    createdAt: Date.now(),
+    layoutMode:
+      splitIds.length >= 3 ? 'triple' : splitIds.length === 2 ? 'dual-v' : 'single',
+    paneTabIds,
+    splitRatio: migrated.splitRatio ?? 50,
+    secondarySplitRatio: migrated.secondarySplitRatio ?? migrated.openCanvasTopRowRatio ?? 60,
+    openCanvasTopRowRatio: migrated.openCanvasTopRowRatio ?? migrated.secondarySplitRatio ?? 60,
+    tripleLayoutOrientation: migrated.tripleLayoutOrientation,
+    quadRatios: migrated.quadRatios ? { ...migrated.quadRatios } : undefined,
+    floatingTabIds: floatingWindows.map((f) => f.tabId),
+    floatingWindows,
+    dockedTabIds: [...dockedIds],
+    savedTabs,
+    presentationMode: splitIds.length >= 2 ? 'split' : 'focus',
+    splitTree: buildCanonicalSplitTree(
+      splitIds,
+      migrated.splitRatio ?? 50,
+      migrated.openCanvasTopRowRatio ?? 60
+    ),
+    supportingTabIds: [...(migrated.supportingTabIds || [])],
+    extendedWindows: (migrated.extendedWindows || []).map((e) => ({ ...e })),
+    virtualViewport: migrated.virtualViewport ? { ...migrated.virtualViewport } : undefined,
+    windowMetrics: migrated.windowMetrics ? structuredClone(migrated.windowMetrics) : undefined,
+  };
+}
+
+/**
+ * Restores a Canvas Study Group snapshot including Split panes, Floating windows,
+ * AND Bottom Dock windows. Recreates any closed tabs from `savedTabs` without duplicating
+ * tabs that are already open.
+ */
+export function restoreOpenCanvasSavedGroupPure(
+  prev: CanvasWorkspaceState,
+  preset: CanvasSavedWorkspacePreset,
+  bounds: WorkspaceBounds = { width: 1100, height: 680 }
+): CanvasWorkspaceState {
+  const migrated = prev.splitTree ? prev : migrateCanvasWorkspaceV2ToV3(prev);
+  const nextTabs: CanvasTab[] = [...migrated.tabs];
+  const idRemap = new Map<string, string>();
+
+  // Reconcile saved tabs: reuse existing tab by ID or (kind + entityId + url), or restore snapshot tab
+  for (const snapTab of preset.savedTabs || []) {
+    if (!snapTab || snapTab.kind === 'launchpad') continue;
+    const byId = nextTabs.find((t) => t.id === snapTab.id);
+    if (byId) {
+      idRemap.set(snapTab.id, byId.id);
+      continue;
+    }
+    const byIdentity = nextTabs.find(
+      (t) =>
+        t.kind === snapTab.kind &&
+        t.entityId === snapTab.entityId &&
+        (!snapTab.url || !t.url || t.url === snapTab.url)
+    );
+    if (byIdentity) {
+      idRemap.set(snapTab.id, byIdentity.id);
+      continue;
+    }
+    nextTabs.push({ ...snapTab });
+    idRemap.set(snapTab.id, snapTab.id);
+  }
+
+  const validTabIds = new Set(nextTabs.filter((t) => t.kind !== 'launchpad').map((t) => t.id));
+  const mapId = (id: string | null | undefined): string | null => {
+    if (!id) return null;
+    const mapped = idRemap.get(id) || id;
+    return validTabIds.has(mapped) ? mapped : null;
+  };
+
+  // 1. Collect Split tab IDs (preferring splitTree leaves, falling back to paneTabIds)
+  const rawSplitIds: string[] = [];
+  const pushSplit = (id: string | null | undefined) => {
+    const resolved = mapId(id);
+    if (resolved && !rawSplitIds.includes(resolved)) rawSplitIds.push(resolved);
+  };
+  if (preset.splitTree) {
+    for (const leaf of collectSplitLeaves(preset.splitTree)) {
+      pushSplit(leaf.tabId);
+    }
+  }
+  for (const pid of preset.paneTabIds || []) {
+    pushSplit(pid);
+  }
+
+  // 2. Restore Floating windows (full metadata when saved, or legacy floatingTabIds fallback)
+  const restoredFloats: CanvasFloatingWindow[] = [];
+  const floatingIdSet = new Set<string>();
+  const sourceFloats =
+    Array.isArray(preset.floatingWindows) && preset.floatingWindows.length > 0
+      ? preset.floatingWindows
+      : (preset.floatingTabIds || []).map((tid, idx) => ({
+          tabId: tid,
+          x: 60 + idx * 24,
+          y: 44 + idx * 24,
+          w: Math.min(520, Math.round(bounds.width * 0.5)),
+          h: Math.min(440, Math.round(bounds.height * 0.65)),
+          zIndex: 42 + idx,
+          minimized: false,
+          maximized: false,
+          opacity: 1,
+        }));
+
+  for (const fw of sourceFloats) {
+    const resolvedId = mapId(fw.tabId);
+    if (!resolvedId || floatingIdSet.has(resolvedId)) continue;
+    floatingIdSet.add(resolvedId);
+    const clamped = clampFloatingRect(
+      { x: fw.x, y: fw.y, w: fw.w, h: fw.h },
+      bounds
+    );
+    restoredFloats.push({
+      ...fw,
+      tabId: resolvedId,
+      ...clamped,
+    });
+  }
+
+  // Ensure splits do not duplicate floating tabs
+  const splitIds = rawSplitIds.filter((id) => !floatingIdSet.has(id));
+  const splitSet = new Set(splitIds);
+
+  // 3. Restore Docked windows (excluding splits and floating windows)
+  const restoredDockedIds: string[] = [];
+  for (const did of preset.dockedTabIds || []) {
+    const resolvedId = mapId(did);
+    if (
+      resolvedId &&
+      !splitSet.has(resolvedId) &&
+      !floatingIdSet.has(resolvedId) &&
+      !restoredDockedIds.includes(resolvedId)
+    ) {
+      restoredDockedIds.push(resolvedId);
+    }
+  }
+
+  // Wake all restored tabs out of hibernation
+  const activeRestoredSet = new Set<string>([
+    ...splitIds,
+    ...floatingIdSet,
+    ...restoredDockedIds,
+  ]);
+  const nextHibernated = (migrated.hibernatedTabIds || []).filter(
+    (id) => !activeRestoredSet.has(id)
+  );
+
+  const nextState = applySplitOrderToWorkspace(
+    {
+      ...migrated,
+      tabs: nextTabs,
+      floatingWindows: restoredFloats,
+      hibernatedTabIds: nextHibernated,
+      windowMetrics: preset.windowMetrics
+        ? structuredClone(preset.windowMetrics)
+        : migrated.windowMetrics,
+    },
+    splitIds,
+    {
+      splitRatio2: preset.splitRatio ?? migrated.splitRatio ?? 50,
+      topRowRatio:
+        preset.openCanvasTopRowRatio ??
+        preset.secondarySplitRatio ??
+        migrated.openCanvasTopRowRatio ??
+        60,
+      dockedTabIds: restoredDockedIds,
+      activeSlot: 0,
+      focusSlot: 0,
+      soloFullTabId: null,
+      liveFullView: false,
+    }
+  );
+
+  return pushFluidHistory(migrated, nextState);
+}
+
+export interface OpenCanvasSavedGroupSummary {
+  splitCount: number;
+  floatingCount: number;
+  dockedCount: number;
+  totalCount: number;
+  splitTitles: string[];
+  floatingTitles: string[];
+  dockedTitles: string[];
+}
+
+/**
+ * Updates an existing Saved Study Group snapshot in-place with the current
+ * Split + Floating + Docked workspace arrangement while keeping its id & name.
+ */
+export function updateOpenCanvasSavedGroupSnapshotPure(
+  prev: CanvasWorkspaceState,
+  presetId: string
+): CanvasWorkspaceState {
+  const existing = (prev.savedWorkspaces || []).find((w) => w.id === presetId);
+  if (!existing) return prev;
+  const fresh = createOpenCanvasSavedGroupPure(prev, existing.name);
+  const updated: CanvasSavedWorkspacePreset = {
+    ...fresh,
+    id: existing.id,
+    name: existing.name,
+    createdAt: Date.now(),
+  };
+  return {
+    ...prev,
+    savedWorkspaces: (prev.savedWorkspaces || []).map((w) =>
+      w.id === presetId ? updated : w
+    ),
+  };
+}
+
+/**
+ * Produces a structured breakdown of Split, Floating, and Docked windows inside
+ * a Saved Study Group so UI managers can preview exact window contents before restoring.
+ */
+export function summarizeOpenCanvasSavedGroupPure(
+  preset: CanvasSavedWorkspacePreset,
+  liveTabs: CanvasTab[] = []
+): OpenCanvasSavedGroupSummary {
+  const titleById = new Map<string, string>();
+  for (const t of liveTabs) {
+    titleById.set(t.id, t.title || t.kind);
+  }
+  for (const t of preset.savedTabs || []) {
+    if (!titleById.has(t.id)) {
+      titleById.set(t.id, t.title || t.kind);
+    }
+  }
+  const resolveTitle = (id: string) => titleById.get(id) || 'Study Window';
+
+  const splitIds: string[] = [];
+  const pushSplit = (id: string | null | undefined) => {
+    if (id && !splitIds.includes(id)) splitIds.push(id);
+  };
+  if (preset.splitTree) {
+    for (const leaf of collectSplitLeaves(preset.splitTree)) {
+      pushSplit(leaf.tabId);
+    }
+  }
+  for (const pid of preset.paneTabIds || []) {
+    pushSplit(pid);
+  }
+
+  const floatIds: string[] = [];
+  const sourceFloatIds =
+    Array.isArray(preset.floatingWindows) && preset.floatingWindows.length > 0
+      ? preset.floatingWindows.map((fw) => fw.tabId)
+      : preset.floatingTabIds || [];
+  for (const fid of sourceFloatIds) {
+    if (fid && !floatIds.includes(fid)) floatIds.push(fid);
+  }
+
+  const floatSet = new Set(floatIds);
+  const cleanSplitIds = splitIds.filter((id) => !floatSet.has(id));
+  const splitSet = new Set(cleanSplitIds);
+
+  const dockedIds: string[] = [];
+  for (const did of preset.dockedTabIds || []) {
+    if (did && !splitSet.has(did) && !floatSet.has(did) && !dockedIds.includes(did)) {
+      dockedIds.push(did);
+    }
+  }
+
+  return {
+    splitCount: cleanSplitIds.length,
+    floatingCount: floatIds.length,
+    dockedCount: dockedIds.length,
+    totalCount: cleanSplitIds.length + floatIds.length + dockedIds.length,
+    splitTitles: cleanSplitIds.map(resolveTitle),
+    floatingTitles: floatIds.map(resolveTitle),
+    dockedTitles: dockedIds.map(resolveTitle),
+  };
+}
+
 
 

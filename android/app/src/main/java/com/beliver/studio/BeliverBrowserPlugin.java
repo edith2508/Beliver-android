@@ -6,6 +6,7 @@ import android.app.DownloadManager;
 import android.content.ComponentCallbacks2;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.res.Configuration;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
@@ -27,6 +28,8 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewOutlineProvider;
 import android.webkit.CookieManager;
+import android.webkit.PermissionRequest;
+import android.webkit.RenderProcessGoneDetail;
 import android.webkit.URLUtil;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
@@ -54,6 +57,11 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -64,8 +72,14 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+
+import javax.net.ssl.HttpsURLConnection;
 
 @CapacitorPlugin(name = "BeliverBrowser")
 public class BeliverBrowserPlugin extends Plugin {
@@ -126,6 +140,139 @@ public class BeliverBrowserPlugin extends Plugin {
             "smartadserver.com",
             "yieldmo.com"
     ));
+
+    // Additional DNS-level ad/telemetry/malware domains blocked when AdGuard / Quad9 Private DNS is active (#23)
+    private static final Set<String> PRIVATE_DNS_ADGUARD_DOMAINS = new HashSet<>(Arrays.asList(
+            "adcolony.com",
+            "applovin.com",
+            "app-measurement.com",
+            "branch.io",
+            "bugsnag.com",
+            "clarity.ms",
+            "flurry.com",
+            "inmobi.com",
+            "ironsrc.com",
+            "kochava.com",
+            "onesignal.com",
+            "unityads.unity3d.com",
+            "vungle.com"
+    ));
+
+    private static final Set<String> PRIVATE_DNS_QUAD9_MALWARE_DOMAINS = new HashSet<>(Arrays.asList(
+            "coinhive.com",
+            "coin-hive.com",
+            "cryptoloot.pro",
+            "popcash.net",
+            "adsterra.com",
+            "exoclick.com",
+            "juicyads.com",
+            "trafficjunky.net",
+            "clickadu.com",
+            "hilltopads.net"
+    ));
+
+    // Essential YouTube Website playback, media CDN, and integrity hosts — NEVER broken by HTTP 204 interception (#20)
+    private static final Set<String> YOUTUBE_ESSENTIAL_HOSTS = new HashSet<>(Arrays.asList(
+            "youtube.com",
+            "youtu.be",
+            "youtube-nocookie.com",
+            "googlevideo.com",
+            "ytimg.com",
+            "ggpht.com",
+            "jnn-pa.googleapis.com",
+            "youtubei.googleapis.com",
+            "gstatic.com",
+            "accounts.google.com",
+            "fonts.googleapis.com",
+            "fonts.gstatic.com"
+    ));
+
+    private static final Set<String> YOUTUBE_PLAYBACK_HANDSHAKE_HOSTS = new HashSet<>(Arrays.asList(
+            "doubleclick.net",
+            "googlesyndication.com",
+            "googleadservices.com",
+            "adservice.google.com",
+            "google-analytics.com",
+            "googletagmanager.com",
+            "play.google.com"
+    ));
+
+    private static final Set<String> SHIELD_TRACKER_DOMAINS = new HashSet<>(Arrays.asList(
+            "google-analytics.com",
+            "googletagmanager.com",
+            "connect.facebook.net",
+            "pixel.facebook.com",
+            "analytics.tiktok.com",
+            "hotjar.com",
+            "mixpanel.com",
+            "segment.io",
+            "amplitude.com",
+            "scorecardresearch.com",
+            "quantserve.com",
+            "clarity.ms",
+            "fullstory.com",
+            "newrelic.com",
+            "sentry.io",
+            "chartbeat.com"
+    ));
+
+    private static final Set<String> SHIELD_DISTRACTION_DOMAINS = new HashSet<>(Arrays.asList(
+            "instagram.com",
+            "tiktok.com",
+            "facebook.com",
+            "snapchat.com",
+            "pinterest.com",
+            "9gag.com",
+            "twitch.tv"
+    ));
+
+    private static final String DOH_URL_ADGUARD = "https://dns.adguard-dns.com/dns-query";
+    private static final String DOH_URL_CLOUDFLARE = "https://cloudflare-dns.com/dns-query";
+    private static final String DOH_URL_QUAD9 = "https://dns.quad9.net/dns-query";
+    private static final int DNS_CACHE_MAX_ENTRIES = 400;
+    private static final long DNS_CACHE_TTL_MS = 5 * 60 * 1000L;
+
+    private static final class DnsCacheEntry {
+        final boolean blocked;
+        final long expiresAtMs;
+
+        DnsCacheEntry(boolean blocked, long expiresAtMs) {
+            this.blocked = blocked;
+            this.expiresAtMs = expiresAtMs;
+        }
+    }
+
+    private static final class DohWireResult {
+        final int rcode;
+        final String firstIp;
+        final boolean blocked;
+
+        DohWireResult(int rcode, String firstIp, boolean blocked) {
+            this.rcode = rcode;
+            this.firstIp = firstIp;
+            this.blocked = blocked;
+        }
+    }
+
+    private static final class DohProbeOutcome {
+        final boolean ok;
+        final int rcode;
+        final boolean blocked;
+        final String firstIp;
+        final long latencyMs;
+        final String error;
+
+        DohProbeOutcome(boolean ok, int rcode, boolean blocked, String firstIp, long latencyMs, String error) {
+            this.ok = ok;
+            this.rcode = rcode;
+            this.blocked = blocked;
+            this.firstIp = firstIp;
+            this.latencyMs = latencyMs;
+            this.error = error;
+        }
+    }
+
+    private static final String PREFS_BROWSER_DNS = "beliver_browser_private_dns_prefs";
 
     /**
      * Container that wraps each native Chromium WebView, clips rounded window corners,
@@ -262,14 +409,14 @@ public class BeliverBrowserPlugin extends Plugin {
         final WebView webView;
         final String defaultUserAgent;
         final String engineChromeVersion;
-        String currentUrl = "";
-        String currentTitle = "";
-        boolean desktopMode = true;
-        int authCompatProfile = AUTH_PROFILE_CLEAN_CHROME;
-        boolean visible = false;
-        int zIndex = 10;
-        int blockedCount = 0;
-        long lastTouchedAt = System.currentTimeMillis();
+        volatile String currentUrl = "";
+        volatile String currentTitle = "";
+        volatile boolean desktopMode = true;
+        volatile int authCompatProfile = AUTH_PROFILE_CLEAN_CHROME;
+        volatile boolean visible = false;
+        volatile int zIndex = 10;
+        final AtomicInteger blockedCount = new AtomicInteger(0);
+        volatile long lastTouchedAt = System.currentTimeMillis();
 
         BrowserSession(
                 String tabId,
@@ -286,9 +433,22 @@ public class BeliverBrowserPlugin extends Plugin {
         }
     }
 
-    private final LinkedHashMap<String, BrowserSession> sessions = new LinkedHashMap<>();
+    private final ConcurrentHashMap<String, BrowserSession> sessions = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, DnsCacheEntry> dnsBlockCache = new ConcurrentHashMap<>();
+    private final ExecutorService dohExecutor = Executors.newCachedThreadPool();
     private FrameLayout overlayContainer;
     private volatile boolean adBlockEnabled = true;
+    private volatile String shieldMode = "standard";
+    private volatile boolean shieldAdsEnabled = true;
+    private volatile boolean shieldTrackersEnabled = false;
+    private volatile boolean shieldPopupsEnabled = true;
+    private volatile boolean shieldCookieBannersEnabled = false;
+    private volatile boolean shieldDistractionsEnabled = false;
+    private final Set<String> shieldAllowlistedHosts = ConcurrentHashMap.newKeySet();
+    private final Set<String> shieldCustomBlockedHosts = ConcurrentHashMap.newKeySet();
+    private volatile String privateDnsProvider = "off";
+    private volatile String privateDnsDohUrl = "";
+    private volatile String privateDnsHostname = "";
     private View customVideoView;
     private WebChromeClient.CustomViewCallback customVideoCallback;
     private FrameLayout activePopupHost;
@@ -341,6 +501,17 @@ public class BeliverBrowserPlugin extends Plugin {
     @Override
     public void load() {
         super.load();
+        Context ctx = getContext();
+        if (ctx != null) {
+            try {
+                SharedPreferences prefs = ctx.getSharedPreferences(PREFS_BROWSER_DNS, Context.MODE_PRIVATE);
+                privateDnsProvider = prefs.getString("provider", "off");
+                privateDnsDohUrl = prefs.getString("dohUrl", "");
+                privateDnsHostname = prefs.getString("hostname", "");
+            } catch (Exception ignored) {
+                // ignore
+            }
+        }
         Activity activity = getActivity();
         if (activity != null && activity.getApplication() != null && memoryCallbacks == null) {
             memoryCallbacks = new ComponentCallbacks2() {
@@ -613,19 +784,435 @@ public class BeliverBrowserPlugin extends Plugin {
         view.loadUrl(url);
     }
 
-    private static boolean isAdOrTrackerHost(String host) {
-        if (host == null || host.isEmpty()) return false;
+    private static boolean hostMatchesSet(String host, Set<String> domainSet) {
+        if (host == null || host.isEmpty() || domainSet == null || domainSet.isEmpty()) return false;
         String lower = host.toLowerCase(Locale.US);
-        if (AD_TRACKER_DOMAINS.contains(lower)) return true;
+        if (domainSet.contains(lower)) return true;
         int dot = lower.indexOf('.');
         while (dot > 0 && dot < lower.length() - 1) {
             String suffix = lower.substring(dot + 1);
-            if (AD_TRACKER_DOMAINS.contains(suffix)) {
+            if (domainSet.contains(suffix)) {
                 return true;
             }
             dot = lower.indexOf('.', dot + 1);
         }
         return false;
+    }
+
+    private static boolean isYoutubeWebsiteUrl(String rawUrl) {
+        if (!isSafeHttpUrl(rawUrl)) return false;
+        try {
+            Uri uri = Uri.parse(rawUrl.trim());
+            String host = uri.getHost();
+            if (host == null) return false;
+            String lower = host.toLowerCase(Locale.US);
+            return lower.equals("youtube.com")
+                    || lower.equals("www.youtube.com")
+                    || lower.equals("m.youtube.com")
+                    || lower.equals("music.youtube.com")
+                    || lower.equals("youtu.be")
+                    || lower.endsWith(".youtube.com");
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private static String extractCleanHost(String rawUrl) {
+        if (rawUrl == null || rawUrl.trim().isEmpty()) return "";
+        try {
+            Uri uri = Uri.parse(rawUrl.trim());
+            String host = uri.getHost();
+            return host != null ? host.toLowerCase(Locale.US) : "";
+        } catch (Exception ignored) {
+            return "";
+        }
+    }
+
+    /**
+     * Protects YouTube Website playback, integrity/BotGuard handshakes, media streams,
+     * and watchtime/stats endpoints from crude HTTP 204 interception that triggers
+     * "Something went wrong, refresh the page or try again later" mid-video (#20),
+     * while still blocking pure display ad banners (/pagead/ads, /gampad/, adsbygoogle).
+     */
+    private static boolean isProtectedYoutubePlaybackRequest(String requestUrl, String requestHost, String pageUrl) {
+        if (requestHost == null || requestHost.isEmpty()) return false;
+        if (hostMatchesSet(requestHost, YOUTUBE_ESSENTIAL_HOSTS)) return true;
+        if (isYoutubeWebsiteUrl(pageUrl) && hostMatchesSet(requestHost, YOUTUBE_PLAYBACK_HANDSHAKE_HOSTS)) {
+            String lowerUrl = requestUrl != null ? requestUrl.toLowerCase(Locale.US) : "";
+            if (lowerUrl.contains("/pagead/ads")
+                    || lowerUrl.contains("/gampad/")
+                    || lowerUrl.contains("adsbygoogle")
+                    || lowerUrl.contains("/pagead/js/")
+                    || lowerUrl.contains("/pcs/activeview")) {
+                return false;
+            }
+            return true;
+        }
+        return false;
+    }
+
+    private static boolean isAdOrTrackerHost(String host) {
+        return hostMatchesSet(host, AD_TRACKER_DOMAINS);
+    }
+
+    private boolean isBlockedByShieldRules(String targetHost, String pageUrl) {
+        if (!adBlockEnabled || "off".equals(shieldMode) || targetHost == null || targetHost.isEmpty()) {
+            return false;
+        }
+        String pageHost = extractCleanHost(pageUrl);
+        if (!pageHost.isEmpty() && hostMatchesSet(pageHost, shieldAllowlistedHosts)) {
+            return false;
+        }
+        if (hostMatchesSet(targetHost, shieldAllowlistedHosts)) {
+            return false;
+        }
+        if (hostMatchesSet(targetHost, shieldCustomBlockedHosts)) {
+            return true;
+        }
+        if (shieldTrackersEnabled && hostMatchesSet(targetHost, SHIELD_TRACKER_DOMAINS)) {
+            return true;
+        }
+        if (shieldAdsEnabled
+                && hostMatchesSet(targetHost, AD_TRACKER_DOMAINS)
+                && !hostMatchesSet(targetHost, SHIELD_TRACKER_DOMAINS)) {
+            return true;
+        }
+        if (shieldDistractionsEnabled && hostMatchesSet(targetHost, SHIELD_DISTRACTION_DOMAINS)) {
+            return true;
+        }
+        return false;
+    }
+
+    private static boolean isPublicHttpsDohUrl(String rawUrl) {
+        if (rawUrl == null || rawUrl.trim().isEmpty()) return false;
+        try {
+            URL parsed = new URL(rawUrl.trim());
+            if (!"https".equalsIgnoreCase(parsed.getProtocol())) return false;
+            String host = parsed.getHost();
+            if (host == null || !host.contains(".")) return false;
+            String clean = host.toLowerCase(Locale.US).replaceAll("^\\[|\\]$", "");
+            if (clean.equals("localhost")
+                    || clean.equals("0.0.0.0")
+                    || clean.equals("::1")
+                    || clean.equals("::")
+                    || clean.endsWith(".local")
+                    || clean.endsWith(".internal")) {
+                return false;
+            }
+            if (clean.startsWith("127.") || clean.startsWith("10.") || clean.startsWith("192.168.") || clean.startsWith("169.254.")) {
+                return false;
+            }
+            if (clean.matches("^172\\.(1[6-9]|2\\d|3[0-1])\\..*")) {
+                return false;
+            }
+            if (clean.startsWith("fe80:")
+                    || clean.startsWith("::ffff:")
+                    || clean.matches("^(fc|fd)[0-9a-f]{2}:.*")) {
+                return false;
+            }
+            return true;
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private String resolveActiveDohUrl() {
+        String provider = privateDnsProvider;
+        if ("adguard".equals(provider)) return DOH_URL_ADGUARD;
+        if ("cloudflare".equals(provider)) return DOH_URL_CLOUDFLARE;
+        if ("quad9".equals(provider)) return DOH_URL_QUAD9;
+        if ("custom".equals(provider) && isPublicHttpsDohUrl(privateDnsDohUrl)) {
+            return privateDnsDohUrl.trim();
+        }
+        return "";
+    }
+
+    private static byte[] encodeDnsWireQuery(String domain) {
+        String clean = domain == null ? "" : domain.trim().toLowerCase(Locale.US).replaceAll("\\.+$", "");
+        String[] labels = clean.split("\\.");
+        List<byte[]> labelBytes = new ArrayList<>();
+        int qnameLen = 1;
+        for (String label : labels) {
+            if (label.isEmpty() || label.length() > 63) continue;
+            byte[] b = label.getBytes(StandardCharsets.US_ASCII);
+            if (b.length == 0 || b.length > 63) continue;
+            labelBytes.add(b);
+            qnameLen += 1 + b.length;
+        }
+        if (labelBytes.isEmpty()) return null;
+        byte[] out = new byte[12 + qnameLen + 4];
+        out[2] = 0x01; // RD=1
+        out[5] = 0x01; // QDCOUNT=1
+        int offset = 12;
+        for (byte[] b : labelBytes) {
+            out[offset++] = (byte) b.length;
+            System.arraycopy(b, 0, out, offset, b.length);
+            offset += b.length;
+        }
+        out[offset++] = 0x00;
+        out[offset++] = 0x00;
+        out[offset++] = 0x01; // QTYPE = A
+        out[offset++] = 0x00;
+        out[offset] = 0x01;   // QCLASS = IN
+        return out;
+    }
+
+    private static int skipDnsName(byte[] packet, int startOffset) {
+        int idx = startOffset;
+        int jumps = 0;
+        while (idx < packet.length && jumps < 64) {
+            int len = packet[idx] & 0xFF;
+            if (len == 0) return idx + 1;
+            if ((len & 0xC0) == 0xC0) {
+                return Math.min(packet.length, idx + 2);
+            }
+            idx += 1 + len;
+            jumps += 1;
+        }
+        return packet.length;
+    }
+
+    private static DohWireResult parseDnsWireResponse(byte[] packet) {
+        if (packet == null || packet.length < 12) {
+            return new DohWireResult(-1, "", false);
+        }
+        int rcode = packet[3] & 0x0F;
+        int qdCount = ((packet[4] & 0xFF) << 8) | (packet[5] & 0xFF);
+        int anCount = ((packet[6] & 0xFF) << 8) | (packet[7] & 0xFF);
+
+        int cursor = 12;
+        for (int i = 0; i < qdCount && cursor < packet.length; i++) {
+            cursor = skipDnsName(packet, cursor);
+            cursor += 4;
+        }
+
+        String firstIp = "";
+        boolean sinkholed = false;
+        for (int i = 0; i < anCount && cursor + 10 <= packet.length; i++) {
+            cursor = skipDnsName(packet, cursor);
+            if (cursor + 10 > packet.length) break;
+            int type = ((packet[cursor] & 0xFF) << 8) | (packet[cursor + 1] & 0xFF);
+            int rdLength = ((packet[cursor + 8] & 0xFF) << 8) | (packet[cursor + 9] & 0xFF);
+            cursor += 10;
+            if (cursor + rdLength > packet.length) break;
+
+            if (type == 1 && rdLength == 4) {
+                String ip = (packet[cursor] & 0xFF) + "."
+                        + (packet[cursor + 1] & 0xFF) + "."
+                        + (packet[cursor + 2] & 0xFF) + "."
+                        + (packet[cursor + 3] & 0xFF);
+                if (firstIp.isEmpty()) firstIp = ip;
+                if ("0.0.0.0".equals(ip) || "127.0.0.1".equals(ip)) {
+                    sinkholed = true;
+                }
+            } else if (type == 28 && rdLength == 16) {
+                boolean allZero = true;
+                boolean loopback = true;
+                for (int b = 0; b < 16; b++) {
+                    int val = packet[cursor + b] & 0xFF;
+                    if (val != 0) allZero = false;
+                    if (b < 15 && val != 0) loopback = false;
+                    if (b == 15 && val != 1) loopback = false;
+                }
+                if (allZero || loopback) {
+                    if (firstIp.isEmpty()) firstIp = allZero ? "::" : "::1";
+                    sinkholed = true;
+                }
+            }
+            cursor += rdLength;
+        }
+
+        boolean blocked = (rcode == 3) || sinkholed;
+        return new DohWireResult(rcode, firstIp, blocked);
+    }
+
+    private static DohProbeOutcome queryDohEndpoint(String dohUrl, String domain, int timeoutMs) {
+        if (!isPublicHttpsDohUrl(dohUrl)) {
+            return new DohProbeOutcome(false, -1, false, "", 0L, "Valid HTTPS DoH endpoint required.");
+        }
+        byte[] query = encodeDnsWireQuery(domain);
+        if (query == null) {
+            return new DohProbeOutcome(false, -1, false, "", 0L, "Invalid domain name.");
+        }
+        HttpsURLConnection conn = null;
+        long start = System.currentTimeMillis();
+        try {
+            URL url = new URL(dohUrl);
+            conn = (HttpsURLConnection) url.openConnection();
+            conn.setRequestMethod("POST");
+            conn.setConnectTimeout(timeoutMs);
+            conn.setReadTimeout(timeoutMs);
+            conn.setDoOutput(true);
+            conn.setRequestProperty("Content-Type", "application/dns-message");
+            conn.setRequestProperty("Accept", "application/dns-message");
+            try (OutputStream os = conn.getOutputStream()) {
+                os.write(query);
+                os.flush();
+            }
+            int status = conn.getResponseCode();
+            long elapsed = Math.max(1L, System.currentTimeMillis() - start);
+            if (status < 200 || status >= 300) {
+                return new DohProbeOutcome(false, -1, false, "", elapsed, "DoH server returned HTTP " + status);
+            }
+            try (InputStream is = conn.getInputStream();
+                 ByteArrayOutputStream bos = new ByteArrayOutputStream()) {
+                byte[] buf = new byte[1024];
+                int n;
+                int total = 0;
+                while ((n = is.read(buf)) != -1 && total < 4096) {
+                    bos.write(buf, 0, n);
+                    total += n;
+                }
+                DohWireResult parsed = parseDnsWireResponse(bos.toByteArray());
+                return new DohProbeOutcome(parsed.rcode >= 0, parsed.rcode, parsed.blocked, parsed.firstIp, elapsed, null);
+            }
+        } catch (Exception ex) {
+            long elapsed = Math.max(0L, System.currentTimeMillis() - start);
+            return new DohProbeOutcome(false, -1, false, "", elapsed, "DoH query timed out or failed");
+        } finally {
+            if (conn != null) {
+                conn.disconnect();
+            }
+        }
+    }
+
+    private boolean isBlockedByPrivateDns(String host) {
+        if (host == null || host.isEmpty()) return false;
+        String provider = privateDnsProvider;
+        if ("off".equals(provider)) return false;
+
+        String lower = host.toLowerCase(Locale.US);
+        // Fast-path known resolver-level lists immediately without extra latency
+        if ("adguard".equals(provider)
+                && (hostMatchesSet(lower, AD_TRACKER_DOMAINS) || hostMatchesSet(lower, PRIVATE_DNS_ADGUARD_DOMAINS))) {
+            return true;
+        }
+        if ("quad9".equals(provider) && hostMatchesSet(lower, PRIVATE_DNS_QUAD9_MALWARE_DOMAINS)) {
+            return true;
+        }
+
+        String dohUrl = resolveActiveDohUrl();
+        if (dohUrl.isEmpty()) return false;
+        String dohHost = extractCleanHost(dohUrl);
+        if (!dohHost.isEmpty() && lower.equals(dohHost)) {
+            return false;
+        }
+
+        String cacheKey = provider + "|" + dohUrl + "|" + lower;
+        long now = System.currentTimeMillis();
+        DnsCacheEntry cached = dnsBlockCache.get(cacheKey);
+        if (cached != null && cached.expiresAtMs > now) {
+            return cached.blocked;
+        }
+
+        DohProbeOutcome probe = queryDohEndpoint(dohUrl, lower, 1100);
+        if (!probe.ok) {
+            return false; // Fail-open on transient DNS probe timeouts
+        }
+        if (dnsBlockCache.size() >= DNS_CACHE_MAX_ENTRIES) {
+            dnsBlockCache.clear();
+        }
+        dnsBlockCache.put(cacheKey, new DnsCacheEntry(probe.blocked, now + DNS_CACHE_TTL_MS));
+        return probe.blocked;
+    }
+
+    private void injectShieldCosmeticHiding(WebView view, String url) {
+        if (view == null || !adBlockEnabled || "off".equals(shieldMode) || !isSafeHttpUrl(url)) return;
+        String pageHost = extractCleanHost(url);
+        if (!pageHost.isEmpty() && hostMatchesSet(pageHost, shieldAllowlistedHosts)) return;
+        if (!shieldCookieBannersEnabled && !shieldAdsEnabled) return;
+
+        boolean hideCookies = shieldCookieBannersEnabled;
+        boolean hideAdSlots = shieldAdsEnabled && !isYoutubeWebsiteUrl(url);
+        if (!hideCookies && !hideAdSlots) return;
+
+        StringBuilder css = new StringBuilder();
+        if (hideCookies) {
+            css.append("#onetrust-banner-sdk,#onetrust-consent-sdk,.onetrust-pc-dark-filter,")
+                    .append("#CybotCookiebotDialog,.fc-consent-root,.qc-cmp2-container,")
+                    .append("[id*=\"cookie-banner\"],[class*=\"cookie-banner\"],[aria-label*=\"cookie consent\" i]")
+                    .append("{display:none!important;visibility:hidden!important;}");
+        }
+        if (hideAdSlots) {
+            css.append("ins.adsbygoogle,.adsbygoogle,[id^=\"google_ads_iframe\"]")
+                    .append("{display:none!important;height:0!important;visibility:hidden!important;}");
+        }
+        final String escapedCss = css.toString().replace("\\", "\\\\").replace("'", "\\'");
+        final String js = "(function(){try{"
+                + "var id='beliver-shield-cosmetic-style';"
+                + "var el=document.getElementById(id);"
+                + "if(!el){el=document.createElement('style');el.id=id;(document.head||document.documentElement).appendChild(el);}"
+                + "el.textContent='" + escapedCss + "';"
+                + "}catch(e){}})();";
+        try {
+            view.evaluateJavascript(js, null);
+        } catch (Exception ignored) {
+            // ignore cosmetic script evaluation errors
+        }
+    }
+
+    /**
+     * Restores YouTube Website's built-in Minimize / Miniplayer button on watch pages
+     * inside BELIVER Browser so users can minimize a running video in one tap and browse
+     * YouTube freely without having to open Home from the sidebar (#21).
+     */
+    private static void injectYoutubeWebsiteEnhancements(WebView view, String url) {
+        if (view == null || !isYoutubeWebsiteUrl(url)) return;
+        final String js = "(function(){"
+                + "try{"
+                + "var host=(location.hostname||'').toLowerCase();"
+                + "if(host!=='www.youtube.com'&&host!=='m.youtube.com'&&host!=='youtube.com')return;"
+                + "var STYLE_ID='beliver-yt-miniplayer-style';"
+                + "if(!document.getElementById(STYLE_ID)){"
+                + "var style=document.createElement('style');"
+                + "style.id=STYLE_ID;"
+                + "style.textContent='ytd-watch-flexy:not([fullscreen]) .ytp-miniplayer-button,ytd-watch-grid:not([fullscreen]) .ytp-miniplayer-button,#movie_player:not(.ytp-fullscreen):not(.ytp-miniplayer) .ytp-miniplayer-button{display:inline-flex!important;align-items:center!important;justify-content:center!important;visibility:visible!important;opacity:1!important;width:40px!important;min-width:36px!important;}'"
+                + "+'.beliver-yt-miniplayer-btn{display:inline-flex!important;align-items:center!important;justify-content:center!important;width:40px!important;height:100%!important;padding:0!important;border:0!important;background:transparent!important;color:#fff!important;cursor:pointer!important;opacity:0.92!important;}'"
+                + "+'.beliver-yt-miniplayer-mobile-btn{position:absolute!important;top:10px!important;left:10px!important;z-index:60!important;display:inline-flex!important;align-items:center!important;gap:5px!important;padding:6px 10px!important;border-radius:999px!important;border:1px solid rgba(255,255,255,0.28)!important;background:rgba(15,23,42,0.72)!important;color:#fff!important;font:600 11px/1 system-ui,sans-serif!important;cursor:pointer!important;}';"
+                + "(document.head||document.documentElement).appendChild(style);"
+                + "}"
+                + "var SVG='<svg height=\"24\" width=\"24\" viewBox=\"0 0 24 24\" fill=\"currentColor\"><path d=\"M21 3H3c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h18c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2zm0 16H3V5h18v14zm-10-7h9v6h-9z\"/></svg>';"
+                + "function triggerMini(){"
+                + "var n=document.querySelector('#movie_player .ytp-miniplayer-button');"
+                + "if(n&&!n.classList.contains('beliver-yt-miniplayer-btn')&&typeof n.click==='function'){n.click();return;}"
+                + "var app=document.querySelector('ytd-app');"
+                + "if(app&&typeof app.fire==='function'){try{app.fire('yt-activate-miniplayer');}catch(e){}}"
+                + "try{var t=document.getElementById('movie_player')||document.body||document;t.dispatchEvent(new KeyboardEvent('keydown',{key:'i',code:'KeyI',keyCode:73,which:73,bubbles:true,cancelable:true}));}catch(e){}"
+                + "setTimeout(function(){try{if((location.pathname||'').indexOf('/watch')===0&&!document.querySelector('ytd-miniplayer[active]')){var h=document.querySelector('ytd-mini-guide-entry-renderer a[href=\"/\"],ytd-guide-entry-renderer a[href=\"/\"],a#logo,a[aria-label=\"YouTube Home\"]');if(h&&typeof h.click==='function')h.click();}}catch(e){}},180);"
+                + "}"
+                + "function ensureBtn(){"
+                + "var isWatch=(location.pathname||'').indexOf('/watch')===0;"
+                + "var fb=document.querySelector('.beliver-yt-miniplayer-btn');"
+                + "var mb=document.querySelector('.beliver-yt-miniplayer-mobile-btn');"
+                + "if(!isWatch){if(fb)fb.remove();if(mb)mb.remove();return;}"
+                + "var p=document.getElementById('movie_player');"
+                + "if(p){"
+                + "var fs=p.classList.contains('ytp-fullscreen'),mi=p.classList.contains('ytp-miniplayer');"
+                + "var nb=p.querySelector('.ytp-miniplayer-button');"
+                + "var nv=nb&&nb.offsetWidth>8&&nb.offsetHeight>8;"
+                + "if(fs||mi||nv){if(fb)fb.remove();return;}"
+                + "var rc=p.querySelector('.ytp-right-controls');"
+                + "if(rc&&!fb){var b=document.createElement('button');b.type='button';b.className='ytp-button beliver-yt-miniplayer-btn';b.title='Miniplayer (i)';b.setAttribute('aria-label','Miniplayer');b.innerHTML=SVG;b.addEventListener('click',function(ev){ev.preventDefault();ev.stopPropagation();triggerMini();});var sb=rc.querySelector('.ytp-size-button,.ytp-fullscreen-button');if(sb&&sb.parentNode===rc)rc.insertBefore(b,sb);else rc.appendChild(b);}"
+                + "return;}"
+                + "var mc=document.querySelector('.player-container,#player-container-id');"
+                + "if(mc&&!mb){var m=document.createElement('button');m.type='button';m.className='beliver-yt-miniplayer-mobile-btn';m.setAttribute('aria-label','Minimize player');m.innerHTML=SVG+'<span>Miniplayer</span>';m.addEventListener('click',function(ev){ev.preventDefault();ev.stopPropagation();triggerMini();});mc.appendChild(m);}"
+                + "}"
+                + "var tmr=null;function sched(){if(tmr)return;tmr=setTimeout(function(){tmr=null;if(typeof requestAnimationFrame==='function'){requestAnimationFrame(ensureBtn);}else{ensureBtn();}},180);}"
+                + "ensureBtn();"
+                + "if(!window.__beliverYtMiniplayerHooked){"
+                + "window.__beliverYtMiniplayerHooked=true;"
+                + "window.addEventListener('yt-navigate-finish',function(){setTimeout(ensureBtn,250);});"
+                + "window.addEventListener('popstate',function(){setTimeout(ensureBtn,250);});"
+                + "var root=document.querySelector('ytd-app')||document.body||document.documentElement;"
+                + "if(root){new MutationObserver(function(){sched();}).observe(root,{childList:true,subtree:true});}"
+                + "}"
+                + "}catch(e){}"
+                + "})();";
+        try {
+            view.evaluateJavascript(js, null);
+        } catch (Exception ignored) {
+            // ignore evaluation errors
+        }
     }
 
     private FrameLayout ensureOverlayContainer() {
@@ -689,6 +1276,7 @@ public class BeliverBrowserPlugin extends Plugin {
             settings.setAllowFileAccessFromFileURLs(false);
             settings.setAllowUniversalAccessFromFileURLs(false);
         }
+        settings.setCacheMode(WebSettings.LOAD_DEFAULT);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
             settings.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
         }
@@ -725,19 +1313,27 @@ public class BeliverBrowserPlugin extends Plugin {
         webView.setWebViewClient(new WebViewClient() {
             @Override
             public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
-                if (adBlockEnabled && request != null && !request.isForMainFrame()) {
+                if (request != null && !request.isForMainFrame()) {
                     Uri uri = request.getUrl();
+                    String reqUrlStr = uri != null ? uri.toString() : "";
                     String host = uri != null ? uri.getHost() : null;
-                    if (isAdOrTrackerHost(host)) {
-                        session.blockedCount += 1;
-                        return new WebResourceResponse(
-                                "text/plain",
-                                "utf-8",
-                                204,
-                                "Blocked",
-                                null,
-                                new ByteArrayInputStream(new byte[0])
-                        );
+                    String pageUrl = session.currentUrl;
+                    // Never break YouTube Website playback, BotGuard, stats, or stream handshakes (#20)
+                    if (!isProtectedYoutubePlaybackRequest(reqUrlStr, host, pageUrl)) {
+                        boolean blockByShield = isBlockedByShieldRules(host, pageUrl);
+                        boolean blockByDns = isBlockedByPrivateDns(host);
+                        if (blockByShield || blockByDns) {
+                            session.blockedCount.incrementAndGet();
+                            Map<String, String> headers = Collections.singletonMap("Access-Control-Allow-Origin", "*");
+                            return new WebResourceResponse(
+                                    "text/plain",
+                                    "utf-8",
+                                    204,
+                                    "Blocked",
+                                    headers,
+                                    new ByteArrayInputStream(new byte[0])
+                            );
+                        }
                     }
                 }
                 return super.shouldInterceptRequest(view, request);
@@ -785,7 +1381,7 @@ public class BeliverBrowserPlugin extends Plugin {
             @Override
             public void onPageStarted(WebView view, String url, Bitmap favicon) {
                 super.onPageStarted(view, url, favicon);
-                session.blockedCount = 0;
+                session.blockedCount.set(0);
                 if (isSafeHttpUrl(url)) {
                     session.currentUrl = url;
                     applyOptimalUserAgentForUrl(
@@ -817,7 +1413,45 @@ public class BeliverBrowserPlugin extends Plugin {
                         // Ignore cookie flush errors
                     }
                 }
+                injectShieldCosmeticHiding(view, session.currentUrl);
+                injectYoutubeWebsiteEnhancements(view, session.currentUrl);
                 emitBrowserState(session, false, 100, null);
+            }
+
+            @Override
+            public void doUpdateVisitedHistory(WebView view, String url, boolean isReload) {
+                super.doUpdateVisitedHistory(view, url, isReload);
+                if (isSafeHttpUrl(url)) {
+                    session.currentUrl = url;
+                    injectYoutubeWebsiteEnhancements(view, url);
+                }
+            }
+
+            @Override
+            public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
+                // Gracefully recover WebView renderer crash instead of terminating app or leaving broken video (#20)
+                String recoverUrl = session.currentUrl;
+                Activity act = getActivity();
+                if (act != null) {
+                    act.runOnUiThread(() -> {
+                        destroySession(session.tabId);
+                        if (isSafeHttpUrl(recoverUrl)) {
+                            BrowserSession fresh = getOrCreateSession(session.tabId);
+                            if (fresh != null) {
+                                fresh.currentUrl = recoverUrl;
+                                loadUrlWithOAuthHeaders(
+                                        fresh.webView,
+                                        recoverUrl,
+                                        fresh.desktopMode,
+                                        fresh.defaultUserAgent,
+                                        fresh.engineChromeVersion,
+                                        fresh.authCompatProfile
+                                );
+                            }
+                        }
+                    });
+                }
+                return true;
             }
 
             @Override
@@ -854,6 +1488,30 @@ public class BeliverBrowserPlugin extends Plugin {
             public void onProgressChanged(WebView view, int newProgress) {
                 super.onProgressChanged(view, newProgress);
                 emitBrowserState(session, newProgress < 100, newProgress, null);
+            }
+
+            @Override
+            public void onPermissionRequest(PermissionRequest request) {
+                if (request == null) return;
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                    Uri origin = request.getOrigin();
+                    boolean isHttps = origin != null && "https".equalsIgnoreCase(origin.getScheme());
+                    String[] resources = request.getResources();
+                    List<String> grantable = new ArrayList<>();
+                    if (isHttps && resources != null) {
+                        for (String res : resources) {
+                            // Grant EME/Widevine Protected Media ID for HTTPS video sites like YouTube (#20)
+                            if (PermissionRequest.RESOURCE_PROTECTED_MEDIA_ID.equals(res)) {
+                                grantable.add(res);
+                            }
+                        }
+                    }
+                    if (!grantable.isEmpty()) {
+                        request.grant(grantable.toArray(new String[0]));
+                        return;
+                    }
+                    request.deny();
+                }
             }
 
             @Override
@@ -897,6 +1555,15 @@ public class BeliverBrowserPlugin extends Plugin {
             public boolean onCreateWindow(WebView view, boolean isDialog, boolean isUserGesture, Message resultMsg) {
                 WebView.HitTestResult hit = view.getHitTestResult();
                 String extra = hit != null ? hit.getExtra() : null;
+                if (!isDialog && adBlockEnabled && shieldPopupsEnabled && isSafeHttpUrl(extra)) {
+                    String extraHost = extractCleanHost(extra);
+                    String pageHost = extractCleanHost(session.currentUrl);
+                    boolean pageAllowed = !pageHost.isEmpty() && hostMatchesSet(pageHost, shieldAllowlistedHosts);
+                    if (!pageAllowed && (isAdOrTrackerHost(extraHost) || hostMatchesSet(extraHost, shieldCustomBlockedHosts))) {
+                        session.blockedCount.incrementAndGet();
+                        return false;
+                    }
+                }
                 // Standard target="_blank" link -> emit to BELIVER to open in a real new inner browser tab
                 if (!isDialog && isSafeHttpUrl(extra)) {
                     JSObject ev = new JSObject();
@@ -1115,20 +1782,26 @@ public class BeliverBrowserPlugin extends Plugin {
         session.visible = false;
         if (session.container.getVisibility() != View.GONE) {
             session.container.setVisibility(View.GONE);
+            boolean isYtSession = isYoutubeWebsiteUrl(session.currentUrl);
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 try {
-                    // Android Cached Apps Freezer / Samsung Sleeping Apps equivalent for Chromium renderers
-                    session.webView.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_WAIVED, true);
+                    // Keep YouTube media tabs from losing renderer buffers on brief occlusion (#20)
+                    session.webView.setRendererPriorityPolicy(
+                            isYtSession ? WebView.RENDERER_PRIORITY_BOUND : WebView.RENDERER_PRIORITY_WAIVED,
+                            !isYtSession
+                    );
                 } catch (Exception ignored) {
                     // Ignore OEM WebView quirks
                 }
             }
             session.webView.onPause();
-            try {
-                // Shed RAM bitmap cache immediately while preserving disk cache, cookies & DOM state
-                session.webView.clearCache(false);
-            } catch (Exception ignored) {
-                // Ignore
+            if (!isYtSession) {
+                try {
+                    // Shed RAM bitmap cache for non-YouTube hidden tabs while preserving YouTube MSE media buffers (#20)
+                    session.webView.clearCache(false);
+                } catch (Exception ignored) {
+                    // Ignore
+                }
             }
         }
     }
@@ -1172,7 +1845,7 @@ public class BeliverBrowserPlugin extends Plugin {
     private void clearHiddenRamCaches() {
         for (BrowserSession s : sessions.values()) {
             try {
-                if (!s.visible) {
+                if (!s.visible && !isYoutubeWebsiteUrl(s.currentUrl)) {
                     s.webView.clearCache(false);
                 }
             } catch (Exception ignored) {
@@ -1204,7 +1877,9 @@ public class BeliverBrowserPlugin extends Plugin {
         if (clearRamCaches) {
             for (BrowserSession s : sessions.values()) {
                 try {
-                    s.webView.clearCache(false);
+                    if (!isYoutubeWebsiteUrl(s.currentUrl)) {
+                        s.webView.clearCache(false);
+                    }
                 } catch (Exception ignored) {
                     // Ignore cache trim errors
                 }
@@ -1277,7 +1952,8 @@ public class BeliverBrowserPlugin extends Plugin {
         data.put("isSecure", session.currentUrl != null && session.currentUrl.startsWith("https://"));
         data.put("desktopMode", session.desktopMode);
         data.put("adBlockEnabled", adBlockEnabled);
-        data.put("blockedCount", session.blockedCount);
+        data.put("privateDnsProvider", privateDnsProvider);
+        data.put("blockedCount", session.blockedCount.get());
         if (errorMessage != null) {
             data.put("error", errorMessage);
         }
@@ -1437,6 +2113,9 @@ public class BeliverBrowserPlugin extends Plugin {
         }
         boolean becameVisible = !session.visible;
         session.visible = true;
+        if (container.getVisibility() != View.VISIBLE) {
+            container.setVisibility(View.VISIBLE);
+        }
         if (session.container.getVisibility() != View.VISIBLE) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 try {
@@ -1684,6 +2363,124 @@ public class BeliverBrowserPlugin extends Plugin {
     }
 
     @PluginMethod
+    public void setShieldConfig(PluginCall call) {
+        this.adBlockEnabled = call.getBoolean("enabled", true);
+        String mode = call.getString("mode", "standard");
+        this.shieldMode = mode != null && !mode.trim().isEmpty() ? mode.trim().toLowerCase(Locale.US) : "standard";
+
+        JSObject cats = call.getObject("categories");
+        if (cats != null) {
+            this.shieldAdsEnabled = cats.optBoolean("ads", true);
+            this.shieldTrackersEnabled = cats.optBoolean("trackers", false);
+            this.shieldPopupsEnabled = cats.optBoolean("popups", true);
+            this.shieldCookieBannersEnabled = cats.optBoolean("cookieBanners", false);
+            this.shieldDistractionsEnabled = cats.optBoolean("distractions", false);
+        }
+
+        this.shieldAllowlistedHosts.clear();
+        JSArray allowArr = call.getArray("allowlistedHosts");
+        if (allowArr != null) {
+            for (int i = 0; i < allowArr.length(); i++) {
+                String h = allowArr.optString(i, "");
+                if (h != null && !h.trim().isEmpty()) {
+                    this.shieldAllowlistedHosts.add(h.trim().toLowerCase(Locale.US));
+                }
+            }
+        }
+
+        this.shieldCustomBlockedHosts.clear();
+        JSArray blockArr = call.getArray("customBlockedHosts");
+        if (blockArr != null) {
+            for (int i = 0; i < blockArr.length(); i++) {
+                String h = blockArr.optString(i, "");
+                if (h != null && !h.trim().isEmpty()) {
+                    this.shieldCustomBlockedHosts.add(h.trim().toLowerCase(Locale.US));
+                }
+            }
+        }
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void setPrivateDnsConfig(PluginCall call) {
+        String provider = call.getString("provider", "off");
+        String dohUrl = call.getString("dohUrl", "");
+        String hostname = call.getString("hostname", "");
+        if (provider == null || provider.trim().isEmpty()) {
+            provider = "off";
+        }
+        this.privateDnsProvider = provider.trim().toLowerCase(Locale.US);
+        this.privateDnsDohUrl = dohUrl != null ? dohUrl.trim() : "";
+        this.privateDnsHostname = hostname != null ? hostname.trim() : "";
+        this.dnsBlockCache.clear();
+
+        Context ctx = getContext();
+        if (ctx != null) {
+            try {
+                ctx.getSharedPreferences(PREFS_BROWSER_DNS, Context.MODE_PRIVATE)
+                        .edit()
+                        .putString("provider", this.privateDnsProvider)
+                        .putString("dohUrl", this.privateDnsDohUrl)
+                        .putString("hostname", this.privateDnsHostname)
+                        .apply();
+            } catch (Exception ignored) {
+                // ignore storage write errors
+            }
+        }
+
+        JSObject ret = new JSObject();
+        ret.put("provider", this.privateDnsProvider);
+        ret.put("dohUrl", this.privateDnsDohUrl);
+        ret.put("hostname", this.privateDnsHostname);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void testPrivateDnsConnection(PluginCall call) {
+        final String providerRaw = call.getString("provider", "off");
+        final String provider = providerRaw != null ? providerRaw.trim().toLowerCase(Locale.US) : "off";
+        final String customUrl = call.getString("dohUrl", "");
+        final String hostnameArg = call.getString("hostname", "");
+        final String targetUrl;
+        if ("adguard".equals(provider)) targetUrl = DOH_URL_ADGUARD;
+        else if ("cloudflare".equals(provider)) targetUrl = DOH_URL_CLOUDFLARE;
+        else if ("quad9".equals(provider)) targetUrl = DOH_URL_QUAD9;
+        else targetUrl = customUrl != null ? customUrl.trim() : "";
+
+        if (!isPublicHttpsDohUrl(targetUrl)) {
+            JSObject err = new JSObject();
+            err.put("ok", false);
+            err.put("provider", provider);
+            err.put("latencyMs", 0);
+            err.put("error", "Select an active HTTPS Private DNS resolver to test.");
+            call.resolve(err);
+            return;
+        }
+
+        dohExecutor.execute(() -> {
+            DohProbeOutcome main = queryDohEndpoint(targetUrl, "example.com", 4500);
+            JSObject out = new JSObject();
+            out.put("provider", provider);
+            out.put("hostname", !hostnameArg.isEmpty() ? hostnameArg : extractCleanHost(targetUrl));
+            out.put("dohUrl", targetUrl);
+            out.put("latencyMs", main.latencyMs);
+            if (!main.ok || main.rcode != 0) {
+                out.put("ok", false);
+                out.put("error", main.error != null
+                        ? main.error
+                        : ("DoH resolver returned DNS error (RCODE " + main.rcode + ")"));
+                call.resolve(out);
+                return;
+            }
+            DohProbeOutcome adCheck = queryDohEndpoint(targetUrl, "doubleclick.net", 3500);
+            out.put("ok", true);
+            out.put("resolvedIp", !main.firstIp.isEmpty() ? main.firstIp : "Resolved");
+            out.put("adTestBlocked", adCheck.ok && adCheck.blocked);
+            call.resolve(out);
+        });
+    }
+
+    @PluginMethod
     public void extractPageContent(PluginCall call) {
         final String tabId = call.getString("tabId", "");
         getActivity().runOnUiThread(() -> {
@@ -1865,8 +2662,13 @@ public class BeliverBrowserPlugin extends Plugin {
     @PluginMethod
     public void hideAll(PluginCall call) {
         getActivity().runOnUiThread(() -> {
+            hideCustomVideoView();
+            dismissPopupWebView();
             for (BrowserSession session : sessions.values()) {
                 hideSessionView(session);
+            }
+            if (overlayContainer != null) {
+                overlayContainer.setVisibility(View.GONE);
             }
             call.resolve();
         });
@@ -2080,11 +2882,20 @@ public class BeliverBrowserPlugin extends Plugin {
         Activity activity = getActivity();
         if (activity != null) {
             activity.runOnUiThread(() -> {
+                boolean anyVisible = false;
                 for (BrowserSession session : sessions.values()) {
-                    if (session.visible && session.container.getVisibility() == View.VISIBLE) {
+                    if (session.visible) {
+                        anyVisible = true;
+                        if (session.container.getVisibility() != View.VISIBLE) {
+                            session.container.setVisibility(View.VISIBLE);
+                        }
                         session.webView.onResume();
                     }
                 }
+                if (overlayContainer != null && anyVisible && overlayContainer.getVisibility() != View.VISIBLE) {
+                    overlayContainer.setVisibility(View.VISIBLE);
+                }
+                notifyListeners("browserResumed", new JSObject());
             });
         }
     }
@@ -2124,6 +2935,11 @@ public class BeliverBrowserPlugin extends Plugin {
                 }
                 overlayContainer = null;
             });
+        }
+        try {
+            dohExecutor.shutdownNow();
+        } catch (Exception ignored) {
+            // ignore executor shutdown errors
         }
         super.handleOnDestroy();
     }

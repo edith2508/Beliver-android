@@ -6,10 +6,11 @@ import android.appwidget.AppWidgetProvider;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
-import android.content.SharedPreferences;
 import android.net.Uri;
 import android.os.Build;
 import android.widget.RemoteViews;
+
+import java.util.Locale;
 
 public class BeliverCountdownWidgetProvider extends AppWidgetProvider {
     @Override
@@ -32,25 +33,18 @@ public class BeliverCountdownWidgetProvider extends AppWidgetProvider {
     }
 
     private static void updateSingleWidget(Context context, AppWidgetManager manager, int appWidgetId) {
-        SharedPreferences prefs = context.getSharedPreferences(BeliverWidgetProvider.PREFS_NAME, Context.MODE_PRIVATE);
-        String examTitle = prefs.getString("examTitle", "BELIVER Study Brief");
-        int countdownDays = prefs.getInt("countdownDays", -1);
-        int completionPct = prefs.getInt("completionPct", 0);
-        float requiredDailyPace = prefs.getFloat("requiredDailyPace", 0f);
+        BeliverWidgetDataHelper.LiveWidgetState live = BeliverWidgetDataHelper.computeLiveState(context);
 
         RemoteViews views = new RemoteViews(context.getPackageName(), R.layout.widget_beliver_countdown);
         views.setTextViewText(
                 R.id.widget_cd_days,
-                countdownDays >= 0 ? (countdownDays + "d") : "Ready"
+                live.countdownDays >= 0 ? (live.countdownDays + "d") : "—"
         );
-        views.setTextViewText(
-                R.id.widget_cd_exam,
-                examTitle != null && !examTitle.isEmpty() ? examTitle : "Set Exam Target"
-        );
-        views.setTextViewText(
-                R.id.widget_cd_meta,
-                completionPct + "% done · " + String.format(java.util.Locale.US, "%.1fh/d pace", Math.max(0f, requiredDailyPace))
-        );
+        views.setTextViewText(R.id.widget_cd_exam, live.examTitle);
+        String meta = live.requiredDailyPace > 0f
+                ? (live.completionPct + "% done · " + String.format(Locale.US, "%.1fh/d pace", live.requiredDailyPace))
+                : (live.completionPct + "% done · " + live.completedTopicsCount + "/" + live.totalTopicsCount);
+        views.setTextViewText(R.id.widget_cd_meta, meta);
 
         Intent launchIntent = new Intent(context, MainActivity.class);
         launchIntent.setAction(Intent.ACTION_VIEW);

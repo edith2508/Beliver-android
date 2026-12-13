@@ -771,7 +771,6 @@ export function PersistentYouTubeLayer() {
   const {
     activeSection,
     canvasWorkspace,
-    aiDrawerOpen,
     settingsModalOpen,
     backupModalOpen,
     geminiVaultOpen,
@@ -781,8 +780,8 @@ export function PersistentYouTubeLayer() {
     canvasOverlayOpen,
   } = useStudy();
 
+  // Item #18: Keep live YouTube video visible behind the translucent blurred AI Assist backdrop
   const modalOccluded =
-    aiDrawerOpen ||
     settingsModalOpen ||
     backupModalOpen ||
     geminiVaultOpen ||

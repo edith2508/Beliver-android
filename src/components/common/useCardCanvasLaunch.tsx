@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { AppWindow, Columns2, Maximize2, X } from 'lucide-react';
 import { useStudy } from '../../context/StudyContext';
+import { setNativeWebViewOverlayLock } from '../canvas/webDriveSessionRegistry';
 import type { CanvasTabKind } from '../../types/study';
 
 export interface CardLaunchPayload {
@@ -214,6 +215,7 @@ export function CardLaunchMenuHost() {
   }, []);
 
   useEffect(() => {
+    setNativeWebViewOverlayLock('card-launch-menu', Boolean(request));
     if (!request) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') setRequest(null);
@@ -226,6 +228,12 @@ export function CardLaunchMenuHost() {
       window.removeEventListener('scroll', onScroll, true);
     };
   }, [request]);
+
+  useEffect(() => {
+    return () => {
+      setNativeWebViewOverlayLock('card-launch-menu', false);
+    };
+  }, []);
 
   if (!request) return null;
 

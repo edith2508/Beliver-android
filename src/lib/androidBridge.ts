@@ -10,10 +10,12 @@ import { StatusBar, Style } from '@capacitor/status-bar';
 import { THEME_CATALOG } from './themeCatalog';
 import type { ThemeCatalogId, WorkspaceSection } from '../types/study';
 
-import type {
-  ActionableStudyNotificationPlan,
-  RevisionReminderConfig,
+import {
+  buildUpcomingCustomReminderEvents,
+  type ActionableStudyNotificationPlan,
+  type RevisionReminderConfig,
 } from './androidPowerEngine';
+import type { AndroidWidgetChecklistAction } from './widgetSuiteEngine';
 
 export interface NativeSharedContentEvent {
   text?: string;
@@ -25,15 +27,23 @@ export interface StudyWidgetPayload {
   examName: string;
   examTitle?: string;
   examDateISO?: string;
+  updatedDateISO?: string;
+  lastStudiedDateISO?: string;
   countdownLabel: string;
   countdownDays?: number;
   completionPct?: number;
   requiredDailyPace?: number;
   dueRevisions: number;
   dueTopics: number;
+  freshTodayCount?: number;
+  revisionsTodayCount?: number;
+  overdueCount?: number;
+  totalTopicsCount?: number;
+  completedTopicsCount?: number;
   flashcardsDue?: number;
   streakDays: number;
   focusMinutes: number;
+  checklistItemsJson?: string;
   checklistLinesJson?: string;
   revisionQueueLinesJson?: string;
   pinnedStickyText?: string;
@@ -45,6 +55,7 @@ export interface StudyWidgetPayload {
   morningMin?: number;
   eveningHour?: number;
   eveningMin?: number;
+  customRemindersJson?: string;
 }
 
 export type AndroidHomeWidgetKey =
@@ -67,6 +78,12 @@ interface BeliverNativePluginInterface {
   setSystemBarsTheme(options: { backgroundColor: string; isDarkTheme: boolean }): Promise<void>;
   consumePendingShare(): Promise<{ hasShare: boolean; text?: string; subject?: string; mimeType?: string }>;
   consumePendingDeepLink(): Promise<{ hasDeepLink: boolean; url?: string }>;
+  consumePendingWidgetChecklistActions(): Promise<{ actionsJson?: string }>;
+  acknowledgeWidgetChecklistAction(options: { actionId: string }): Promise<{ acknowledged: boolean }>;
+  syncCustomReminders(options: {
+    remindersEnabled: boolean;
+    customRemindersJson: string;
+  }): Promise<{ synced: boolean }>;
   updateWidgetData(options: StudyWidgetPayload): Promise<{ updated: boolean }>;
   requestPinAppWidget(options: {
     widgetKey: AndroidHomeWidgetKey;
@@ -85,6 +102,16 @@ interface BeliverNativePluginInterface {
     title?: string;
     description?: string;
   }): Promise<{ authenticated: boolean; reason?: string }>;
+  captureScreenRegion(options: {
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+    viewportWidth: number;
+    viewportHeight: number;
+    maxWidth?: number;
+    quality?: number;
+  }): Promise<{ ok: boolean; dataUrl?: string; source?: string; width?: number; height?: number }>;
   addListener(
     eventName: 'ttsState',
     listenerFunc: (event: { state: 'start' | 'done' | 'error'; utteranceId?: string }) => void
@@ -96,6 +123,10 @@ interface BeliverNativePluginInterface {
   addListener(
     eventName: 'shortcutDeepLink',
     listenerFunc: (event: { url: string }) => void
+  ): Promise<PluginListenerHandle>;
+  addListener(
+    eventName: 'widgetChecklistAction',
+    listenerFunc: (event: { actionJson: string }) => void
   ): Promise<PluginListenerHandle>;
 }
 
@@ -636,6 +667,86 @@ export function updateAndroidStudyWidget(payload: StudyWidgetPayload): void {
   }).catch(() => {});
 }
 
+function parseWidgetChecklistAction(raw: unknown): AndroidWidgetChecklistAction | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  const itemId = typeof obj.itemId === 'string' ? obj.itemId : '';
+  const kind = typeof obj.kind === 'string' ? obj.kind : '';
+  if (!itemId || !kind) return null;
+  if (
+    kind !== 'fresh_topic' &&
+    kind !== 'today_revision' &&
+    kind !== 'overdue_topic' &&
+    kind !== 'overdue_revision' &&
+    kind !== 'custom'
+  ) {
+    return null;
+  }
+  return {
+    actionId: typeof obj.actionId === 'string' && obj.actionId ? obj.actionId : `${itemId}:${Date.now()}`,
+    itemId,
+    kind,
+    topicId: typeof obj.topicId === 'string' && obj.topicId ? obj.topicId : undefined,
+    customId: typeof obj.customId === 'string' && obj.customId ? obj.customId : undefined,
+    targetDone: Boolean(obj.targetDone),
+    timestamp: typeof obj.timestamp === 'number' ? obj.timestamp : Date.now(),
+  };
+}
+
+export async function consumePendingWidgetChecklistActions(): Promise<AndroidWidgetChecklistAction[]> {
+  if (!isNativeAndroid()) return [];
+  try {
+    const res = await BeliverNative.consumePendingWidgetChecklistActions();
+    if (!res?.actionsJson) return [];
+    const parsed = JSON.parse(res.actionsJson);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .map((entry) => parseWidgetChecklistAction(entry))
+      .filter((entry): entry is AndroidWidgetChecklistAction => entry !== null);
+  } catch {
+    return [];
+  }
+}
+
+export function acknowledgeAndroidWidgetAction(actionId: string): void {
+  if (!isNativeAndroid() || !actionId) return;
+  void BeliverNative.acknowledgeWidgetChecklistAction({ actionId }).catch(() => {});
+}
+
+export function subscribeWidgetChecklistAction(
+  listener: (action: AndroidWidgetChecklistAction) => void
+): () => void {
+  if (!isNativeAndroid()) return () => {};
+  let handle: PluginListenerHandle | null = null;
+  let disposed = false;
+
+  void BeliverNative.addListener('widgetChecklistAction', (ev) => {
+    if (!ev?.actionJson) return;
+    try {
+      const parsed = parseWidgetChecklistAction(JSON.parse(ev.actionJson));
+      if (parsed) listener(parsed);
+    } catch {
+      // ignore malformed payload
+    }
+  })
+    .then((h) => {
+      if (disposed) {
+        void h.remove();
+      } else {
+        handle = h;
+      }
+    })
+    .catch(() => {});
+
+  return () => {
+    disposed = true;
+    if (handle) {
+      void handle.remove();
+      handle = null;
+    }
+  };
+}
+
 export async function pinAndroidHomeWidget(
   widgetKey: AndroidHomeWidgetKey
 ): Promise<{ requested: boolean; supported: boolean }> {
@@ -668,6 +779,33 @@ export async function authenticateAndroidDeviceLock(
     return await BeliverNative.authenticateDeviceLock({ title, description });
   } catch {
     return { authenticated: false, reason: 'native_error' };
+  }
+}
+
+/**
+ * Captures the actual live hardware-composited pixels inside an on-screen rect on Android
+ * (used by BELIVER's Built-in App YouTube Player to capture real live playing video frames).
+ */
+export async function captureNativeScreenRegion(options: {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  viewportWidth: number;
+  viewportHeight: number;
+  maxWidth?: number;
+  quality?: number;
+}): Promise<string | null> {
+  if (!isNativeAndroid()) return null;
+  if (options.width < 16 || options.height < 16) return null;
+  try {
+    const res = await BeliverNative.captureScreenRegion(options);
+    if (res?.ok && typeof res.dataUrl === 'string' && res.dataUrl.startsWith('data:image/')) {
+      return res.dataUrl;
+    }
+    return null;
+  } catch {
+    return null;
   }
 }
 
@@ -786,20 +924,34 @@ export async function scheduleDailyRevisionReminders(
     | ActionableStudyNotificationPlan
     | { dueRevisions: number; dueTopics: number; examName: string }
 ): Promise<{ scheduledCount: number; permissionDenied?: boolean }> {
+  const dailyCount = cfg.enabled
+    ? (cfg.morningEnabled ? 1 : 0) + (cfg.eveningEnabled ? 1 : 0)
+    : 0;
+  const enabledCustomCount = cfg.enabled
+    ? (cfg.customReminders || []).filter((r) => r.enabled).length
+    : 0;
+
   if (!isNativeAndroid()) {
-    const count = cfg.enabled
-      ? (cfg.morningEnabled ? 1 : 0) + (cfg.eveningEnabled ? 1 : 0)
-      : 0;
-    return { scheduledCount: count };
+    return { scheduledCount: dailyCount + enabledCustomCount };
   }
   try {
-    // Cancel any legacy static Capacitor repeating reminders so the dynamic native
-    // BeliverDailyBriefReceiver owns daily firing without duplicate notifications.
-    await LocalNotifications.cancel({
-      notifications: [{ id: MORNING_REMINDER_ID }, { id: EVENING_REMINDER_ID }],
-    }).catch(() => {});
+    // Cancel any legacy static daily reminders + previously queued LocalNotifications slots (7300..7347)
+    // so they never double-fire alongside native AlarmManager (BeliverDailyBriefReceiver).
+    const cancelIds = [
+      { id: MORNING_REMINDER_ID },
+      { id: EVENING_REMINDER_ID },
+      ...Array.from({ length: 48 }, (_, i) => ({ id: 7300 + i })),
+    ];
+    await LocalNotifications.cancel({ notifications: cancelIds }).catch(() => {});
 
-    if (!cfg.enabled || (!cfg.morningEnabled && !cfg.eveningEnabled)) {
+    const customRemindersJson = JSON.stringify(cfg.customReminders || []);
+
+    if (!cfg.enabled || (dailyCount === 0 && enabledCustomCount === 0)) {
+      // Still push disabled state to native AlarmManager so existing alarms are cleanly cancelled
+      await BeliverNative.syncCustomReminders({
+        remindersEnabled: false,
+        customRemindersJson,
+      }).catch(() => {});
       return { scheduledCount: 0 };
     }
 
@@ -812,10 +964,50 @@ export async function scheduleDailyRevisionReminders(
     }
 
     await ensureStudyBriefNotificationChannel();
-    const count = (cfg.morningEnabled ? 1 : 0) + (cfg.eveningEnabled ? 1 : 0);
-    return { scheduledCount: count };
+
+    // Primary path: native self-rescheduling AlarmManager engine (indefinite recurrence,
+    // reboot/timezone survival, and Snooze 15m / Mark Done notification buttons).
+    let syncedNative = false;
+    try {
+      const nativeRes = await BeliverNative.syncCustomReminders({
+        remindersEnabled: cfg.enabled,
+        customRemindersJson,
+      });
+      syncedNative = Boolean(nativeRes?.synced);
+    } catch {
+      syncedNative = false;
+    }
+
+    // Fallback ONLY if running on an older native binary without syncCustomReminders
+    if (!syncedNative && enabledCustomCount > 0) {
+      const customEvents = buildUpcomingCustomReminderEvents(cfg, new Date(), 30, 48);
+      if (customEvents.length > 0) {
+        await LocalNotifications.schedule({
+          notifications: customEvents.map((ev) => ({
+            id: ev.notificationId,
+            title: ev.title,
+            body: ev.body,
+            channelId: STUDY_BRIEF_CHANNEL_ID,
+            extra: {
+              route:
+                ev.category === 'revision'
+                  ? 'beliver://syllabus'
+                  : ev.category === 'exam'
+                    ? 'beliver://practice'
+                    : 'beliver://brief',
+              reminderId: ev.reminderId,
+            },
+            schedule: { at: ev.at, allowWhileIdle: true },
+            smallIcon: 'ic_stat_beliver',
+            iconColor: '#4f46e5',
+          })),
+        });
+      }
+    }
+
+    return { scheduledCount: dailyCount + enabledCustomCount };
   } catch {
-    return { scheduledCount: 0 };
+    return { scheduledCount: dailyCount };
   }
 }
 

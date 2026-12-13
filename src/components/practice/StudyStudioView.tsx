@@ -27,6 +27,7 @@ import {
   Youtube,
 } from 'lucide-react';
 import { useStudy } from '../../context/StudyContext';
+import { NumericDraftInput } from '../common/NumericDraftInput';
 import {
   generateFlashcardsViaApi,
   generateMcqsViaApi,
@@ -1017,20 +1018,15 @@ export function StudyStudioView() {
                             <option value="custom">{itemCount} (Custom)</option>
                           )}
                         </select>
-                        <input
-                          type="number"
+                        <NumericDraftInput
                           aria-label="Custom item count"
                           data-testid="studio-item-custom-input"
                           min={5}
                           max={activeToolSpec.maxCount}
+                          fallback={activeToolSpec.defaultCount}
                           value={itemCount}
-                          onChange={(e) => {
-                            const val = Number(e.target.value);
-                            if (Number.isFinite(val)) {
-                              setItemCount(Math.max(5, Math.min(activeToolSpec.maxCount, Math.round(val))));
-                            }
-                          }}
-                          className="w-16 px-2 py-2 rounded-lg border border-[var(--theme-border)] bg-[var(--theme-bg-surface)] text-xs font-mono font-semibold text-center tabular-nums"
+                          onValueChange={(next) => setItemCount(next)}
+                          className="w-16 px-2 py-2 rounded-lg border border-[var(--theme-border)] bg-[var(--theme-bg-surface)] text-xs font-mono font-semibold text-center"
                           title={`Enter exact count (5–${activeToolSpec.maxCount})`}
                         />
                       </div>

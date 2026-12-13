@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Archive,
@@ -17,6 +17,7 @@ import {
   X,
 } from 'lucide-react';
 import { useStudy } from '../../context/StudyContext';
+import { setNativeWebViewOverlayLock } from '../canvas/webDriveSessionRegistry';
 import {
   isNativeAndroid,
   saveOrShareFileNative,
@@ -33,6 +34,7 @@ import {
 } from '../../lib/androidPowerEngine';
 import { formatLocalDateISO } from '../../lib/scheduler';
 import {
+  captureCompanionStorage,
   computeCountsFromState,
   DEFAULT_MODULE_SELECTION,
   type BackupInspectionResult,
@@ -48,6 +50,7 @@ const MODULE_META: Array<{ key: BackupModuleKey; label: string }> = [
   { key: 'mcqs', label: 'MCQ & Case Banks' },
   { key: 'resources', label: 'Resource Library' },
   { key: 'preferences', label: 'Themes & Focus Setup' },
+  { key: 'companion', label: 'Widgets, Browser & Reminders' },
 ];
 
 export function BackupVaultModal() {
@@ -152,21 +155,41 @@ export function BackupVaultModal() {
     showToast(`Downloaded ${filename}`, 'success');
   };
 
+  useEffect(() => {
+    setNativeWebViewOverlayLock('backup-vault-modal', backupModalOpen);
+    if (!backupModalOpen) return;
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        setBackupModalOpen(false);
+      }
+    };
+    window.addEventListener('keydown', handleKey, true);
+    return () => {
+      setNativeWebViewOverlayLock('backup-vault-modal', false);
+      window.removeEventListener('keydown', handleKey, true);
+    };
+  }, [backupModalOpen, setBackupModalOpen]);
+
   const liveCounts = useMemo(
     () =>
-      computeCountsFromState({
-        subjects,
-        topics,
-        scheduleConfig,
-        resources,
-        notes,
-        a4Sheets,
-        flashcards,
-        mcqs,
-        canvasWorkspace,
-        preferences,
-      }),
+      computeCountsFromState(
+        {
+          subjects,
+          topics,
+          scheduleConfig,
+          resources,
+          notes,
+          a4Sheets,
+          flashcards,
+          mcqs,
+          canvasWorkspace,
+          preferences,
+        },
+        backupModalOpen ? captureCompanionStorage() : undefined
+      ),
     [
+      backupModalOpen,
       subjects,
       topics,
       scheduleConfig,
@@ -193,12 +216,12 @@ export function BackupVaultModal() {
       const dateTag = new Date().toISOString().slice(0, 10);
       const filename = encryptEnabled
         ? `beliver-encrypted-vault-${dateTag}.json`
-        : `beliver-archive-v2-${dateTag}.json`;
+        : `beliver-archive-v3-${dateTag}.json`;
       const handledNatively = await saveOrShareFileNative({
         filename,
         content: json,
         mimeType: 'application/json',
-        dialogTitle: encryptEnabled ? 'Save Encrypted BELIVER Vault' : 'Save BELIVER Backup Archive',
+        dialogTitle: encryptEnabled ? 'Save Encrypted BELIVER Vault' : 'Save BELIVER Backup Archive v3',
       });
       if (!handledNatively) {
         const blob = new Blob([json], { type: 'application/json' });
@@ -211,8 +234,8 @@ export function BackupVaultModal() {
       }
       showToast(
         encryptEnabled
-          ? 'AES-256 encrypted vault archive exported'
-          : 'Checksummed BELIVER v2 archive exported',
+          ? 'AES-256 encrypted v3 vault archive exported'
+          : 'Complete BELIVER v3 archive (SHA-256) exported',
         'success'
       );
       setExportPassphrase('');
@@ -269,6 +292,7 @@ export function BackupVaultModal() {
       await restoreBackupState(inspection.state, {
         mode: restoreMode,
         modules: moduleSelection,
+        companionStorage: inspection.companionStorage,
       });
       setInspection(null);
     } catch (err) {
@@ -283,9 +307,13 @@ export function BackupVaultModal() {
       role="dialog"
       aria-modal="true"
       aria-label="Backup and Restore Vault"
-      className="fixed inset-0 z-[80] bg-slate-950/75 flex items-center justify-center p-4 no-print"
+      data-testid="backup-vault-modal"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) setBackupModalOpen(false);
+      }}
+      className="fixed inset-0 z-[80] bg-slate-900/30 dark:bg-slate-950/45 backdrop-blur-[6px] flex items-center justify-center p-4 no-print"
     >
-      <div className="w-full max-w-2xl rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-2xl flex flex-col max-h-[90vh] overflow-hidden">
+      <div className="w-full max-w-2xl rounded-2xl bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border border-slate-200 dark:border-slate-700 shadow-2xl flex flex-col max-h-[90vh] overflow-hidden">
         {/* Header */}
         <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3 shrink-0">
           <div className="flex items-center gap-2.5">
@@ -297,7 +325,7 @@ export function BackupVaultModal() {
                 Snapshot &amp; Recovery Vault
               </h3>
               <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                Checksummed archives, AES-256 encryption, smart merge &amp; safety rollback
+                Complete v3 archives (SHA-256), AES-256 encryption, smart merge &amp; safety rollback
               </p>
             </div>
           </div>
@@ -313,28 +341,52 @@ export function BackupVaultModal() {
 
         {/* Body */}
         <div className="flex-1 overflow-y-auto p-5 space-y-5">
-          {/* Live IndexedDB Stats Strip */}
-          <div className="grid grid-cols-3 sm:grid-cols-6 gap-2">
-            {[
-              { label: 'Subjects', val: liveCounts.subjects },
-              { label: 'Topics', val: liveCounts.topics },
-              { label: 'Notes', val: liveCounts.notes },
-              { label: 'Cards', val: liveCounts.flashcardCards },
-              { label: 'MCQs', val: liveCounts.mcqQuestions },
-              { label: 'Resources', val: liveCounts.resources },
-            ].map((stat) => (
-              <div
-                key={stat.label}
-                className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-955 px-2.5 py-2 text-center"
-              >
-                <div className="text-sm font-extrabold font-mono text-indigo-600 dark:text-indigo-400 tabular-nums">
-                  {stat.val}
+          {/* Live Full-Workspace Stats Strip */}
+          <div className="space-y-2">
+            <div className="grid grid-cols-3 sm:grid-cols-6 gap-2">
+              {[
+                { label: 'Subjects', val: liveCounts.subjects },
+                { label: 'Topics', val: liveCounts.topics },
+                { label: 'Notes', val: liveCounts.notes },
+                { label: 'Cards', val: liveCounts.flashcardCards },
+                { label: 'MCQs', val: liveCounts.mcqQuestions },
+                { label: 'Resources', val: liveCounts.resources },
+              ].map((stat) => (
+                <div
+                  key={stat.label}
+                  className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/65 px-2.5 py-2 text-center"
+                >
+                  <div className="text-sm font-extrabold font-mono text-indigo-600 dark:text-indigo-400 tabular-nums">
+                    {stat.val}
+                  </div>
+                  <div className="text-[10px] font-semibold text-slate-500 dark:text-slate-400">
+                    {stat.label}
+                  </div>
                 </div>
-                <div className="text-[10px] font-semibold text-slate-500 dark:text-slate-400">
-                  {stat.label}
-                </div>
-              </div>
-            ))}
+              ))}
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5 text-[10px] text-slate-600 dark:text-slate-300">
+              <span className="px-2 py-0.5 rounded-md border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 font-mono">
+                {liveCounts.boards || 0} Desks
+              </span>
+              <span className="px-2 py-0.5 rounded-md border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 font-mono">
+                {liveCounts.quests || 0} Quests
+              </span>
+              <span className="px-2 py-0.5 rounded-md border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 font-mono">
+                {liveCounts.companion?.bookmarks || 0} Bookmarks
+              </span>
+              <span className="px-2 py-0.5 rounded-md border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 font-mono">
+                {(liveCounts.companion?.reminders || 0) + (liveCounts.companion?.stickyNotes || 0)} Reminders &amp; Stickies
+              </span>
+              <span className="px-2 py-0.5 rounded-md border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 font-mono">
+                {liveCounts.companion?.companionKeys || 0} Companion Keys
+              </span>
+              {(liveCounts.trashedItems || 0) > 0 && (
+                <span className="px-2 py-0.5 rounded-md border border-rose-200 dark:border-rose-900 bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 font-mono">
+                  {liveCounts.trashedItems} In Recycle Bin
+                </span>
+              )}
+            </div>
           </div>
 
           {/* 1-Click Undo Last Restore Banner */}
@@ -357,13 +409,13 @@ export function BackupVaultModal() {
           {/* Export & Inspect Row */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             {/* Export Panel */}
-            <div className="rounded-2xl border border-slate-200 dark:border-slate-800 p-4 space-y-3 bg-slate-50/60 dark:bg-slate-955/40">
+            <div className="rounded-2xl border border-slate-200 dark:border-slate-800 p-4 space-y-3 bg-slate-50/60 dark:bg-slate-950/45">
               <div className="flex items-center justify-between">
                 <span className="text-xs font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
                   <Archive className="w-3.5 h-3.5 text-indigo-500" /> Export Backup Archive
                 </span>
                 <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-indigo-100 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 font-bold">
-                  v2 SHA
+                  v3 SHA-256
                 </span>
               </div>
               <label className="flex items-center gap-2 text-xs font-medium text-slate-700 dark:text-slate-300 cursor-pointer">
@@ -381,7 +433,7 @@ export function BackupVaultModal() {
                   value={exportPassphrase}
                   onChange={(e) => setExportPassphrase(e.target.value)}
                   placeholder="Enter vault passphrase (min 4 chars)"
-                  className="w-full px-3 py-1.5 rounded-xl border text-xs"
+                  className="w-full px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 text-xs"
                 />
               )}
               <button
@@ -391,28 +443,28 @@ export function BackupVaultModal() {
                 className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold cursor-pointer disabled:opacity-50"
               >
                 <Download className="w-4 h-4" />
-                {encryptEnabled ? 'Export Encrypted Vault' : 'Export Archive v2 (.json)'}
+                {encryptEnabled ? 'Export Encrypted Vault v3' : 'Export Complete Archive v3 (.json)'}
               </button>
             </div>
 
             {/* Inspect & Restore Panel */}
-            <div className="rounded-2xl border border-slate-200 dark:border-slate-800 p-4 space-y-3 bg-slate-50/60 dark:bg-slate-955/40">
+            <div className="rounded-2xl border border-slate-200 dark:border-slate-800 p-4 space-y-3 bg-slate-50/60 dark:bg-slate-950/45">
               <div className="flex items-center justify-between">
                 <span className="text-xs font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
                   <Upload className="w-3.5 h-3.5 text-emerald-500" /> Inspect &amp; Restore File
                 </span>
                 <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 font-bold">
-                  v1/v2/HTML
+                  v1/v2/v3/HTML
                 </span>
               </div>
               <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
-                Supports BELIVER v2 archives, encrypted vaults, and legacy HTML backups. Preview counts before applying.
+                Supports BELIVER v3 &amp; v2 archives, encrypted vaults, and legacy HTML backups. Preview counts before applying.
               </p>
               <button
                 type="button"
                 disabled={busy}
                 onClick={() => fileInputRef.current?.click()}
-                className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 hover:border-indigo-400 text-xs font-bold cursor-pointer"
+                className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100 hover:border-indigo-400 text-xs font-bold cursor-pointer"
               >
                 <Upload className="w-4 h-4 text-indigo-500" /> Select Backup to Inspect
               </button>
@@ -470,7 +522,7 @@ export function BackupVaultModal() {
                     value={unlockPassphrase}
                     onChange={(e) => setUnlockPassphrase(e.target.value)}
                     placeholder="Enter vault passphrase to decrypt..."
-                    className="flex-1 px-3 py-1.5 rounded-xl border text-xs"
+                    className="flex-1 px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 text-xs"
                   />
                   <button
                     type="submit"
@@ -510,6 +562,29 @@ export function BackupVaultModal() {
                       </div>
                     </div>
 
+                    {(inspection.counts.companion || inspection.sha256) && (
+                      <div className="flex flex-wrap items-center gap-1.5 text-[10px] text-slate-600 dark:text-slate-300">
+                        {inspection.counts.companion && (
+                          <>
+                            <span className="px-2 py-0.5 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 font-mono">
+                              {inspection.counts.companion.companionKeys} Companion Keys
+                            </span>
+                            <span className="px-2 py-0.5 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 font-mono">
+                              {inspection.counts.companion.bookmarks} Bookmarks
+                            </span>
+                            <span className="px-2 py-0.5 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 font-mono">
+                              {inspection.counts.companion.reminders} Reminders
+                            </span>
+                          </>
+                        )}
+                        {inspection.sha256 && (
+                          <span className="px-2 py-0.5 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 font-mono">
+                            SHA-256: {inspection.sha256.slice(0, 12)}…
+                          </span>
+                        )}
+                      </div>
+                    )}
+
                     <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
                       <span className="text-[11px] font-bold text-slate-700 dark:text-slate-200">
                         Restore Strategy:
@@ -548,7 +623,7 @@ export function BackupVaultModal() {
                         >
                           <input
                             type="checkbox"
-                            checked={moduleSelection[m.key]}
+                            checked={moduleSelection[m.key] ?? true}
                             onChange={(e) =>
                               setModuleSelection((prev) => ({ ...prev, [m.key]: e.target.checked }))
                             }
@@ -678,7 +753,7 @@ export function BackupVaultModal() {
                   value={snapshotLabel}
                   onChange={(e) => setSnapshotLabel(e.target.value)}
                   placeholder="Checkpoint name..."
-                  className="px-2.5 py-1 rounded-lg border text-xs w-40"
+                  className="px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 text-xs w-40"
                 />
                 <button
                   type="submit"

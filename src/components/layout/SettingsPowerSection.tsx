@@ -1,70 +1,67 @@
-import React, { useState } from 'react';
-import { BellRing, Fingerprint, KeyRound, LayoutGrid, Lock, Pin, Send, ShieldCheck, Smartphone, StickyNote } from 'lucide-react';
+import React, { useMemo, useState } from 'react';
+import {
+  AlarmClock,
+  BellRing,
+  CalendarClock,
+  Clock,
+  Edit3,
+  Fingerprint,
+  KeyRound,
+  Lock,
+  Plus,
+  Repeat,
+  Send,
+  ShieldCheck,
+  Trash2,
+} from 'lucide-react';
 import {
   isNativeAndroid,
-  pinAndroidHomeWidget,
   scheduleDailyRevisionReminders,
   showRichNativeStudyBriefNotification,
-  type AndroidHomeWidgetKey,
 } from '../../lib/androidBridge';
 import {
+  clearCustomReminderSnoozePure,
+  computeNextReminderOccurrence,
+  formatNextReminderRunLabel,
+  formatReminderRecurrenceLabel,
   generatePinSalt,
   hashPinWithSalt,
   isValidPrivacyPin,
+  snoozeCustomReminderPure,
+  summarizeReminderEngineHealthPure,
   writePrivacyLockConfig,
   writeReminderConfig,
   type ActionableStudyNotificationPlan,
+  type CustomReminderCategory,
+  type CustomStudyReminder,
   type PrivacyLockConfig,
+  type ReminderRecurrence,
   type RevisionReminderConfig,
 } from '../../lib/androidPowerEngine';
-import {
-  createStickyNote,
-  readStickyNotes,
-  writeStickyNotes,
-} from '../../lib/widgetSuiteEngine';
+import { formatLocalDateISO } from '../../lib/scheduler';
 
-const ANDROID_HOME_WIDGETS: Array<{
-  key: AndroidHomeWidgetKey;
-  title: string;
-  size: string;
-  description: string;
-}> = [
-  {
-    key: 'brief',
-    title: 'BELIVER Study Brief',
-    size: '4×2',
-    description: 'Due revisions, planned chapters, exam countdown, streak & focus.',
-  },
-  {
-    key: 'countdown',
-    title: 'Exam Countdown',
-    size: '2×2',
-    description: 'Large days-left counter, syllabus % done & daily pace.',
-  },
-  {
-    key: 'checklist',
-    title: "Today's Checklist",
-    size: '4×2',
-    description: 'Live list of overdue/today revisions & study chapters.',
-  },
-  {
-    key: 'revisions',
-    title: 'Revision Queue',
-    size: '4×2',
-    description: 'Next spaced-revision cycles (R1/R2/R3) with tap to Syllabus.',
-  },
-  {
-    key: 'sticky',
-    title: 'Pinned Sticky Note',
-    size: '3×2',
-    description: 'Your pinned exam formula, section, or quick reminder.',
-  },
-  {
-    key: 'streak',
-    title: 'Streak & Focus',
-    size: '2×2',
-    description: 'Study streak days, today focus minutes & quick sprint launch.',
-  },
+const WEEKDAY_CHIPS: Array<{ day: number; label: string }> = [
+  { day: 1, label: 'Mon' },
+  { day: 2, label: 'Tue' },
+  { day: 3, label: 'Wed' },
+  { day: 4, label: 'Thu' },
+  { day: 5, label: 'Fri' },
+  { day: 6, label: 'Sat' },
+  { day: 0, label: 'Sun' },
+];
+
+const RECURRENCE_OPTIONS: Array<{ value: ReminderRecurrence; label: string; hint: string }> = [
+  { value: 'daily', label: 'Daily', hint: 'Every day' },
+  { value: 'weekdays', label: 'Weekdays', hint: 'Mon–Fri' },
+  { value: 'weekly', label: 'Weekly', hint: 'Pick days' },
+  { value: 'once', label: 'One-Time', hint: 'Single date' },
+];
+
+const CATEGORY_OPTIONS: Array<{ value: CustomReminderCategory; label: string }> = [
+  { value: 'study', label: 'Study' },
+  { value: 'revision', label: 'Revision' },
+  { value: 'exam', label: 'Exam Drill' },
+  { value: 'custom', label: 'Custom' },
 ];
 
 interface SettingsPowerSectionProps {
@@ -89,65 +86,169 @@ export function SettingsPowerSection({
   const [pinDraft, setPinDraft] = useState('');
   const [pinConfirm, setPinConfirm] = useState('');
   const [savingPin, setSavingPin] = useState(false);
-  const [stickyDraft, setStickyDraft] = useState(() => readStickyNotes()[0]?.text || '');
 
-  const handlePinWidgetToHome = async (widgetKey: AndroidHomeWidgetKey, title: string) => {
-    if (!isNativeAndroid()) {
-      showToast(
-        `On your Android phone/tablet: long-press the Home Screen → Widgets → BELIVER → place "${title}".`,
-        'info'
-      );
-      return;
-    }
-    const res = await pinAndroidHomeWidget(widgetKey);
-    if (res.requested) {
-      showToast(`Opened Android Home-Screen placement prompt for "${title}"`, 'success');
-    } else {
-      showToast(
-        `Long-press your Android Home Screen → Widgets → BELIVER → drag "${title}" onto your screen.`,
-        'info'
-      );
-    }
+  // Custom recurring reminder composer state
+  const [composerOpen, setComposerOpen] = useState(false);
+  const [editingReminderId, setEditingReminderId] = useState<string | null>(null);
+  const [remTitle, setRemTitle] = useState('');
+  const [remMessage, setRemMessage] = useState('');
+  const [remTime, setRemTime] = useState('09:00');
+  const [remRecurrence, setRemRecurrence] = useState<ReminderRecurrence>('daily');
+  const [remDate, setRemDate] = useState(() => formatLocalDateISO());
+  const [remDaysOfWeek, setRemDaysOfWeek] = useState<number[]>([1, 3, 5]);
+  const [remCategory, setRemCategory] = useState<CustomReminderCategory>('study');
+
+  const customReminders = reminderConfig.customReminders || [];
+
+  const previewNextRun = useMemo(() => {
+    const draft: CustomStudyReminder = {
+      id: 'preview',
+      title: remTitle || 'Reminder',
+      message: remMessage,
+      time: remTime,
+      recurrence: remRecurrence,
+      date: remRecurrence === 'once' ? remDate : undefined,
+      daysOfWeek: remRecurrence === 'weekly' ? remDaysOfWeek : undefined,
+      category: remCategory,
+      enabled: true,
+      createdAt: Date.now(),
+    };
+    return formatNextReminderRunLabel(computeNextReminderOccurrence(draft));
+  }, [remTitle, remMessage, remTime, remRecurrence, remDate, remDaysOfWeek, remCategory]);
+
+  const resetComposer = () => {
+    setComposerOpen(false);
+    setEditingReminderId(null);
+    setRemTitle('');
+    setRemMessage('');
+    setRemTime('09:00');
+    setRemRecurrence('daily');
+    setRemDate(formatLocalDateISO());
+    setRemDaysOfWeek([1, 3, 5]);
+    setRemCategory('study');
   };
 
-  const handleSaveHomeScreenSticky = () => {
-    const trimmed = stickyDraft.trim();
-    const existing = readStickyNotes();
-    if (!trimmed) {
-      writeStickyNotes([]);
-      window.dispatchEvent(new CustomEvent('beliver-widget-data-changed'));
-      showToast('Cleared Android home-screen sticky note', 'info');
-      return;
-    }
-    if (existing.length > 0) {
-      const updated = existing.map((n, idx) =>
-        idx === 0 ? { ...n, text: trimmed, pinned: true, updatedAt: Date.now() } : n
-      );
-      writeStickyNotes(updated);
-    } else {
-      const created = { ...createStickyNote(trimmed, 'amber'), pinned: true };
-      writeStickyNotes([created]);
-    }
-    window.dispatchEvent(new CustomEvent('beliver-widget-data-changed'));
-    showToast('Updated pinned Sticky Note for your Android home-screen widget', 'success');
+  const openEditComposer = (rem: CustomStudyReminder) => {
+    setEditingReminderId(rem.id);
+    setRemTitle(rem.title);
+    setRemMessage(rem.message);
+    setRemTime(rem.time);
+    setRemRecurrence(rem.recurrence);
+    setRemDate(rem.date || formatLocalDateISO());
+    setRemDaysOfWeek(rem.daysOfWeek && rem.daysOfWeek.length > 0 ? rem.daysOfWeek : [1, 3, 5]);
+    setRemCategory(rem.category);
+    setComposerOpen(true);
   };
 
-  const applyReminderChange = async (next: RevisionReminderConfig) => {
+  const applyReminderChange = async (next: RevisionReminderConfig, customToast?: string) => {
     onChangeReminderConfig(next);
     writeReminderConfig(next);
     const res = await scheduleDailyRevisionReminders(next, notificationPlan);
     if (res.permissionDenied) {
-      showToast('Allow Android notification permission to receive daily revision alerts.', 'error');
+      showToast('Allow Android notification permission to receive scheduled reminders.', 'error');
+    } else if (customToast) {
+      showToast(customToast, 'success');
     } else if (!next.enabled) {
-      showToast('Daily revision reminders paused', 'info');
+      showToast('Study reminders paused', 'info');
     } else {
       showToast(
         isNativeAndroid()
-          ? `Scheduled ${res.scheduledCount} actionable Android study brief alert${res.scheduledCount === 1 ? '' : 's'}`
-          : 'Daily actionable notification schedule saved (active on Android APK)',
+          ? `Scheduled ${res.scheduledCount} active study reminder${res.scheduledCount === 1 ? '' : 's'}`
+          : `Saved ${res.scheduledCount} active reminder schedule${res.scheduledCount === 1 ? '' : 's'}`,
         'success'
       );
     }
+  };
+
+  const handleToggleWeekday = (day: number) => {
+    setRemDaysOfWeek((prev) => {
+      if (prev.includes(day)) {
+        // Keep at least 1 weekday selected
+        if (prev.length <= 1) return prev;
+        return prev.filter((d) => d !== day);
+      }
+      return [...prev, day].sort((a, b) => a - b);
+    });
+  };
+
+  const handleSaveCustomReminder = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmedTitle = remTitle.trim();
+    if (!trimmedTitle) {
+      showToast('Enter a title for your reminder.', 'error');
+      return;
+    }
+    if (remRecurrence === 'weekly' && remDaysOfWeek.length === 0) {
+      showToast('Pick at least one weekday for a weekly reminder.', 'error');
+      return;
+    }
+    if (remRecurrence === 'once' && !remDate) {
+      showToast('Choose a date for your one-time reminder.', 'error');
+      return;
+    }
+
+    const built: CustomStudyReminder = {
+      id: editingReminderId || `rem-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+      title: trimmedTitle.slice(0, 80),
+      message: remMessage.trim().slice(0, 180),
+      time: remTime || '09:00',
+      recurrence: remRecurrence,
+      date: remRecurrence === 'once' ? remDate : undefined,
+      daysOfWeek: remRecurrence === 'weekly' ? [...remDaysOfWeek].sort((a, b) => a - b) : undefined,
+      category: remCategory,
+      enabled: true,
+      createdAt: editingReminderId
+        ? customReminders.find((r) => r.id === editingReminderId)?.createdAt || Date.now()
+        : Date.now(),
+    };
+
+    const nextList = editingReminderId
+      ? customReminders.map((r) => (r.id === editingReminderId ? built : r))
+      : [built, ...customReminders];
+
+    await applyReminderChange(
+      {
+        ...reminderConfig,
+        enabled: true,
+        customReminders: nextList,
+      },
+      editingReminderId
+        ? `Updated reminder "${built.title}"`
+        : `Scheduled "${built.title}" (${formatReminderRecurrenceLabel(built)})`
+    );
+    resetComposer();
+  };
+
+  const handleToggleCustomReminder = async (id: string, enabled: boolean) => {
+    const nextList = customReminders.map((r) => (r.id === id ? { ...r, enabled } : r));
+    await applyReminderChange(
+      { ...reminderConfig, customReminders: nextList },
+      enabled ? 'Reminder enabled' : 'Reminder paused'
+    );
+  };
+
+  const handleDeleteCustomReminder = async (id: string) => {
+    const target = customReminders.find((r) => r.id === id);
+    const nextList = customReminders.filter((r) => r.id !== id);
+    if (editingReminderId === id) resetComposer();
+    await applyReminderChange(
+      { ...reminderConfig, customReminders: nextList },
+      target ? `Deleted reminder "${target.title}"` : 'Reminder deleted'
+    );
+  };
+
+  const handleSnoozeCustomReminder = async (rem: CustomStudyReminder) => {
+    const isCurrentlySnoozed =
+      typeof rem.snoozedUntilMs === 'number' && rem.snoozedUntilMs > Date.now();
+    const nextCfg = isCurrentlySnoozed
+      ? clearCustomReminderSnoozePure(reminderConfig, rem.id)
+      : snoozeCustomReminderPure(reminderConfig, rem.id, 15, Date.now());
+    await applyReminderChange(
+      nextCfg,
+      isCurrentlySnoozed
+        ? `Cleared snooze for "${rem.title}"`
+        : `Snoozed "${rem.title}" for 15 minutes`
+    );
   };
 
   const handleTestLiveNotification = async () => {
@@ -218,9 +319,15 @@ export function SettingsPowerSection({
     showToast('Privacy PIN removed', 'info');
   };
 
+  const activeCustomCount = customReminders.filter((r) => r.enabled).length;
+  const engineSummary = useMemo(
+    () => summarizeReminderEngineHealthPure(reminderConfig),
+    [reminderConfig]
+  );
+
   return (
     <div className="space-y-4 pt-3 border-t border-slate-200 dark:border-slate-800">
-      {/* 1. Scheduled Daily Revision Reminders */}
+      {/* 1. Scheduled Daily Briefs & Custom Recurring Study Reminders */}
       <div
         data-testid="settings-revision-reminders-card"
         className="rounded-xl border border-indigo-200/80 dark:border-indigo-900/60 bg-indigo-50/40 dark:bg-indigo-950/20 p-3.5 space-y-3"
@@ -229,10 +336,10 @@ export function SettingsPowerSection({
           <div className="space-y-0.5">
             <div className="text-xs font-bold flex items-center gap-1.5 text-slate-900 dark:text-white">
               <BellRing className="w-3.5 h-3.5 text-indigo-500" />
-              <span>Scheduled Daily Revision Reminders</span>
+              <span>Study Reminders &amp; Recurring Schedules</span>
             </div>
             <p className="text-[11px] text-slate-500 dark:text-slate-400">
-              Native Android daily alerts for due revisions &amp; home-screen study widget sync.
+              Daily morning/evening revision briefs plus custom Daily, Weekdays, Weekly, or one-time study alerts.
             </p>
           </div>
           <label className="inline-flex items-center gap-1.5 text-xs font-bold cursor-pointer shrink-0">
@@ -249,7 +356,26 @@ export function SettingsPowerSection({
         </div>
 
         {reminderConfig.enabled && (
-          <div className="space-y-2.5">
+          <div className="space-y-3">
+            {/* Next Scheduled Alert Summary */}
+            <div
+              data-testid="settings-reminder-engine-summary"
+              className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg border border-indigo-200/70 dark:border-indigo-800/70 bg-white/80 dark:bg-slate-900/80 text-[11px]"
+            >
+              <div className="flex items-center gap-1.5 min-w-0">
+                <CalendarClock className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
+                <span className="font-semibold text-slate-700 dark:text-slate-200 truncate">
+                  {engineSummary.nextEventTitle
+                    ? `Next: ${engineSummary.nextEventTitle} (${engineSummary.nextEventLabel})`
+                    : engineSummary.nextEventLabel}
+                </span>
+              </div>
+              <span className="text-[10px] font-bold text-indigo-600 dark:text-indigo-400 shrink-0">
+                {engineSummary.totalActiveSchedules} active
+                {engineSummary.snoozedCount > 0 ? ` · ${engineSummary.snoozedCount} snoozed` : ''}
+              </span>
+            </div>
+            {/* Core Morning & Evening Brief Slots */}
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
               <div className="flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
                 <label className="inline-flex items-center gap-1.5 font-semibold cursor-pointer">
@@ -263,7 +389,7 @@ export function SettingsPowerSection({
                       })
                     }
                   />
-                  <span>Morning</span>
+                  <span>Morning Brief</span>
                 </label>
                 <input
                   type="time"
@@ -290,7 +416,7 @@ export function SettingsPowerSection({
                       })
                     }
                   />
-                  <span>Evening</span>
+                  <span>Evening Check-In</span>
                 </label>
                 <input
                   type="time"
@@ -306,6 +432,313 @@ export function SettingsPowerSection({
               </div>
             </div>
 
+            {/* Custom Recurring & Scheduled Reminders */}
+            <div className="rounded-lg border border-indigo-200/80 dark:border-indigo-900/70 bg-white dark:bg-slate-900 p-3 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-xs font-bold text-slate-900 dark:text-white">
+                  <Repeat className="w-3.5 h-3.5 text-indigo-500" />
+                  <span>Custom Recurring Schedules</span>
+                  <span className="px-1.5 py-0.5 rounded bg-indigo-100 dark:bg-indigo-900/50 text-indigo-700 dark:text-indigo-300 text-[10px] font-bold">
+                    {activeCustomCount} active
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  data-testid="settings-add-reminder-btn"
+                  onClick={() => {
+                    if (composerOpen && !editingReminderId) {
+                      resetComposer();
+                    } else {
+                      resetComposer();
+                      setComposerOpen(true);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] font-bold cursor-pointer"
+                >
+                  <Plus className="w-3 h-3" />
+                  <span>{composerOpen && !editingReminderId ? 'Close' : 'Add Reminder'}</span>
+                </button>
+              </div>
+
+              {composerOpen && (
+                <form
+                  data-testid="settings-reminder-composer"
+                  onSubmit={(e) => void handleSaveCustomReminder(e)}
+                  className="rounded-lg border border-indigo-200 dark:border-indigo-800 bg-indigo-50/40 dark:bg-indigo-950/30 p-3 space-y-2.5 text-xs"
+                >
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    <label className="sm:col-span-2 space-y-1 font-semibold">
+                      <span className="text-[11px] text-slate-600 dark:text-slate-300">Reminder Title</span>
+                      <input
+                        type="text"
+                        required
+                        data-testid="reminder-title-input"
+                        value={remTitle}
+                        onChange={(e) => setRemTitle(e.target.value)}
+                        placeholder="e.g. Revise Audit Standards / Mock Test"
+                        className="w-full px-2.5 py-1.5 rounded-lg border bg-white dark:bg-slate-900 text-xs"
+                      />
+                    </label>
+                    <label className="space-y-1 font-semibold">
+                      <span className="text-[11px] text-slate-600 dark:text-slate-300">Time</span>
+                      <input
+                        type="time"
+                        required
+                        data-testid="reminder-time-input"
+                        value={remTime}
+                        onChange={(e) => setRemTime(e.target.value)}
+                        className="w-full px-2.5 py-1.5 rounded-lg border bg-white dark:bg-slate-900 text-xs font-mono"
+                      />
+                    </label>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    <label className="sm:col-span-2 space-y-1 font-semibold">
+                      <span className="text-[11px] text-slate-600 dark:text-slate-300">Note (Optional)</span>
+                      <input
+                        type="text"
+                        data-testid="reminder-message-input"
+                        value={remMessage}
+                        onChange={(e) => setRemMessage(e.target.value)}
+                        placeholder="Chapters, mock paper, or quick focus cue..."
+                        className="w-full px-2.5 py-1.5 rounded-lg border bg-white dark:bg-slate-900 text-xs"
+                      />
+                    </label>
+                    <label className="space-y-1 font-semibold">
+                      <span className="text-[11px] text-slate-600 dark:text-slate-300">Category</span>
+                      <select
+                        aria-label="Reminder category"
+                        data-testid="reminder-category-select"
+                        value={remCategory}
+                        onChange={(e) => setRemCategory(e.target.value as CustomReminderCategory)}
+                        className="w-full px-2.5 py-1.5 rounded-lg border bg-white dark:bg-slate-900 text-xs"
+                      >
+                        {CATEGORY_OPTIONS.map((c) => (
+                          <option key={c.value} value={c.value}>
+                            {c.label}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  </div>
+
+                  {/* Recurrence Mode Picker */}
+                  <div className="space-y-1.5">
+                    <span className="text-[11px] font-semibold text-slate-600 dark:text-slate-300 block">
+                      Repeat Schedule
+                    </span>
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+                      {RECURRENCE_OPTIONS.map((opt) => (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          data-testid={`reminder-recurrence-${opt.value}`}
+                          onClick={() => setRemRecurrence(opt.value)}
+                          className={`px-2 py-1.5 rounded-lg border text-left cursor-pointer transition-colors ${
+                            remRecurrence === opt.value
+                              ? 'bg-indigo-600 text-white border-indigo-600'
+                              : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:border-indigo-400'
+                          }`}
+                        >
+                          <div className="text-[11px] font-bold leading-tight">{opt.label}</div>
+                          <div
+                            className={`text-[10px] ${
+                              remRecurrence === opt.value ? 'text-indigo-100' : 'text-slate-400'
+                            }`}
+                          >
+                            {opt.hint}
+                          </div>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* Weekly Day Chips */}
+                  {remRecurrence === 'weekly' && (
+                    <div className="space-y-1">
+                      <span className="text-[11px] font-semibold text-slate-600 dark:text-slate-300 block">
+                        Repeat on Days
+                      </span>
+                      <div className="flex flex-wrap gap-1.5">
+                        {WEEKDAY_CHIPS.map((w) => {
+                          const selected = remDaysOfWeek.includes(w.day);
+                          return (
+                            <button
+                              key={w.day}
+                              type="button"
+                              data-testid={`reminder-weekday-${w.day}`}
+                              onClick={() => handleToggleWeekday(w.day)}
+                              className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border cursor-pointer ${
+                                selected
+                                  ? 'bg-indigo-600 text-white border-indigo-600'
+                                  : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                              }`}
+                            >
+                              {w.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* One-Time Date Picker */}
+                  {remRecurrence === 'once' && (
+                    <label className="block space-y-1 font-semibold">
+                      <span className="text-[11px] text-slate-600 dark:text-slate-300">Date</span>
+                      <input
+                        type="date"
+                        required
+                        data-testid="reminder-date-input"
+                        value={remDate}
+                        onChange={(e) => setRemDate(e.target.value)}
+                        className="w-full sm:w-48 px-2.5 py-1.5 rounded-lg border bg-white dark:bg-slate-900 text-xs font-mono"
+                      />
+                    </label>
+                  )}
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                    <span
+                      data-testid="reminder-composer-next-preview"
+                      className="inline-flex items-center gap-1 text-[11px] font-semibold text-indigo-700 dark:text-indigo-300"
+                    >
+                      <CalendarClock className="w-3.5 h-3.5" />
+                      Next: {previewNextRun}
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={resetComposer}
+                        className="px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-700 text-[11px] font-semibold cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="submit"
+                        data-testid="reminder-save-btn"
+                        className="px-3 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] font-bold cursor-pointer"
+                      >
+                        {editingReminderId ? 'Update Schedule' : 'Save Reminder'}
+                      </button>
+                    </div>
+                  </div>
+                </form>
+              )}
+
+              {/* Saved Custom Reminders List */}
+              {customReminders.length === 0 ? (
+                <div
+                  data-testid="settings-custom-reminders-empty"
+                  className="text-[11px] text-slate-500 dark:text-slate-400 text-center py-2.5 border border-dashed border-slate-200 dark:border-slate-800 rounded-lg"
+                >
+                  No custom reminders yet. Add Daily, Weekdays, Weekly, or one-time study schedules above.
+                </div>
+              ) : (
+                <div data-testid="settings-custom-reminders-list" className="space-y-1.5">
+                  {customReminders.map((rem) => {
+                    const isSnoozed =
+                      typeof rem.snoozedUntilMs === 'number' && rem.snoozedUntilMs > Date.now();
+                    const nextLabel = formatNextReminderRunLabel(
+                      computeNextReminderOccurrence(rem)
+                    );
+                    return (
+                      <div
+                        key={rem.id}
+                        data-testid={`custom-reminder-row-${rem.id}`}
+                        className={`rounded-lg border px-2.5 py-2 flex items-start justify-between gap-2 ${
+                          rem.enabled
+                            ? 'border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40'
+                            : 'border-slate-200/60 dark:border-slate-800/60 bg-slate-50/30 dark:bg-slate-950/20 opacity-65'
+                        }`}
+                      >
+                        <div className="min-w-0 flex-1 space-y-0.5">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <input
+                              type="checkbox"
+                              aria-label={`Enable reminder ${rem.title}`}
+                              checked={rem.enabled}
+                              onChange={(e) => void handleToggleCustomReminder(rem.id, e.target.checked)}
+                              className="cursor-pointer"
+                            />
+                            <span className="text-xs font-bold text-slate-900 dark:text-white truncate">
+                              {rem.title}
+                            </span>
+                            <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-indigo-100 dark:bg-indigo-900/50 text-indigo-700 dark:text-indigo-300 text-[10px] font-mono font-bold">
+                              <Clock className="w-2.5 h-2.5" />
+                              {rem.time}
+                            </span>
+                            <span className="px-1.5 py-0.5 rounded bg-slate-200/80 dark:bg-slate-800 text-slate-700 dark:text-slate-300 text-[10px] font-semibold">
+                              {formatReminderRecurrenceLabel(rem)}
+                            </span>
+                            {isSnoozed && (
+                              <span
+                                data-testid={`custom-reminder-snoozed-badge-${rem.id}`}
+                                className="px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-900/40 text-amber-800 dark:text-amber-300 text-[10px] font-bold"
+                              >
+                                Snoozed
+                              </span>
+                            )}
+                          </div>
+                          {rem.message && (
+                            <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate pl-5">
+                              {rem.message}
+                            </div>
+                          )}
+                          <div className="text-[10px] font-medium text-emerald-600 dark:text-emerald-400 pl-5">
+                            {rem.enabled
+                              ? isSnoozed
+                                ? `Snoozed until: ${nextLabel}`
+                                : `Next: ${nextLabel}`
+                              : 'Paused'}
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-1 shrink-0">
+                          {rem.enabled && (
+                            <button
+                              type="button"
+                              data-testid={`reminder-snooze-btn-${rem.id}`}
+                              aria-label={
+                                isSnoozed
+                                  ? `Clear snooze for ${rem.title}`
+                                  : `Snooze ${rem.title} 15 minutes`
+                              }
+                              onClick={() => void handleSnoozeCustomReminder(rem)}
+                              className={`p-1.5 rounded-md cursor-pointer ${
+                                isSnoozed
+                                  ? 'text-amber-600 dark:text-amber-400 bg-amber-500/15 hover:bg-amber-500/25'
+                                  : 'text-slate-500 hover:bg-slate-200/70 dark:hover:bg-slate-800'
+                              }`}
+                              title={isSnoozed ? 'Clear snooze' : 'Snooze 15 minutes'}
+                            >
+                              <AlarmClock className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            aria-label={`Edit reminder ${rem.title}`}
+                            onClick={() => openEditComposer(rem)}
+                            className="p-1.5 rounded-md text-slate-500 hover:bg-slate-200/70 dark:hover:bg-slate-800 cursor-pointer"
+                            title="Edit reminder"
+                          >
+                            <Edit3 className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            aria-label={`Delete reminder ${rem.title}`}
+                            onClick={() => void handleDeleteCustomReminder(rem.id)}
+                            className="p-1.5 rounded-md text-rose-500 hover:bg-rose-500/10 cursor-pointer"
+                            title="Delete reminder"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
             {/* Live Actionable Notification Preview */}
             <div
               data-testid="settings-notification-live-preview"
@@ -313,7 +746,7 @@ export function SettingsPowerSection({
             >
               <div className="flex items-center justify-between gap-2">
                 <span className="text-[10px] font-extrabold uppercase tracking-wider text-indigo-600 dark:text-indigo-400">
-                  Live Android Notification Preview
+                  Live Daily Study Brief Preview
                 </span>
                 <button
                   type="button"
@@ -341,80 +774,6 @@ export function SettingsPowerSection({
             </div>
           </div>
         )}
-      </div>
-
-      {/* 1B. Native Android Home-Screen Widgets (System Widget Picker + 1-Tap Placement) */}
-      <div
-        data-testid="settings-android-widgets-card"
-        className="rounded-xl border border-emerald-200/80 dark:border-emerald-900/60 bg-emerald-50/40 dark:bg-emerald-950/20 p-3.5 space-y-3"
-      >
-        <div className="flex items-start justify-between gap-2">
-          <div className="space-y-0.5">
-            <div className="text-xs font-bold flex items-center gap-1.5 text-slate-900 dark:text-white">
-              <LayoutGrid className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
-              <span>Android Home-Screen Widgets (6)</span>
-            </div>
-            <p className="text-[11px] text-slate-500 dark:text-slate-400">
-              Pick &amp; place any BELIVER widget from Android’s native Home-Screen Widget Picker (long-press Home Screen → Widgets → BELIVER) or tap Place below.
-            </p>
-          </div>
-          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-100 dark:bg-emerald-900/50 text-emerald-700 dark:text-emerald-300 text-[10px] font-bold shrink-0">
-            <Smartphone className="w-3 h-3" /> Native APK
-          </span>
-        </div>
-
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-          {ANDROID_HOME_WIDGETS.map((w) => (
-            <div
-              key={w.key}
-              data-testid={`settings-android-widget-${w.key}`}
-              className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-2.5 flex flex-col justify-between gap-2"
-            >
-              <div>
-                <div className="flex items-center justify-between gap-1.5">
-                  <span className="text-xs font-bold text-slate-900 dark:text-white truncate">{w.title}</span>
-                  <span className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-[10px] font-mono font-bold text-slate-500 shrink-0">
-                    {w.size}
-                  </span>
-                </div>
-                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 leading-snug">{w.description}</p>
-              </div>
-              <button
-                type="button"
-                data-testid={`settings-pin-widget-${w.key}`}
-                onClick={() => void handlePinWidgetToHome(w.key, w.title)}
-                className="inline-flex items-center justify-center gap-1 w-full px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold cursor-pointer"
-              >
-                <Pin className="w-3 h-3" /> Place on Home Screen
-              </button>
-            </div>
-          ))}
-        </div>
-
-        {/* Sticky Note text synced directly to BELIVER Sticky Note Android Home-Screen Widget */}
-        <div className="rounded-lg border border-amber-200/80 dark:border-amber-900/60 bg-white dark:bg-slate-900 p-2.5 space-y-2">
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-[11px] font-bold text-amber-700 dark:text-amber-300 flex items-center gap-1.5">
-              <StickyNote className="w-3.5 h-3.5" /> Home-Screen Sticky Note Text
-            </span>
-            <button
-              type="button"
-              data-testid="settings-save-sticky-widget-btn"
-              onClick={handleSaveHomeScreenSticky}
-              className="px-2.5 py-1 rounded-md bg-amber-600 hover:bg-amber-700 text-white text-[10px] font-bold cursor-pointer"
-            >
-              Sync to Widget
-            </button>
-          </div>
-          <textarea
-            rows={2}
-            data-testid="settings-sticky-widget-input"
-            value={stickyDraft}
-            onChange={(e) => setStickyDraft(e.target.value)}
-            placeholder="Write a formula, section number, or exam reminder to show on your Android Sticky Note widget..."
-            className="w-full rounded-lg border px-2.5 py-1.5 text-xs resize-none"
-          />
-        </div>
       </div>
 
       {/* 2. Optional App Privacy Lock (Fingerprint / Device Lock / PIN) */}

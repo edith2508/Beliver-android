@@ -365,25 +365,108 @@ export interface NoteOutlineItem {
   text: string;
 }
 
+/**
+ * Extracts outline headings (H1-H4 and Callout Boxes) in exact document order.
+ * Handles arbitrary HTML attribute ordering on callout blocks and excludes headings
+ * nested inside a callout block so indices match live DOM querySelectorAll 1:1.
+ */
 export function extractNoteOutlineHeadings(html: string): NoteOutlineItem[] {
   if (!html) return [];
   const items: NoteOutlineItem[] = [];
-  const regex = /<(h[1-4])\b[^>]*>([\s\S]*?)<\/\1>|<div[^>]*class="[^"]*callout-block[^"]*"[^>]*data-callout-title="([^"]*)"/gi;
+  // Track callout-block tag spans so nested headings inside a callout don't desync indices
+  const tokenRegex = /<(\/?)(div)\b([^>]*)>|<(h[1-4])\b[^>]*>([\s\S]*?)<\/\4>/gi;
+  let calloutDepth = 0;
   let match: RegExpExecArray | null;
-  while ((match = regex.exec(html)) !== null) {
-    if (match[1]) {
-      const kind = match[1].toLowerCase() as 'h1' | 'h2' | 'h3' | 'h4';
+
+  while ((match = tokenRegex.exec(html)) !== null) {
+    if (match[2]) {
+      const isClosing = match[1] === '/';
+      const attrs = match[3] || '';
+      if (isClosing) {
+        if (calloutDepth > 0) calloutDepth -= 1;
+      } else {
+        const isCallout = /\bclass\s*=\s*["'][^"']*\bcallout-block\b[^"']*["']/i.test(attrs);
+        const titleMatch = /\bdata-callout-title\s*=\s*["']([^"']*)["']/i.exec(attrs);
+        if (isCallout) {
+          if (calloutDepth === 0 && titleMatch !== null) {
+            const title = decodeBasicEntities(titleMatch[1]).replace(/\s+/g, ' ').trim() || 'Annotation Box';
+            items.push({ index: items.length, kind: 'callout', level: 3, text: title });
+          }
+          calloutDepth += 1;
+        } else if (calloutDepth > 0) {
+          calloutDepth += 1;
+        }
+      }
+    } else if (match[4] && calloutDepth === 0) {
+      const kind = match[4].toLowerCase() as 'h1' | 'h2' | 'h3' | 'h4';
       const level = Number(kind.slice(1)) || 2;
-      const clean = decodeBasicEntities(match[2].replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ').trim();
+      const clean = decodeBasicEntities(match[5].replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ').trim();
       if (clean) {
         items.push({ index: items.length, kind, level, text: clean });
       }
-    } else if (match[3] !== undefined) {
-      const title = decodeBasicEntities(match[3]).replace(/\s+/g, ' ').trim() || 'Annotation Box';
-      items.push({ index: items.length, kind: 'callout', level: 3, text: title });
     }
   }
   return items;
 }
+
+/**
+ * Computes the exact scrollTop inside a scroller so the selected heading opens cleanly
+ * at the TOP area of the visible viewport (with topPadding breathing room) so its body
+ * content is clearly readable below it instead of being clipped at the bottom.
+ */
+export function computeOutlineTopScrollOffset(
+  targetRectTop: number,
+  scrollerRectTop: number,
+  currentScrollTop: number,
+  topPadding = 16
+): number {
+  const raw = currentScrollTop + (targetRectTop - scrollerRectTop) - Math.max(0, topPadding);
+  return Math.max(0, Math.round(raw));
+}
+
+/**
+ * Resolves the active outline index from each heading's top offset relative to the
+ * scroller's top edge during manual scrolling.
+ */
+export function resolveOutlineIndexForScroll(
+  relativeTops: number[],
+  anchorOffset = 44
+): number {
+  if (relativeTops.length === 0) return 0;
+  let bestIdx = 0;
+  for (let i = 0; i < relativeTops.length; i += 1) {
+    if (relativeTops[i] <= anchorOffset) {
+      bestIdx = i;
+    } else {
+      break;
+    }
+  }
+  return bestIdx;
+}
+
+/**
+ * Resolves the exact outline heading index owning a clicked/focused DOM node by checking
+ * document order (contains or precedes the node). Guarantees clicking anywhere in the note
+ * highlights the true section heading rather than a stale scroll-top guess.
+ */
+export function resolveOutlineIndexForNode(
+  targets: HTMLElement[],
+  activeNode: Node | null
+): number {
+  if (!activeNode || targets.length === 0) return -1;
+  for (let i = targets.length - 1; i >= 0; i -= 1) {
+    const target = targets[i];
+    if (target === activeNode || target.contains(activeNode)) {
+      return i;
+    }
+    const pos = target.compareDocumentPosition(activeNode);
+    // DOCUMENT_POSITION_FOLLOWING (4): activeNode comes after target in document order
+    if ((pos & 4) !== 0) {
+      return i;
+    }
+  }
+  return 0;
+}
+
 
 

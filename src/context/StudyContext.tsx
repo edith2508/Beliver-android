@@ -19,19 +19,32 @@ import {
   type StoredCheckpointEntry,
 } from '../lib/db';
 import {
+  applyCompanionStorage,
+  captureCompanionStorage,
   computeCountsFromState,
-  createArchiveV2,
-  decryptArchiveV2,
+  createArchiveV3,
+  createArchiveV3Async,
+  decryptArchiveV3,
   DEFAULT_MODULE_SELECTION,
-  encryptArchiveV2,
+  encryptArchiveV3,
   inspectBackupPayload,
   mergeStudyStates,
   type BackupCheckpointMeta,
   type BackupInspectionResult,
   type BackupModuleSelection,
   type BackupRestoreMode,
-  type BeliverEncryptedArchiveV2,
+  type BeliverEncryptedArchiveEnvelope,
 } from '../lib/backupEngine';
+import {
+  buildRecycleBinItemsPure,
+  cleanCanvasWorkspaceOnPermanentEntityDelete,
+  cleanupNotesAndA4AfterPermanentNoteDeletes,
+  findExpiredRecycleBinItems,
+  RECYCLE_BIN_RETENTION_DAYS,
+  resolveRestoredParentAssignment,
+  type TrashedCanvasBoard,
+  type TrashedCanvasQuest,
+} from '../lib/recycleBinEngine';
 import { autoFitTimeBudget } from '../lib/dashboardHelpers';
 import {
   completeTopicStudy,
@@ -65,7 +78,6 @@ import {
   bringFloatingWindowToFront,
   clampFloatingRect,
   closeTabAndUpdateState,
-  createSavedWorkspacePresetPure,
   deleteSavedWorkspacePresetPure,
   dockFloatingWindowToPaneState,
   floatTabWindowState,
@@ -80,7 +92,6 @@ import {
   resetCanvasLayoutPure,
   resolveAudioPolicyPauseTargets,
   restoreRecentlyClosedAsFloating,
-  restoreSavedWorkspacePresetPure,
   sendFloatingWindowToBack,
   setFloatingWindowGroup,
   swapCanvasPanes as swapCanvasPanesPure,
@@ -164,6 +175,7 @@ import {
   applyCanvasSettingsToWorkspacePure,
   clearAllDockedTabsToIdlePure,
   closeTabOpenCanvasPure,
+  createOpenCanvasSavedGroupPure,
   dismissDockedTabToIdlePure,
   enterSoloFullScreenPure,
   exitSoloFullScreenPure,
@@ -173,6 +185,7 @@ import {
   openMaterialInOpenCanvasPure,
   parkTabToBottomDockPure,
   reorderSplitSlotsOpenCanvasPure,
+  restoreOpenCanvasSavedGroupPure,
   setOpenCanvasSplit3FocusPure,
   setOpenCanvasSplitRatioPure,
   setOpenCanvasTopRowRatioPure,
@@ -181,6 +194,7 @@ import {
   switchSlotMaterialPure,
   toggleLiveFullViewPure,
   toggleTwoSplitVirtualSpacePure,
+  updateOpenCanvasSavedGroupSnapshotPure,
   type OpenInOpenCanvasInput,
   type Split3FocusMode,
 } from '../lib/openCanvasEngine';
@@ -378,6 +392,9 @@ interface StudyContextValue {
   recycleBinItems: RecycleBinItem[];
   restoreFromRecycleBin: (entityKind: RecycleBinItem['entityKind'], id: string) => void;
   deletePermanentlyFromRecycleBin: (entityKind: RecycleBinItem['entityKind'], id: string) => void;
+  restoreManyFromRecycleBin: (items: Array<{ entityKind: RecycleBinItem['entityKind']; id: string }>) => void;
+  deleteManyFromRecycleBin: (items: Array<{ entityKind: RecycleBinItem['entityKind']; id: string }>) => void;
+  purgeExpiredRecycleBin: (days?: number) => void;
   emptyRecycleBin: () => void;
 
   // Notes, Quick Captures, Templates, Sources & Linked A4 Sheet Actions
@@ -528,6 +545,7 @@ interface StudyContextValue {
   restoreClosedFloatingWindow: (tabId?: string) => void;
   saveWorkspacePreset: (name: string) => void;
   restoreWorkspacePreset: (presetId: string) => void;
+  updateWorkspacePresetSnapshot: (presetId: string) => void;
   renameWorkspacePreset: (presetId: string, name: string) => void;
   deleteWorkspacePreset: (presetId: string) => void;
   applyWorkspaceTemplate: (templateId: CanvasWorkspaceTemplateId) => void;
@@ -805,12 +823,16 @@ interface StudyContextValue {
   importBackupJson: (jsonStr: string) => Promise<void>;
   inspectBackupFile: (rawJson: string) => BackupInspectionResult;
   unlockEncryptedBackup: (
-    envelope: BeliverEncryptedArchiveV2,
+    envelope: BeliverEncryptedArchiveEnvelope,
     passphrase: string
   ) => Promise<BackupInspectionResult>;
   restoreBackupState: (
     incoming: FullStudyState,
-    options: { mode: BackupRestoreMode; modules: BackupModuleSelection }
+    options: {
+      mode: BackupRestoreMode;
+      modules: BackupModuleSelection;
+      companionStorage?: Record<string, string> | null;
+    }
   ) => Promise<void>;
   undoLastRestore: () => Promise<void>;
   saveQuickSnapshot: (label?: string) => Promise<void>;
@@ -980,6 +1002,8 @@ export function StudyProvider({ children }: { children: React.ReactNode }) {
       keys: normalizeGeminiKeys(preferences.geminiKeys),
       activeKeyIndex: clampGeminiKeyIndex(preferences.activeGeminiKeyIndex),
       fallbackOrder: normalizeFallbackOrder(preferences.geminiFallbackOrder),
+      keyFallbackOrder: preferences.geminiKeyFallbackOrder,
+      perKeyModelSequences: preferences.geminiPerKeyModelSequences,
     });
   }, [
     preferences.geminiModel,
@@ -987,6 +1011,8 @@ export function StudyProvider({ children }: { children: React.ReactNode }) {
     preferences.geminiKeys,
     preferences.activeGeminiKeyIndex,
     preferences.geminiFallbackOrder,
+    preferences.geminiKeyFallbackOrder,
+    preferences.geminiPerKeyModelSequences,
   ]);
 
   useEffect(() => {
@@ -1768,15 +1794,39 @@ export function StudyProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
-  const deleteNotePermanently = useCallback((id: string) => {
-    setNotes((prev) => prev.filter((n) => n.id !== id));
-    void deleteStoreItem('notes', id);
-    setSelectedNoteIdState((cur) => {
-      const next = cur === id ? null : cur;
-      if (next !== cur) patchSectionMemory('notes', { selectedNoteId: next });
-      return next;
-    });
-  }, []);
+  const deleteNotePermanently = useCallback(
+    (id: string) => {
+      const cleanup = cleanupNotesAndA4AfterPermanentNoteDeletes({
+        deletedNoteIds: [id],
+        notes,
+        a4Sheets,
+      });
+      setNotes(cleanup.remainingNotes);
+      void deleteStoreItem('notes', id);
+      for (const updatedRef of cleanup.updatedReferenceNotes) {
+        void upsertStoreItem('notes', updatedRef);
+      }
+      if (cleanup.removedA4NoteIds.length > 0) {
+        setA4Sheets(cleanup.remainingA4Sheets);
+        for (const a4Id of cleanup.removedA4NoteIds) {
+          void deleteStoreItem('a4Sheets', a4Id);
+        }
+      }
+      setCanvasWorkspace((prev) => {
+        const cleaned = cleanCanvasWorkspaceOnPermanentEntityDelete(prev, [id], 'note');
+        if (cleaned !== prev) {
+          void putMeta('canvasWorkspace', cleaned).catch(() => {});
+        }
+        return cleaned;
+      });
+      setSelectedNoteIdState((cur) => {
+        const next = cur === id ? null : cur;
+        if (next !== cur) patchSectionMemory('notes', { selectedNoteId: next });
+        return next;
+      });
+    },
+    [a4Sheets, notes]
+  );
 
   const appendHtmlToNote = useCallback(
     (noteId: string, htmlBlock: string) => {
@@ -2483,100 +2533,86 @@ export function StudyProvider({ children }: { children: React.ReactNode }) {
   const activeFlashcards = useMemo(() => flashcards.filter((d) => !d.trashed), [flashcards]);
   const activeMcqs = useMemo(() => mcqs.filter((m) => !m.trashed), [mcqs]);
 
-  const recycleBinItems = useMemo<RecycleBinItem[]>(() => {
-    const items: RecycleBinItem[] = [];
-    const trashedLinkedDeckIds = new Set<string>();
-
-    for (const r of resources) {
-      if (!r.trashed) continue;
-      if (r.linkedEntityId) trashedLinkedDeckIds.add(r.linkedEntityId);
-      items.push({
-        id: r.id,
-        entityKind: 'resource',
-        subKind: r.kind,
-        title: r.title || 'Untitled Resource',
-        subtitle:
-          r.url ||
-          (r.kind === 'quiz' ||
-          r.kind === 'mindmap' ||
-          r.kind === 'slides' ||
-          r.kind === 'cheatsheet' ||
-          r.kind === 'flashcards' ||
-          r.kind === 'mcqs'
-            ? `Study Studio · ${r.kind.toUpperCase()}`
-            : r.mimeType || `${r.kind.toUpperCase()} File`),
-        subjectId: r.subjectId,
-        topicId: r.topicId,
-        trashedAt: r.trashedAt || r.updatedAt || Date.now(),
-      });
-    }
-
-    for (const n of notes) {
-      if (!n.trashed) continue;
-      items.push({
-        id: n.id,
-        entityKind: 'note',
-        subKind: 'note',
-        title: n.title || 'Untitled Note',
-        subtitle: n.plainText.slice(0, 80) || 'Smart Note & A4 Sheet',
-        subjectId: n.subjectId,
-        topicId: n.topicId,
-        trashedAt: n.trashedAt || n.updatedAt || Date.now(),
-      });
-    }
-
-    for (const fc of flashcards) {
-      if (!fc.trashed || trashedLinkedDeckIds.has(fc.id)) continue;
-      items.push({
-        id: fc.id,
-        entityKind: 'flashcard',
-        subKind: 'flashcards',
-        title: fc.title || 'Flashcard Deck',
-        subtitle: `${fc.cards.length} flashcards`,
-        subjectId: fc.subjectId,
-        topicId: fc.topicId,
-        trashedAt: fc.trashedAt || fc.updatedAt || Date.now(),
-      });
-    }
-
-    for (const mq of mcqs) {
-      if (!mq.trashed || trashedLinkedDeckIds.has(mq.id)) continue;
-      items.push({
-        id: mq.id,
-        entityKind: 'mcq',
-        subKind: 'mcqs',
-        title: mq.title || 'MCQ Set',
-        subtitle: `${mq.questions.length} MCQs`,
-        subjectId: mq.subjectId,
-        topicId: mq.topicId,
-        trashedAt: mq.trashedAt || mq.updatedAt || Date.now(),
-      });
-    }
-
-    return items.sort((a, b) => b.trashedAt - a.trashedAt);
-  }, [flashcards, mcqs, notes, resources]);
+  const recycleBinItems = useMemo<RecycleBinItem[]>(
+    () =>
+      buildRecycleBinItemsPure({
+        subjects,
+        resources,
+        notes,
+        a4Sheets,
+        flashcards,
+        mcqs,
+        trashedBoards: canvasWorkspace.trashedBoards,
+        trashedQuests: canvasWorkspace.trashedQuests,
+      }),
+    [
+      a4Sheets,
+      canvasWorkspace.trashedBoards,
+      canvasWorkspace.trashedQuests,
+      flashcards,
+      mcqs,
+      notes,
+      resources,
+      subjects,
+    ]
+  );
 
   const restoreFromRecycleBin = useCallback(
     (entityKind: RecycleBinItem['entityKind'], id: string) => {
       const now = Date.now();
       if (entityKind === 'note') {
+        let missingParent = false;
         setNotes((prev) =>
           prev.map((n) => {
             if (n.id !== id) return n;
-            const next: StudyNote = { ...n, trashed: false, trashedAt: undefined, updatedAt: now };
+            const parent = resolveRestoredParentAssignment({
+              subjectId: n.subjectId,
+              topicId: n.topicId,
+              subjects,
+              topics,
+            });
+            missingParent = parent.parentMissing;
+            const next: StudyNote = {
+              ...n,
+              subjectId: parent.subjectId,
+              topicId: parent.topicId,
+              trashed: false,
+              trashedAt: undefined,
+              updatedAt: now,
+            };
             void upsertStoreItem('notes', next);
             return next;
           })
         );
-        showToast('Restored note from Recycle Bin', 'success');
+        showToast(
+          missingParent
+            ? 'Restored note (original subject/topic removed — moved to General)'
+            : 'Restored note from Recycle Bin',
+          'success'
+        );
         return;
       }
 
       if (entityKind === 'flashcard') {
+        let missingParent = false;
         setFlashcards((prev) =>
           prev.map((d) => {
             if (d.id !== id) return d;
-            const next: FlashcardDeck = { ...d, trashed: false, trashedAt: undefined, updatedAt: now };
+            const parent = resolveRestoredParentAssignment({
+              subjectId: d.subjectId,
+              topicId: d.topicId,
+              subjects,
+              topics,
+            });
+            missingParent = parent.parentMissing;
+            const next: FlashcardDeck = {
+              ...d,
+              subjectId: parent.subjectId,
+              topicId: parent.topicId,
+              trashed: false,
+              trashedAt: undefined,
+              updatedAt: now,
+            };
             void upsertStoreItem('flashcards', next);
             return next;
           })
@@ -2584,20 +2620,53 @@ export function StudyProvider({ children }: { children: React.ReactNode }) {
         setResources((prev) =>
           prev.map((r) => {
             if (r.linkedEntityId !== id || r.kind !== 'flashcards') return r;
-            const next: StudyResource = { ...r, trashed: false, trashedAt: undefined, updatedAt: now };
+            const parent = resolveRestoredParentAssignment({
+              subjectId: r.subjectId,
+              topicId: r.topicId,
+              subjects,
+              topics,
+            });
+            const next: StudyResource = {
+              ...r,
+              subjectId: parent.subjectId,
+              topicId: parent.topicId,
+              trashed: false,
+              trashedAt: undefined,
+              updatedAt: now,
+            };
             void upsertStoreItem('resources', next);
             return next;
           })
         );
-        showToast('Restored flashcard deck from Recycle Bin', 'success');
+        showToast(
+          missingParent
+            ? 'Restored flashcard deck (moved to General)'
+            : 'Restored flashcard deck from Recycle Bin',
+          'success'
+        );
         return;
       }
 
       if (entityKind === 'mcq') {
+        let missingParent = false;
         setMcqs((prev) =>
           prev.map((d) => {
             if (d.id !== id) return d;
-            const next: McqDeck = { ...d, trashed: false, trashedAt: undefined, updatedAt: now };
+            const parent = resolveRestoredParentAssignment({
+              subjectId: d.subjectId,
+              topicId: d.topicId,
+              subjects,
+              topics,
+            });
+            missingParent = parent.parentMissing;
+            const next: McqDeck = {
+              ...d,
+              subjectId: parent.subjectId,
+              topicId: parent.topicId,
+              trashed: false,
+              trashedAt: undefined,
+              updatedAt: now,
+            };
             void upsertStoreItem('mcqs', next);
             return next;
           })
@@ -2605,20 +2674,115 @@ export function StudyProvider({ children }: { children: React.ReactNode }) {
         setResources((prev) =>
           prev.map((r) => {
             if (r.linkedEntityId !== id || r.kind !== 'mcqs') return r;
-            const next: StudyResource = { ...r, trashed: false, trashedAt: undefined, updatedAt: now };
+            const parent = resolveRestoredParentAssignment({
+              subjectId: r.subjectId,
+              topicId: r.topicId,
+              subjects,
+              topics,
+            });
+            const next: StudyResource = {
+              ...r,
+              subjectId: parent.subjectId,
+              topicId: parent.topicId,
+              trashed: false,
+              trashedAt: undefined,
+              updatedAt: now,
+            };
             void upsertStoreItem('resources', next);
             return next;
           })
         );
-        showToast('Restored MCQ set from Recycle Bin', 'success');
+        showToast(
+          missingParent
+            ? 'Restored MCQ set (moved to General)'
+            : 'Restored MCQ set from Recycle Bin',
+          'success'
+        );
+        return;
+      }
+
+      if (entityKind === 'board') {
+        setCanvasWorkspace((prev) => {
+          const trashed = prev.trashedBoards || [];
+          const targetBoard = trashed.find((b) => b.id === id);
+          if (!targetBoard) return prev;
+          const { trashedAt: _ignored, ...restoredBoard } = targetBoard;
+          const parent = resolveRestoredParentAssignment({
+            subjectId: restoredBoard.subjectId,
+            topicId: restoredBoard.topicId,
+            subjects,
+            topics,
+          });
+          const nextBoard: CanvasStudyBoard = {
+            ...restoredBoard,
+            subjectId: parent.subjectId || undefined,
+            topicId: parent.topicId || undefined,
+            updatedAt: now,
+          };
+          const next: CanvasWorkspaceState = {
+            ...prev,
+            trashedBoards: trashed.filter((b) => b.id !== id),
+            boards: [...(prev.boards || []), nextBoard],
+            activeBoardId: prev.activeBoardId || nextBoard.id,
+          };
+          void putMeta('canvasWorkspace', next).catch(() => {});
+          return next;
+        });
+        showToast('Restored Spatial Desk from Recycle Bin', 'success');
+        return;
+      }
+
+      if (entityKind === 'quest') {
+        setCanvasWorkspace((prev) => {
+          const trashed = prev.trashedQuests || [];
+          const targetQuest = trashed.find((q) => q.id === id);
+          if (!targetQuest) return prev;
+          const { trashedAt: _ignored, ...restoredQuest } = targetQuest;
+          const parent = resolveRestoredParentAssignment({
+            subjectId: restoredQuest.subjectId,
+            topicId: restoredQuest.topicId,
+            subjects,
+            topics,
+          });
+          const nextQuest: CanvasStudyQuest = {
+            ...restoredQuest,
+            subjectId: parent.subjectId || undefined,
+            topicId: parent.topicId || undefined,
+            updatedAt: now,
+          };
+          const next: CanvasWorkspaceState = {
+            ...prev,
+            trashedQuests: trashed.filter((q) => q.id !== id),
+            customQuests: [nextQuest, ...(prev.customQuests || [])],
+            activeQuestId: prev.activeQuestId || nextQuest.id,
+          };
+          void putMeta('canvasWorkspace', next).catch(() => {});
+          return next;
+        });
+        showToast('Restored Study Quest from Recycle Bin', 'success');
         return;
       }
 
       const targetRes = resources.find((r) => r.id === id);
+      let missingResParent = false;
       setResources((prev) =>
         prev.map((r) => {
           if (r.id !== id) return r;
-          const next: StudyResource = { ...r, trashed: false, trashedAt: undefined, updatedAt: now };
+          const parent = resolveRestoredParentAssignment({
+            subjectId: r.subjectId,
+            topicId: r.topicId,
+            subjects,
+            topics,
+          });
+          missingResParent = parent.parentMissing;
+          const next: StudyResource = {
+            ...r,
+            subjectId: parent.subjectId,
+            topicId: parent.topicId,
+            trashed: false,
+            trashedAt: undefined,
+            updatedAt: now,
+          };
           void upsertStoreItem('resources', next);
           return next;
         })
@@ -2628,7 +2792,20 @@ export function StudyProvider({ children }: { children: React.ReactNode }) {
           setFlashcards((prev) =>
             prev.map((d) => {
               if (d.id !== targetRes.linkedEntityId) return d;
-              const next: FlashcardDeck = { ...d, trashed: false, trashedAt: undefined, updatedAt: now };
+              const parent = resolveRestoredParentAssignment({
+                subjectId: d.subjectId,
+                topicId: d.topicId,
+                subjects,
+                topics,
+              });
+              const next: FlashcardDeck = {
+                ...d,
+                subjectId: parent.subjectId,
+                topicId: parent.topicId,
+                trashed: false,
+                trashedAt: undefined,
+                updatedAt: now,
+              };
               void upsertStoreItem('flashcards', next);
               return next;
             })
@@ -2637,23 +2814,41 @@ export function StudyProvider({ children }: { children: React.ReactNode }) {
           setMcqs((prev) =>
             prev.map((d) => {
               if (d.id !== targetRes.linkedEntityId) return d;
-              const next: McqDeck = { ...d, trashed: false, trashedAt: undefined, updatedAt: now };
+              const parent = resolveRestoredParentAssignment({
+                subjectId: d.subjectId,
+                topicId: d.topicId,
+                subjects,
+                topics,
+              });
+              const next: McqDeck = {
+                ...d,
+                subjectId: parent.subjectId,
+                topicId: parent.topicId,
+                trashed: false,
+                trashedAt: undefined,
+                updatedAt: now,
+              };
               void upsertStoreItem('mcqs', next);
               return next;
             })
           );
         }
       }
-      showToast(`Restored "${targetRes?.title || 'Resource'}" from Recycle Bin`, 'success');
+      showToast(
+        missingResParent
+          ? `Restored "${targetRes?.title || 'Resource'}" (moved to General)`
+          : `Restored "${targetRes?.title || 'Resource'}" from Recycle Bin`,
+        'success'
+      );
     },
-    [resources, showToast]
+    [resources, showToast, subjects, topics]
   );
 
   const deletePermanentlyFromRecycleBin = useCallback(
     (entityKind: RecycleBinItem['entityKind'], id: string) => {
       if (entityKind === 'note') {
         deleteNotePermanently(id);
-        showToast('Note permanently deleted', 'info');
+        showToast('Note & linked A4 sheet permanently deleted', 'info');
         return;
       }
 
@@ -2667,6 +2862,11 @@ export function StudyProvider({ children }: { children: React.ReactNode }) {
           setResources((prev) => prev.filter((r) => !linkedIds.includes(r.id)));
           linkedIds.forEach((rid) => void deleteStoreItem('resources', rid));
         }
+        setCanvasWorkspace((prev) => {
+          const cleaned = cleanCanvasWorkspaceOnPermanentEntityDelete(prev, [id, ...linkedIds], 'flashcard');
+          if (cleaned !== prev) void putMeta('canvasWorkspace', cleaned).catch(() => {});
+          return cleaned;
+        });
         showToast('Flashcard deck permanently deleted', 'info');
         return;
       }
@@ -2681,14 +2881,34 @@ export function StudyProvider({ children }: { children: React.ReactNode }) {
           setResources((prev) => prev.filter((r) => !linkedIds.includes(r.id)));
           linkedIds.forEach((rid) => void deleteStoreItem('resources', rid));
         }
+        setCanvasWorkspace((prev) => {
+          const cleaned = cleanCanvasWorkspaceOnPermanentEntityDelete(prev, [id, ...linkedIds], 'mcq');
+          if (cleaned !== prev) void putMeta('canvasWorkspace', cleaned).catch(() => {});
+          return cleaned;
+        });
         showToast('MCQ set permanently deleted', 'info');
+        return;
+      }
+
+      if (entityKind === 'board' || entityKind === 'quest') {
+        setCanvasWorkspace((prev) => {
+          const cleaned = cleanCanvasWorkspaceOnPermanentEntityDelete(prev, [id], entityKind);
+          if (cleaned !== prev) void putMeta('canvasWorkspace', cleaned).catch(() => {});
+          return cleaned;
+        });
+        showToast(
+          entityKind === 'board' ? 'Spatial Desk permanently deleted' : 'Study Quest permanently deleted',
+          'info'
+        );
         return;
       }
 
       const target = resources.find((r) => r.id === id);
       setResources((prev) => prev.filter((r) => r.id !== id));
       void deleteStoreItem('resources', id);
+      const removedIds = [id];
       if (target?.linkedEntityId) {
+        removedIds.push(target.linkedEntityId);
         if (target.kind === 'flashcards') {
           setFlashcards((prev) => prev.filter((d) => d.id !== target.linkedEntityId));
           void deleteStoreItem('flashcards', target.linkedEntityId);
@@ -2697,9 +2917,121 @@ export function StudyProvider({ children }: { children: React.ReactNode }) {
           void deleteStoreItem('mcqs', target.linkedEntityId);
         }
       }
+      setCanvasWorkspace((prev) => {
+        const cleaned = cleanCanvasWorkspaceOnPermanentEntityDelete(prev, removedIds, 'resource');
+        if (cleaned !== prev) void putMeta('canvasWorkspace', cleaned).catch(() => {});
+        return cleaned;
+      });
       showToast('Resource permanently deleted', 'info');
     },
     [deleteNotePermanently, resources, showToast]
+  );
+
+  const deleteManyFromRecycleBin = useCallback(
+    (targets: Array<{ entityKind: RecycleBinItem['entityKind']; id: string }>) => {
+      if (targets.length === 0) return;
+      const noteIds: string[] = [];
+      const resIds = new Set<string>();
+      const fcIds = new Set<string>();
+      const mcqIds = new Set<string>();
+      const boardIds: string[] = [];
+      const questIds: string[] = [];
+
+      for (const item of targets) {
+        if (item.entityKind === 'note') noteIds.push(item.id);
+        else if (item.entityKind === 'resource') {
+          resIds.add(item.id);
+          const targetRes = resources.find((r) => r.id === item.id);
+          if (targetRes?.linkedEntityId) {
+            if (targetRes.kind === 'flashcards') fcIds.add(targetRes.linkedEntityId);
+            else if (targetRes.kind === 'mcqs') mcqIds.add(targetRes.linkedEntityId);
+          }
+        } else if (item.entityKind === 'flashcard') {
+          fcIds.add(item.id);
+          resources
+            .filter((r) => r.linkedEntityId === item.id && r.kind === 'flashcards')
+            .forEach((r) => resIds.add(r.id));
+        } else if (item.entityKind === 'mcq') {
+          mcqIds.add(item.id);
+          resources
+            .filter((r) => r.linkedEntityId === item.id && r.kind === 'mcqs')
+            .forEach((r) => resIds.add(r.id));
+        } else if (item.entityKind === 'board') {
+          boardIds.push(item.id);
+        } else if (item.entityKind === 'quest') {
+          questIds.push(item.id);
+        }
+      }
+
+      if (noteIds.length > 0) {
+        const cleanup = cleanupNotesAndA4AfterPermanentNoteDeletes({
+          deletedNoteIds: noteIds,
+          notes,
+          a4Sheets,
+        });
+        setNotes(cleanup.remainingNotes);
+        noteIds.forEach((id) => void deleteStoreItem('notes', id));
+        cleanup.updatedReferenceNotes.forEach((n) => void upsertStoreItem('notes', n));
+        setA4Sheets(cleanup.remainingA4Sheets);
+        cleanup.removedA4NoteIds.forEach((id) => void deleteStoreItem('a4Sheets', id));
+        setSelectedNoteIdState((cur) => (cur && noteIds.includes(cur) ? null : cur));
+      }
+
+      if (resIds.size > 0) {
+        setResources((prev) => prev.filter((r) => !resIds.has(r.id)));
+        resIds.forEach((id) => void deleteStoreItem('resources', id));
+      }
+      if (fcIds.size > 0) {
+        setFlashcards((prev) => prev.filter((d) => !fcIds.has(d.id)));
+        fcIds.forEach((id) => void deleteStoreItem('flashcards', id));
+      }
+      if (mcqIds.size > 0) {
+        setMcqs((prev) => prev.filter((m) => !mcqIds.has(m.id)));
+        mcqIds.forEach((id) => void deleteStoreItem('mcqs', id));
+      }
+
+      const allEntityIds = [
+        ...noteIds,
+        ...Array.from(resIds),
+        ...Array.from(fcIds),
+        ...Array.from(mcqIds),
+        ...boardIds,
+        ...questIds,
+      ];
+      if (allEntityIds.length > 0) {
+        setCanvasWorkspace((prev) => {
+          const cleaned = cleanCanvasWorkspaceOnPermanentEntityDelete(prev, allEntityIds);
+          if (cleaned !== prev) void putMeta('canvasWorkspace', cleaned).catch(() => {});
+          return cleaned;
+        });
+      }
+
+      showToast(`Permanently deleted ${targets.length} item${targets.length === 1 ? '' : 's'}`, 'info');
+    },
+    [a4Sheets, notes, resources, showToast]
+  );
+
+  const restoreManyFromRecycleBin = useCallback(
+    (targets: Array<{ entityKind: RecycleBinItem['entityKind']; id: string }>) => {
+      if (targets.length === 0) return;
+      for (const item of targets) {
+        restoreFromRecycleBin(item.entityKind, item.id);
+      }
+      showToast(`Restored ${targets.length} item${targets.length === 1 ? '' : 's'} from Recycle Bin`, 'success');
+    },
+    [restoreFromRecycleBin, showToast]
+  );
+
+  const purgeExpiredRecycleBin = useCallback(
+    (days = RECYCLE_BIN_RETENTION_DAYS) => {
+      const expired = findExpiredRecycleBinItems(recycleBinItems, Date.now(), days);
+      if (expired.length === 0) {
+        showToast(`No items older than ${days} days to purge`, 'info');
+        return;
+      }
+      deleteManyFromRecycleBin(expired.map((item) => ({ entityKind: item.entityKind, id: item.id })));
+    },
+    [deleteManyFromRecycleBin, recycleBinItems, showToast]
   );
 
   const emptyRecycleBin = useCallback(() => {
@@ -2707,14 +3039,29 @@ export function StudyProvider({ children }: { children: React.ReactNode }) {
     const trashedNoteIds = notes.filter((n) => n.trashed).map((n) => n.id);
     const trashedFcIds = flashcards.filter((d) => d.trashed).map((d) => d.id);
     const trashedMcqIds = mcqs.filter((m) => m.trashed).map((m) => m.id);
+    const trashedBoardIds = (canvasWorkspace.trashedBoards || []).map((b) => b.id);
+    const trashedQuestIds = (canvasWorkspace.trashedQuests || []).map((q) => q.id);
 
     if (trashedResIds.length > 0) {
       setResources((prev) => prev.filter((r) => !r.trashed));
       trashedResIds.forEach((id) => void deleteStoreItem('resources', id));
     }
-    if (trashedNoteIds.length > 0) {
-      setNotes((prev) => prev.filter((n) => !n.trashed));
-      trashedNoteIds.forEach((id) => void deleteStoreItem('notes', id));
+    if (trashedNoteIds.length > 0 || a4Sheets.length > 0) {
+      const cleanup = cleanupNotesAndA4AfterPermanentNoteDeletes({
+        deletedNoteIds: trashedNoteIds,
+        notes,
+        a4Sheets,
+      });
+      if (trashedNoteIds.length > 0) {
+        setNotes(cleanup.remainingNotes);
+        trashedNoteIds.forEach((id) => void deleteStoreItem('notes', id));
+        cleanup.updatedReferenceNotes.forEach((n) => void upsertStoreItem('notes', n));
+        setSelectedNoteIdState((cur) => (cur && trashedNoteIds.includes(cur) ? null : cur));
+      }
+      if (cleanup.removedA4NoteIds.length > 0) {
+        setA4Sheets(cleanup.remainingA4Sheets);
+        cleanup.removedA4NoteIds.forEach((id) => void deleteStoreItem('a4Sheets', id));
+      }
     }
     if (trashedFcIds.length > 0) {
       setFlashcards((prev) => prev.filter((d) => !d.trashed));
@@ -2724,8 +3071,39 @@ export function StudyProvider({ children }: { children: React.ReactNode }) {
       setMcqs((prev) => prev.filter((m) => !m.trashed));
       trashedMcqIds.forEach((id) => void deleteStoreItem('mcqs', id));
     }
+
+    const allIds = [
+      ...trashedResIds,
+      ...trashedNoteIds,
+      ...trashedFcIds,
+      ...trashedMcqIds,
+      ...trashedBoardIds,
+      ...trashedQuestIds,
+    ];
+    setCanvasWorkspace((prev) => {
+      const cleaned = cleanCanvasWorkspaceOnPermanentEntityDelete(
+        {
+          ...prev,
+          trashedBoards: [],
+          trashedQuests: [],
+        },
+        allIds
+      );
+      void putMeta('canvasWorkspace', cleaned).catch(() => {});
+      return cleaned;
+    });
+
     showToast('Recycle Bin emptied permanently', 'info');
-  }, [flashcards, mcqs, notes, resources, showToast]);
+  }, [
+    a4Sheets,
+    canvasWorkspace.trashedBoards,
+    canvasWorkspace.trashedQuests,
+    flashcards,
+    mcqs,
+    notes,
+    resources,
+    showToast,
+  ]);
 
   // Canvas Study Workspace Actions (Debounced + Immediate Structural Persistence)
   const flushCanvasPersistence = useCallback((stateToPersist?: CanvasWorkspaceState) => {
@@ -3451,22 +3829,13 @@ export function StudyProvider({ children }: { children: React.ReactNode }) {
   const saveWorkspacePreset = useCallback(
     (name: string) => {
       commitCanvas((prev) => {
-        const base = createSavedWorkspacePresetPure(prev, name);
-        const preset = {
-          ...base,
-          presentationMode: prev.presentationMode,
-          splitTree: prev.splitTree ? structuredClone(prev.splitTree) : undefined,
-          supportingTabIds: [...(prev.supportingTabIds || [])],
-          extendedWindows: (prev.extendedWindows || []).map((e) => ({ ...e })),
-          virtualViewport: prev.virtualViewport ? { ...prev.virtualViewport } : undefined,
-          windowMetrics: prev.windowMetrics ? structuredClone(prev.windowMetrics) : undefined,
-        };
+        const preset = createOpenCanvasSavedGroupPure(prev, name);
         return {
           ...prev,
           savedWorkspaces: [preset, ...(prev.savedWorkspaces || [])].slice(0, 12),
         };
       });
-      showToast(`Saved workspace layout "${name.trim() || 'Snapshot'}"`, 'success');
+      showToast(`Saved Study Group "${name.trim() || 'Snapshot'}"`, 'success');
     },
     [commitCanvas, showToast]
   );
@@ -3476,32 +3845,9 @@ export function StudyProvider({ children }: { children: React.ReactNode }) {
       commitCanvas((prev) => {
         const preset = (prev.savedWorkspaces || []).find((p) => p.id === presetId);
         if (!preset) return prev;
-        const validIds = new Set(prev.tabs.map((t) => t.id));
-        if (preset.splitTree) {
-          return pushWorkspaceLayoutHistory(
-            prev,
-            syncFluidState({
-              ...prev,
-              presentationMode: preset.presentationMode || 'split',
-              splitTree: preset.splitTree,
-              supportingTabIds: (preset.supportingTabIds || []).filter((id) => validIds.has(id)),
-              extendedWindows: (preset.extendedWindows || []).filter((e) => validIds.has(e.tabId)),
-              virtualViewport: preset.virtualViewport
-                ? { ...preset.virtualViewport }
-                : { offsetX: 0, offsetY: 0, activeWing: 'center', focusedExtendedTabId: null },
-              windowMetrics: preset.windowMetrics ? structuredClone(preset.windowMetrics) : prev.windowMetrics,
-              expandedNodeId: null,
-            })
-          );
-        }
-        return pushWorkspaceLayoutHistory(
-          prev,
-          migrateCanvasWorkspaceV2ToV3(
-            restoreSavedWorkspacePresetPure(prev, preset, canvasStageBoundsRef.current)
-          )
-        );
+        return restoreOpenCanvasSavedGroupPure(prev, preset, canvasStageBoundsRef.current);
       });
-      showToast('Workspace arrangement restored', 'success');
+      showToast('Study Group restored (splits, floating & dock)', 'success');
     },
     [commitCanvas, showToast]
   );
@@ -3708,6 +4054,14 @@ export function StudyProvider({ children }: { children: React.ReactNode }) {
       }), false);
     },
     [commitCanvas]
+  );
+
+  const updateWorkspacePresetSnapshot = useCallback(
+    (presetId: string) => {
+      commitCanvas((prev) => updateOpenCanvasSavedGroupSnapshotPure(prev, presetId));
+      showToast('Updated Study Group with current layout', 'success');
+    },
+    [commitCanvas, showToast]
   );
 
   const renameWorkspacePreset = useCallback(
@@ -4240,16 +4594,23 @@ export function StudyProvider({ children }: { children: React.ReactNode }) {
   const deleteCustomQuest = useCallback(
     (questId: string) => {
       commitCanvas((prev) => {
-        const remaining = (prev.customQuests || []).filter((q) => q.id !== questId);
+        const list = prev.customQuests || [];
+        const target = list.find((q) => q.id === questId);
+        const remaining = list.filter((q) => q.id !== questId);
         const nextActive =
           prev.activeQuestId === questId ? remaining[0]?.id || null : prev.activeQuestId ?? null;
+        const trashedEntry: TrashedCanvasQuest | null = target
+          ? { ...target, trashedAt: Date.now() }
+          : null;
+        const prevTrashed = (prev.trashedQuests || []).filter((q) => q.id !== questId);
         return {
           ...prev,
           customQuests: remaining,
           activeQuestId: nextActive,
+          trashedQuests: trashedEntry ? [trashedEntry, ...prevTrashed].slice(0, 40) : prevTrashed,
         };
       });
-      showToast('Study Quest removed', 'info');
+      showToast('Moved Study Quest to Recycle Bin', 'info');
     },
     [commitCanvas, showToast]
   );
@@ -5087,6 +5448,7 @@ export function StudyProvider({ children }: { children: React.ReactNode }) {
     (boardId: string) => {
       commitCanvas((prev) => {
         const currentBoards = Array.isArray(prev.boards) ? prev.boards : [];
+        const targetBoard = currentBoards.find((b) => b.id === boardId);
         const remaining = currentBoards.filter((b) => b.id !== boardId);
         let nextState: CanvasWorkspaceState = prev;
         const matchingSpatialTabs = prev.tabs.filter(
@@ -5095,6 +5457,10 @@ export function StudyProvider({ children }: { children: React.ReactNode }) {
         for (const st of matchingSpatialTabs) {
           nextState = closeTabAndUpdateState(nextState, st.id).nextState;
         }
+        const trashedEntry: TrashedCanvasBoard | null = targetBoard
+          ? { ...targetBoard, trashedAt: Date.now() }
+          : null;
+        const prevTrashed = (nextState.trashedBoards || []).filter((b) => b.id !== boardId);
         return {
           ...nextState,
           boards: remaining,
@@ -5106,9 +5472,10 @@ export function StudyProvider({ children }: { children: React.ReactNode }) {
           favoriteLaunchIds: (nextState.favoriteLaunchIds || []).filter(
             (fid) => fid !== `spatial:${boardId}`
           ),
+          trashedBoards: trashedEntry ? [trashedEntry, ...prevTrashed].slice(0, 40) : prevTrashed,
         };
       }, true);
-      showToast('Spatial Desk deleted', 'info');
+      showToast('Moved Spatial Desk to Recycle Bin', 'info');
     },
     [commitCanvas, showToast]
   );
@@ -5881,25 +6248,60 @@ export function StudyProvider({ children }: { children: React.ReactNode }) {
       mcqs,
       canvasWorkspace,
       preferences,
+      noteQuickCaptures,
+      noteCustomTemplates,
     };
-  }, [subjects, topics, scheduleConfig, resources, notes, a4Sheets, flashcards, mcqs, canvasWorkspace, preferences]);
+  }, [
+    subjects,
+    topics,
+    scheduleConfig,
+    resources,
+    notes,
+    a4Sheets,
+    flashcards,
+    mcqs,
+    canvasWorkspace,
+    preferences,
+    noteQuickCaptures,
+    noteCustomTemplates,
+  ]);
 
-  const applyFullStudyState = useCallback(async (next: FullStudyState) => {
-    await writeFullStudyState(next);
-    setSubjects(next.subjects);
-    setTopics(next.topics);
-    setScheduleConfig(next.scheduleConfig);
-    setResources(next.resources);
-    setNotes(next.notes);
-    setA4Sheets(next.a4Sheets);
-    setFlashcards(next.flashcards);
-    setMcqs(next.mcqs);
-    setCanvasWorkspace(next.canvasWorkspace);
-    setPreferences(next.preferences);
-  }, []);
+  const applyFullStudyState = useCallback(
+    async (
+      next: FullStudyState,
+      companionStorage?: Record<string, string> | null,
+      companionMode: BackupRestoreMode = 'replace'
+    ) => {
+      await writeFullStudyState(next);
+      setSubjects(next.subjects);
+      setTopics(next.topics);
+      setScheduleConfig(next.scheduleConfig);
+      setResources(next.resources);
+      setNotes(next.notes);
+      setA4Sheets(next.a4Sheets);
+      setFlashcards(next.flashcards);
+      setMcqs(next.mcqs);
+      setCanvasWorkspace(next.canvasWorkspace);
+      setPreferences(next.preferences);
+      if (Array.isArray(next.noteQuickCaptures)) {
+        setNoteQuickCaptures(next.noteQuickCaptures);
+      }
+      if (Array.isArray(next.noteCustomTemplates)) {
+        setNoteCustomTemplates(next.noteCustomTemplates);
+      }
+      if (companionStorage && Object.keys(companionStorage).length > 0) {
+        applyCompanionStorage(companionStorage, companionMode);
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(new Event('beliver-widgets-updated'));
+          window.dispatchEvent(new Event('beliver-widget-data-changed'));
+        }
+      }
+    },
+    []
+  );
 
   const exportBackupJson = useCallback(() => {
-    const archive = createArchiveV2(buildCurrentFullState());
+    const archive = createArchiveV3(buildCurrentFullState(), captureCompanionStorage());
     return JSON.stringify(archive);
   }, [buildCurrentFullState]);
 
@@ -5907,11 +6309,12 @@ export function StudyProvider({ children }: { children: React.ReactNode }) {
     async (passphrase?: string) => {
       await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
       const snapshot = buildCurrentFullState();
+      const companion = captureCompanionStorage();
       if (passphrase && passphrase.trim().length > 0) {
-        const encrypted = await encryptArchiveV2(snapshot, passphrase.trim());
+        const encrypted = await encryptArchiveV3(snapshot, passphrase.trim(), companion);
         return JSON.stringify(encrypted);
       }
-      const archive = createArchiveV2(snapshot);
+      const archive = await createArchiveV3Async(snapshot, companion);
       return JSON.stringify(archive);
     },
     [buildCurrentFullState]
@@ -5925,8 +6328,8 @@ export function StudyProvider({ children }: { children: React.ReactNode }) {
   );
 
   const unlockEncryptedBackup = useCallback(
-    async (envelope: BeliverEncryptedArchiveV2, passphrase: string) => {
-      return decryptArchiveV2(envelope, passphrase, buildCurrentFullState());
+    async (envelope: BeliverEncryptedArchiveEnvelope, passphrase: string) => {
+      return decryptArchiveV3(envelope, passphrase, buildCurrentFullState());
     },
     [buildCurrentFullState]
   );
@@ -5934,22 +6337,35 @@ export function StudyProvider({ children }: { children: React.ReactNode }) {
   const restoreBackupState = useCallback(
     async (
       incoming: FullStudyState,
-      options: { mode: BackupRestoreMode; modules: BackupModuleSelection }
+      options: {
+        mode: BackupRestoreMode;
+        modules: BackupModuleSelection;
+        companionStorage?: Record<string, string> | null;
+      }
     ) => {
       const current = buildCurrentFullState();
+      const currentCompanion = captureCompanionStorage();
       const safetyEntry: StoredCheckpointEntry = {
         id: `pre-${Date.now()}`,
         label: `Pre-Restore Safety (${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })})`,
         createdAt: Date.now(),
         reason: 'pre-restore',
-        counts: computeCountsFromState(current),
+        counts: computeCountsFromState(current, currentCompanion),
         state: current,
+        companionStorage: currentCompanion,
       };
       await savePreRestoreCheckpoint(safetyEntry);
       setHasPreRestoreCheckpoint(true);
 
       const next = mergeStudyStates(current, incoming, options);
-      await applyFullStudyState(next);
+      const shouldRestoreCompanion =
+        options.modules.companion !== false &&
+        Boolean(options.companionStorage && Object.keys(options.companionStorage).length > 0);
+      await applyFullStudyState(
+        next,
+        shouldRestoreCompanion ? options.companionStorage : undefined,
+        options.mode
+      );
       showToast(
         options.mode === 'merge'
           ? 'Selected modules smart-merged (pre-restore safety checkpoint saved)'
@@ -5966,7 +6382,7 @@ export function StudyProvider({ children }: { children: React.ReactNode }) {
       showToast('No pre-restore checkpoint available', 'info');
       return;
     }
-    await applyFullStudyState(safety.state);
+    await applyFullStudyState(safety.state, safety.companionStorage || null, 'replace');
     await clearPreRestoreCheckpoint();
     setHasPreRestoreCheckpoint(false);
     showToast('Reverted workspace to pre-restore checkpoint', 'success');
@@ -5975,6 +6391,7 @@ export function StudyProvider({ children }: { children: React.ReactNode }) {
   const saveQuickSnapshot = useCallback(
     async (label?: string) => {
       const current = buildCurrentFullState();
+      const companion = captureCompanionStorage();
       const entry: StoredCheckpointEntry = {
         id: `snap-${Date.now()}`,
         label:
@@ -5982,8 +6399,9 @@ export function StudyProvider({ children }: { children: React.ReactNode }) {
           `Snapshot · ${new Date().toLocaleDateString([], { month: 'short', day: '2-digit' })} ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`,
         createdAt: Date.now(),
         reason: 'manual',
-        counts: computeCountsFromState(current),
+        counts: computeCountsFromState(current, companion),
         state: current,
+        companionStorage: companion,
       };
       const updated = await saveBackupCheckpoint(entry);
       setBackupCheckpoints(updated);
@@ -5999,6 +6417,7 @@ export function StudyProvider({ children }: { children: React.ReactNode }) {
       await restoreBackupState(target.state, {
         mode: 'replace',
         modules: DEFAULT_MODULE_SELECTION,
+        companionStorage: target.companionStorage || null,
       });
     },
     [backupCheckpoints, restoreBackupState]
@@ -6022,6 +6441,7 @@ export function StudyProvider({ children }: { children: React.ReactNode }) {
       await restoreBackupState(inspected.state, {
         mode: 'replace',
         modules: DEFAULT_MODULE_SELECTION,
+        companionStorage: inspected.companionStorage || null,
       });
     },
     [inspectBackupFile, restoreBackupState]
@@ -6096,6 +6516,9 @@ export function StudyProvider({ children }: { children: React.ReactNode }) {
       recycleBinItems,
       restoreFromRecycleBin,
       deletePermanentlyFromRecycleBin,
+      restoreManyFromRecycleBin,
+      deleteManyFromRecycleBin,
+      purgeExpiredRecycleBin,
       emptyRecycleBin,
       createNote,
       updateNote,
@@ -6181,6 +6604,7 @@ export function StudyProvider({ children }: { children: React.ReactNode }) {
       restoreClosedFloatingWindow,
       saveWorkspacePreset,
       restoreWorkspacePreset,
+      updateWorkspacePresetSnapshot,
       renameWorkspacePreset,
       deleteWorkspacePreset,
       applyWorkspaceTemplate,

@@ -101,6 +101,12 @@ import {
   parseStudyUrl,
   sanitizeExternalUrl,
 } from '../../lib/urlHelpers';
+import { captureNativeScreenRegion, isNativeAndroid } from '../../lib/androidBridge';
+import {
+  analyzeFramePixelsForBlankPure,
+  computeSlotCropRect,
+  computeThumbLetterboxCropRect,
+} from '../../lib/youtubeFrameCapture';
 import type { CanvasTab, PdfHighlightAnnotation, StudyResource } from '../../types/study';
 import { NoteTtsControlBar } from '../notes/NoteTtsControlBar';
 import { CanvasBrowserHome } from './CanvasBrowserHome';
@@ -130,12 +136,32 @@ function escapeAttrAndHtml(raw: string): string {
     .replace(/'/g, '&#39;');
 }
 
-async function normalizeFrameToJpegDataUrl(srcUrl: string): Promise<string> {
+function isCanvasCtxBlank(ctx: CanvasRenderingContext2D, w: number, h: number): boolean {
+  try {
+    const imgData = ctx.getImageData(0, 0, Math.max(1, w), Math.max(1, h));
+    return analyzeFramePixelsForBlankPure(imgData.data, imgData.width, imgData.height).isBlank;
+  } catch {
+    return false;
+  }
+}
+
+async function normalizeFrameToJpegDataUrl(
+  srcUrl: string,
+  options?: { rejectBlank?: boolean; cropLetterbox4x3?: boolean }
+): Promise<string> {
   return new Promise((resolve, reject) => {
     const img = new Image();
+    if (/^https?:\/\//i.test(srcUrl)) {
+      img.crossOrigin = 'anonymous';
+    }
     img.onload = () => {
-      const targetW = Math.min(860, img.naturalWidth || 640);
-      const ratio = (img.naturalHeight || 360) / Math.max(1, img.naturalWidth || 640);
+      const rawW = img.naturalWidth || 640;
+      const rawH = img.naturalHeight || 360;
+      const crop = options?.cropLetterbox4x3
+        ? computeThumbLetterboxCropRect(rawW, rawH)
+        : { sx: 0, sy: 0, sw: rawW, sh: rawH };
+      const targetW = Math.min(860, crop.sw);
+      const ratio = crop.sh / Math.max(1, crop.sw);
       const targetH = Math.max(120, Math.round(targetW * ratio));
       const canvas = document.createElement('canvas');
       canvas.width = targetW;
@@ -145,8 +171,16 @@ async function normalizeFrameToJpegDataUrl(srcUrl: string): Promise<string> {
         resolve(srcUrl);
         return;
       }
-      ctx.drawImage(img, 0, 0, targetW, targetH);
-      resolve(canvas.toDataURL('image/jpeg', 0.9));
+      ctx.drawImage(img, crop.sx, crop.sy, crop.sw, crop.sh, 0, 0, targetW, targetH);
+      if (options?.rejectBlank !== false && isCanvasCtxBlank(ctx, targetW, targetH)) {
+        reject(new Error('Captured frame was blank or black'));
+        return;
+      }
+      try {
+        resolve(canvas.toDataURL('image/jpeg', 0.9));
+      } catch {
+        resolve(srcUrl);
+      }
     };
     img.onerror = () => reject(new Error('Could not decode video frame image'));
     img.src = srcUrl;
@@ -246,51 +280,72 @@ async function captureYoutubeSlotLiveFrame(slotEl: HTMLElement | null): Promise<
   video.muted = true;
   video.playsInline = true;
   video.srcObject = stream;
-  await new Promise<void>((resolve, reject) => {
-    const timeout = window.setTimeout(() => reject(new Error('Frame read timeout')), 3000);
-    video.onloadeddata = () => {
-      window.clearTimeout(timeout);
-      void video
-        .play()
-        .then(() => window.requestAnimationFrame(() => window.requestAnimationFrame(() => resolve())))
-        .catch(() => resolve());
-    };
-  });
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const timeout = window.setTimeout(() => reject(new Error('Frame read timeout')), 3000);
+      const completeReady = () => {
+        window.clearTimeout(timeout);
+        void video
+          .play()
+          .then(() => window.requestAnimationFrame(() => window.requestAnimationFrame(() => resolve())))
+          .catch(() => resolve());
+      };
+      if (video.readyState >= 2) {
+        completeReady();
+      } else {
+        video.onloadeddata = completeReady;
+      }
+    });
 
-  const vw = video.videoWidth || 0;
-  const vh = video.videoHeight || 0;
-  if (vw < 16 || vh < 16) {
+    const vw = video.videoWidth || 0;
+    const vh = video.videoHeight || 0;
+    if (vw < 16 || vh < 16) {
+      return null;
+    }
+
+    let sx = 0;
+    let sy = 0;
+    let sw = vw;
+    let sh = vh;
+    let targetW = Math.min(860, sw);
+    let targetH = Math.max(120, Math.round((targetW * sh) / Math.max(1, sw)));
+
+    if (!croppedViaRegion && (surface === 'browser' || !surface)) {
+      const computed = computeSlotCropRect(
+        { left: rect.left, top: rect.top, width: rect.width, height: rect.height },
+        window.innerWidth,
+        window.innerHeight,
+        vw,
+        vh,
+        860
+      );
+      if (computed) {
+        sx = computed.sx;
+        sy = computed.sy;
+        sw = computed.sw;
+        sh = computed.sh;
+        targetW = computed.targetW;
+        targetH = computed.targetH;
+      }
+    }
+
+    const canvas = document.createElement('canvas');
+    canvas.width = targetW;
+    canvas.height = targetH;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      return null;
+    }
+    ctx.drawImage(video, sx, sy, sw, sh, 0, 0, targetW, targetH);
+    // Reject solid-black DRM/surface or blank unrendered live captures so pipeline falls through to storyboard frame
+    if (isCanvasCtxBlank(ctx, targetW, targetH)) {
+      return null;
+    }
+    return canvas.toDataURL('image/jpeg', 0.9);
+  } finally {
+    video.onloadeddata = null;
     video.srcObject = null;
-    return null;
   }
-
-  let sx = 0;
-  let sy = 0;
-  let sw = vw;
-  let sh = vh;
-
-  if (!croppedViaRegion && (surface === 'browser' || !surface)) {
-    const scaleX = vw / Math.max(1, window.innerWidth);
-    const scaleY = vh / Math.max(1, window.innerHeight);
-    sx = Math.max(0, Math.round(rect.left * scaleX));
-    sy = Math.max(0, Math.round(rect.top * scaleY));
-    sw = Math.max(16, Math.min(vw - sx, Math.round(rect.width * scaleX)));
-    sh = Math.max(16, Math.min(vh - sy, Math.round(rect.height * scaleY)));
-  }
-
-  const targetW = Math.min(860, sw);
-  const targetH = Math.max(120, Math.round((targetW * sh) / Math.max(1, sw)));
-  const canvas = document.createElement('canvas');
-  canvas.width = targetW;
-  canvas.height = targetH;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) {
-    video.srcObject = null;
-    return null;
-  }
-  ctx.drawImage(video, sx, sy, sw, sh, 0, 0, targetW, targetH);
-  video.srcObject = null;
-  return canvas.toDataURL('image/jpeg', 0.9);
 }
 
 const PLAYBACK_RATES = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.5, 3, 4] as const;
@@ -563,65 +618,149 @@ export function CanvasYoutubePane({
     setCapturingShot(true);
     try {
       let dataUrl = '';
-      let captureSource: 'video' | 'live_tab' | 'stream' | 'storyboard' | 'thumbnail' = 'video';
+      let captureSource: 'video' | 'native_pixelcopy' | 'live_tab' | 'stream' | 'storyboard' | 'thumbnail' = 'video';
 
       if (directVideo && htmlVideoRef.current) {
         const vid = htmlVideoRef.current;
-        const w = Math.min(860, vid.videoWidth || 640);
-        const h = Math.max(120, Math.round(w * ((vid.videoHeight || 360) / Math.max(1, vid.videoWidth || 640))));
-        const canvas = document.createElement('canvas');
-        canvas.width = w;
-        canvas.height = h;
-        const ctx = canvas.getContext('2d');
-        if (ctx) {
-          ctx.drawImage(vid, 0, 0, w, h);
-          dataUrl = canvas.toDataURL('image/jpeg', 0.9);
-          captureSource = 'video';
+        if (vid.readyState >= 2 && vid.videoWidth >= 16) {
+          const w = Math.min(860, vid.videoWidth || 640);
+          const h = Math.max(120, Math.round(w * ((vid.videoHeight || 360) / Math.max(1, vid.videoWidth || 640))));
+          const canvas = document.createElement('canvas');
+          canvas.width = w;
+          canvas.height = h;
+          const ctx = canvas.getContext('2d');
+          if (ctx) {
+            try {
+              ctx.drawImage(vid, 0, 0, w, h);
+              if (!isCanvasCtxBlank(ctx, w, h)) {
+                dataUrl = canvas.toDataURL('image/jpeg', 0.9);
+                captureSource = 'video';
+              }
+            } catch {
+              // Tainted CORS video stream; let fallback proceed instead of failing
+            }
+          }
         }
       } else if (parsed?.youtubeVideoId) {
-        try {
-          const liveFrame = await captureYoutubeSlotLiveFrame(slotRef.current);
-          if (liveFrame) {
-            dataUrl = liveFrame;
-            captureSource = 'live_tab';
+        // Tier 1 (Android APK): Capture actual live hardware-composited video pixels via PixelCopy
+        if (isNativeAndroid() && slotRef.current) {
+          try {
+            const rect = slotRef.current.getBoundingClientRect();
+            const nativeShot = await captureNativeScreenRegion({
+              x: rect.left,
+              y: rect.top,
+              width: rect.width,
+              height: rect.height,
+              viewportWidth: window.innerWidth,
+              viewportHeight: window.innerHeight,
+              maxWidth: 860,
+              quality: 88,
+            });
+            if (nativeShot) {
+              try {
+                dataUrl = await normalizeFrameToJpegDataUrl(nativeShot, { rejectBlank: true });
+                captureSource = 'native_pixelcopy';
+              } catch {
+                // PixelCopy produced a solid-black DRM surface or blank overlay; continue to storyboard
+              }
+            }
+          } catch {
+            // Fall through to live tab / timestamp frame extractor
           }
-        } catch {
-          // User declined or iframe policy blocked display-capture; try server timestamp frame extractor
         }
 
+        // Tier 2 (Web/Desktop): Live tab pixel capture cropped to exact player slot
+        if (!dataUrl) {
+          try {
+            const liveFrame = await captureYoutubeSlotLiveFrame(slotRef.current);
+            if (liveFrame) {
+              dataUrl = liveFrame;
+              captureSource = 'live_tab';
+            }
+          } catch {
+            // User declined or iframe policy blocked display-capture; try server timestamp frame extractor
+          }
+        }
+
+        // Tier 3: Server timestamp frame extractor (storyboard / stream seek at exact `secs`)
         if (!dataUrl) {
           const ytFrameUrl = resolveApiUrl(
             `/api/yt/frame?id=${encodeURIComponent(parsed.youtubeVideoId)}&t=${secs}`
           );
           if (ytFrameUrl) {
-            const res = await fetch(ytFrameUrl);
-            const json = (await res.json()) as {
-              ok?: boolean;
-              dataUrl?: string;
-              frameSource?: 'stream' | 'storyboard' | 'thumbnail';
-              error?: string;
-            };
-            if (!res.ok || !json.ok || !json.dataUrl) {
-              throw new Error(json.error || 'Could not capture video frame');
+            try {
+              const res = await fetch(ytFrameUrl);
+              const json = (await res.json()) as {
+                ok?: boolean;
+                dataUrl?: string;
+                frameSource?: 'stream' | 'storyboard' | 'thumbnail';
+                error?: string;
+              };
+              if (res.ok && json.ok && json.dataUrl) {
+                dataUrl = await normalizeFrameToJpegDataUrl(json.dataUrl, {
+                  rejectBlank: true,
+                  cropLetterbox4x3: json.frameSource === 'thumbnail',
+                });
+                captureSource = json.frameSource || 'thumbnail';
+              }
+            } catch {
+              // Fall through to thumbnail proxy/normalized fallback
             }
-            dataUrl = await normalizeFrameToJpegDataUrl(json.dataUrl);
-            captureSource = json.frameSource || 'thumbnail';
-          } else {
-            dataUrl = `https://i.ytimg.com/vi/${encodeURIComponent(parsed.youtubeVideoId)}/hqdefault.jpg`;
-            captureSource = 'thumbnail';
+          }
+        }
+
+        // Tier 4: Offline-normalized thumbnail fallback (prefers /api/yt/thumb & center-crops 4:3 bars)
+        if (!dataUrl) {
+          const thumbApi = resolveApiUrl(`/api/yt/thumb?id=${encodeURIComponent(parsed.youtubeVideoId)}`);
+          if (thumbApi) {
+            try {
+              const r = await fetch(thumbApi);
+              const json = (await r.json()) as { ok?: boolean; dataUrl?: string };
+              if (r.ok && json.ok && json.dataUrl) {
+                dataUrl = await normalizeFrameToJpegDataUrl(json.dataUrl, {
+                  rejectBlank: true,
+                  cropLetterbox4x3: true,
+                });
+                captureSource = 'thumbnail';
+              }
+            } catch {
+              // Try direct ytimg candidates below
+            }
+          }
+          if (!dataUrl) {
+            let sawExplicitBlankFrame = false;
+            for (const variant of ['mqdefault.jpg', 'hqdefault.jpg']) {
+              const directThumb = `https://i.ytimg.com/vi/${encodeURIComponent(parsed.youtubeVideoId)}/${variant}`;
+              try {
+                dataUrl = await normalizeFrameToJpegDataUrl(directThumb, {
+                  rejectBlank: true,
+                  cropLetterbox4x3: variant === 'hqdefault.jpg',
+                });
+                captureSource = 'thumbnail';
+                break;
+              } catch (err) {
+                if (err instanceof Error && err.message.includes('blank')) {
+                  sawExplicitBlankFrame = true;
+                }
+              }
+            }
+            if (!dataUrl && !sawExplicitBlankFrame) {
+              dataUrl = `https://i.ytimg.com/vi/${encodeURIComponent(parsed.youtubeVideoId)}/mqdefault.jpg`;
+              captureSource = 'thumbnail';
+            }
           }
         }
       }
 
       if (!dataUrl) {
-        throw new Error('No video frame available to capture');
+        throw new Error('No non-blank video frame available to capture');
       }
 
-      const figureHtml = `<figure class="my-2 block max-w-md" contenteditable="false"><img src="${dataUrl}" alt="${escapeAttrAndHtml(tab.title)} frame at ${stamp}" class="w-full max-w-md rounded-lg border border-slate-200 dark:border-slate-700 block"/><figcaption data-yt-seek="${secs}" data-yt-tab-id="${escapeAttrAndHtml(tab.id)}" data-yt-url="${escapeAttrAndHtml(safeUrl || '')}" title="Jump to ${stamp}" style="text-decoration:none" class="mt-0.5 text-[10px] leading-tight font-mono text-slate-400 dark:text-slate-500 cursor-pointer select-none inline-block">${stamp}</figcaption></figure><p data-after-block="true"><br/></p>`;
+      const figureHtml = `<figure class="my-2 block max-w-md" contenteditable="false" data-yt-capture-source="${captureSource}"><img src="${dataUrl}" alt="${escapeAttrAndHtml(tab.title)} frame at ${stamp}" class="w-full max-w-md rounded-lg border border-slate-200 dark:border-slate-700 block"/><figcaption data-yt-seek="${secs}" data-yt-tab-id="${escapeAttrAndHtml(tab.id)}" data-yt-url="${escapeAttrAndHtml(safeUrl || '')}" title="Jump to ${stamp}" style="text-decoration:none" class="mt-0.5 text-[10px] leading-tight font-mono text-slate-400 dark:text-slate-500 cursor-pointer select-none inline-block">${stamp}</figcaption></figure><p data-after-block="true"><br/></p>`;
       appendHtmlToNote(activeNote.id, figureHtml);
       if (captureSource === 'thumbnail') {
         showToast(
-          `Saved cover frame (${stamp}) — open in standalone tab/PWA & allow Tab Share for live YouTube video frames`,
+          `Saved cover thumbnail (${stamp}) — live frame capture unavailable in this preview`,
           'info'
         );
       } else {

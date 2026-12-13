@@ -25,9 +25,11 @@ import {
   Lock,
   Maximize2,
   Minimize2,
+  Pencil,
   PenTool,
   Plus,
   Presentation,
+  RefreshCw,
   Search,
   Sparkles,
   Star,
@@ -63,7 +65,10 @@ import {
   computeDefaultLaunchpadFloatRect,
   type WorkspaceBounds,
 } from '../../lib/canvasWindowManager';
-import { deriveOpenCanvasStageState } from '../../lib/openCanvasEngine';
+import {
+  deriveOpenCanvasStageState,
+  summarizeOpenCanvasSavedGroupPure,
+} from '../../lib/openCanvasEngine';
 import {
   BROWSER_HOME_SENTINEL,
   readPreferredSearchEngine,
@@ -158,6 +163,8 @@ export function CanvasFullLaunchpad({
     deleteCustomQuest,
     restoreWorkspacePreset,
     saveWorkspacePreset,
+    updateWorkspacePresetSnapshot,
+    renameWorkspacePreset,
     deleteWorkspacePreset,
     applyWorkspaceTemplate,
     focusOpenCanvasSlot,
@@ -246,6 +253,8 @@ export function CanvasFullLaunchpad({
   const [quickCreator, setQuickCreator] = useState<'none' | 'note' | 'flashcard' | 'mcq'>('none');
   const [quickTitle, setQuickTitle] = useState('');
   const [saveGroupDraft, setSaveGroupDraft] = useState('');
+  const [editingGroupId, setEditingGroupId] = useState<string | null>(null);
+  const [editingGroupName, setEditingGroupName] = useState('');
 
   useEffect(() => {
     patchSectionMemory('canvas', {
@@ -1599,11 +1608,21 @@ export function CanvasFullLaunchpad({
                 </div>
               )}
 
-              {runningDerived.splitTabIds.length >= 2 && (
+              {(runningDerived.splitTabIds.length +
+                runningDerived.floatingWindows.length +
+                runningDerived.dockedTabIds.length >=
+                2 ||
+                runningDerived.floatingWindows.length >= 1 ||
+                runningDerived.dockedTabIds.length >= 1) && (
                 <form
                   onSubmit={(e) => {
                     e.preventDefault();
-                    const fallbackName = `Study Group — ${runningDerived.splitTabIds
+                    const allIds = [
+                      ...runningDerived.splitTabIds,
+                      ...runningDerived.floatingWindows.map((fw) => fw.tabId),
+                      ...runningDerived.dockedTabIds,
+                    ];
+                    const fallbackName = `Study Group — ${allIds
                       .slice(0, 2)
                       .map((id) => runningTabs.find((t) => t.id === id)?.title || '')
                       .filter(Boolean)
@@ -1619,7 +1638,7 @@ export function CanvasFullLaunchpad({
                     data-testid="launchpad-save-group-input"
                     value={saveGroupDraft}
                     onChange={(e) => setSaveGroupDraft(e.target.value)}
-                    placeholder="Save current split arrangement as Study Group..."
+                    placeholder="Save current split, floating & docked layout as Study Group..."
                     className="flex-1 min-w-[180px] px-2.5 py-1.5 rounded-lg border border-[var(--theme-border)] bg-[var(--theme-bg-surface)] text-xs"
                   />
                   <button
@@ -1961,49 +1980,146 @@ export function CanvasFullLaunchpad({
                   </div>
                 ) : (
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
-                    {savedWorkspaces.map((preset) => (
-                      <div
-                        key={preset.id}
-                        className="p-3 rounded-xl border border-[var(--theme-border)] bg-[var(--theme-bg-surface)] hover:border-[var(--theme-accent)] flex items-center justify-between gap-2"
-                      >
-                        <button
-                          type="button"
-                          onClick={() => {
-                            restoreWorkspacePreset(preset.id);
-                            handleClose();
-                          }}
-                          className="min-w-0 flex-1 text-left cursor-pointer"
+                    {savedWorkspaces.map((preset) => {
+                      const summary = summarizeOpenCanvasSavedGroupPure(
+                        preset,
+                        canvasWorkspace.tabs
+                      );
+                      const isEditing = editingGroupId === preset.id;
+                      return (
+                        <div
+                          key={preset.id}
+                          data-testid={`launchpad-saved-group-${preset.id}`}
+                          className="p-3 rounded-xl border border-[var(--theme-border)] bg-[var(--theme-bg-surface)] hover:border-[var(--theme-accent)] space-y-2"
                         >
-                          <div className="text-xs font-semibold truncate">{preset.name}</div>
-                          <div className="text-[11px] text-[var(--theme-text-muted)] mt-0.5 tabular-nums">
-                            {preset.paneTabIds.filter(Boolean).length} panes · Saved{' '}
-                            {new Date(preset.createdAt).toLocaleDateString()}
+                          <div className="flex items-start justify-between gap-2">
+                            {isEditing ? (
+                              <form
+                                className="flex-1 flex items-center gap-1.5"
+                                onSubmit={(e) => {
+                                  e.preventDefault();
+                                  const nextName = editingGroupName.trim();
+                                  if (nextName) renameWorkspacePreset(preset.id, nextName);
+                                  setEditingGroupId(null);
+                                }}
+                              >
+                                <input
+                                  type="text"
+                                  autoFocus
+                                  value={editingGroupName}
+                                  onChange={(e) => setEditingGroupName(e.target.value)}
+                                  className="flex-1 px-2 py-1 rounded-lg border border-[var(--theme-accent)] bg-[var(--theme-bg-elevated)] text-xs focus:outline-none"
+                                />
+                                <button
+                                  type="submit"
+                                  aria-label="Save study group name"
+                                  className="p-1 rounded-lg bg-[var(--theme-accent)] text-white cursor-pointer"
+                                >
+                                  <Check className="w-3.5 h-3.5" />
+                                </button>
+                              </form>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  restoreWorkspacePreset(preset.id);
+                                  handleClose();
+                                }}
+                                className="min-w-0 flex-1 text-left cursor-pointer"
+                              >
+                                <div className="text-xs font-semibold truncate">{preset.name}</div>
+                                <div className="text-[11px] text-[var(--theme-text-muted)] mt-0.5 tabular-nums">
+                                  {`${[
+                                    summary.splitCount > 0 ? `${summary.splitCount} split` : null,
+                                    summary.floatingCount > 0
+                                      ? `${summary.floatingCount} floating`
+                                      : null,
+                                    summary.dockedCount > 0
+                                      ? `${summary.dockedCount} docked`
+                                      : null,
+                                  ]
+                                    .filter(Boolean)
+                                    .join(' · ') || '0 windows'} · Saved ${new Date(preset.createdAt).toLocaleDateString()}`}
+                                </div>
+                              </button>
+                            )}
+                            {!isEditing && (
+                              <div className="flex items-center gap-1 shrink-0">
+                                <button
+                                  type="button"
+                                  aria-label={`Update ${preset.name} with current layout`}
+                                  onClick={() => updateWorkspacePresetSnapshot(preset.id)}
+                                  className="p-1.5 rounded-lg text-[var(--theme-text-muted)] hover:text-[var(--theme-accent)] cursor-pointer"
+                                  title="Update with current Split + Floating + Dock layout"
+                                >
+                                  <RefreshCw className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  aria-label={`Rename ${preset.name}`}
+                                  onClick={() => {
+                                    setEditingGroupId(preset.id);
+                                    setEditingGroupName(preset.name);
+                                  }}
+                                  className="p-1.5 rounded-lg text-[var(--theme-text-muted)] hover:text-[var(--theme-accent)] cursor-pointer"
+                                  title="Rename saved Study Group"
+                                >
+                                  <Pencil className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  aria-label={`Delete study group ${preset.name}`}
+                                  onClick={() => deleteWorkspacePreset(preset.id)}
+                                  className="p-1.5 rounded-lg text-[var(--theme-text-muted)] hover:text-rose-500 cursor-pointer"
+                                  title="Delete saved Study Group"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  aria-label={`Launch ${preset.name}`}
+                                  onClick={() => {
+                                    restoreWorkspacePreset(preset.id);
+                                    handleClose();
+                                  }}
+                                  className="p-1.5 rounded-lg text-[var(--theme-accent)] hover:bg-[var(--theme-accent)]/10 cursor-pointer"
+                                >
+                                  <ArrowRight className="w-4 h-4" />
+                                </button>
+                              </div>
+                            )}
                           </div>
-                        </button>
-                        <div className="flex items-center gap-1 shrink-0">
-                          <button
-                            type="button"
-                            aria-label={`Delete study group ${preset.name}`}
-                            onClick={() => deleteWorkspacePreset(preset.id)}
-                            className="p-1.5 rounded-lg text-[var(--theme-text-muted)] hover:text-rose-500 cursor-pointer"
-                            title="Delete saved Study Group"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                          <button
-                            type="button"
-                            aria-label={`Launch ${preset.name}`}
-                            onClick={() => {
-                              restoreWorkspacePreset(preset.id);
-                              handleClose();
-                            }}
-                            className="p-1.5 rounded-lg text-[var(--theme-accent)] hover:bg-[var(--theme-accent)]/10 cursor-pointer"
-                          >
-                            <ArrowRight className="w-4 h-4" />
-                          </button>
+                          {summary.totalCount > 0 && (
+                            <div className="flex flex-wrap gap-1">
+                              {summary.splitTitles.map((title, i) => (
+                                <span
+                                  key={`s-${i}`}
+                                  className="text-[10px] px-1.5 py-0.5 rounded bg-indigo-500/12 text-indigo-600 dark:text-indigo-300 border border-indigo-500/20 max-w-[150px] truncate"
+                                >
+                                  Split: {title}
+                                </span>
+                              ))}
+                              {summary.floatingTitles.map((title, i) => (
+                                <span
+                                  key={`f-${i}`}
+                                  className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/12 text-amber-700 dark:text-amber-300 border border-amber-500/20 max-w-[150px] truncate"
+                                >
+                                  Float: {title}
+                                </span>
+                              ))}
+                              {summary.dockedTitles.map((title, i) => (
+                                <span
+                                  key={`d-${i}`}
+                                  className="text-[10px] px-1.5 py-0.5 rounded bg-cyan-500/12 text-cyan-700 dark:text-cyan-300 border border-cyan-500/20 max-w-[150px] truncate"
+                                >
+                                  Dock: {title}
+                                </span>
+                              ))}
+                            </div>
+                          )}
                         </div>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
               </div>

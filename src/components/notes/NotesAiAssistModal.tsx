@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { Check, Copy, Loader2, Sparkles, UserCog, X } from 'lucide-react';
 import { assistNoteTextViaApi } from '../../lib/aiClient';
 import { renderMathAndDiagramsInElement, sanitizeNoteHtml } from '../../lib/renderRichText';
+import { setNativeWebViewOverlayLock } from '../canvas/webDriveSessionRegistry';
 import {
   AI_ASSIST_ACTIONS,
   NOTES_PERSONA_PRESETS,
@@ -43,9 +44,15 @@ export function NotesAiAssistModal({
   const [errorMsg, setErrorMsg] = useState('');
   const [previewHtml, setPreviewHtml] = useState('');
   const previewRef = useRef<HTMLDivElement | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
-    if (!open) return;
+    setNativeWebViewOverlayLock('notes-ai-assist', open);
+    if (!open) {
+      abortRef.current?.abort();
+      setLoading(false);
+      return;
+    }
     setAction(initialAction || 'Explain This');
     setErrorMsg('');
     setPreviewHtml('');
@@ -65,7 +72,25 @@ export function NotesAiAssistModal({
       setPresetId('scholar');
       setCustomPersona('');
     }
-  }, [open, initialAction, savedPersona]);
+
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        abortRef.current?.abort();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [open, initialAction, savedPersona, onClose]);
+
+  useEffect(() => {
+    return () => {
+      setNativeWebViewOverlayLock('notes-ai-assist', false);
+      abortRef.current?.abort();
+    };
+  }, []);
 
   useEffect(() => {
     if (previewHtml && previewRef.current) {
@@ -78,6 +103,11 @@ export function NotesAiAssistModal({
   const activePersonaStr = resolveNotesPersonaInstruction(presetId, customPersona);
   const currentPresetMeta = NOTES_PERSONA_PRESETS.find((p) => p.id === presetId);
 
+  const handleCloseSafely = () => {
+    abortRef.current?.abort();
+    onClose();
+  };
+
   const handleGenerate = async (e?: React.FormEvent) => {
     e?.preventDefault();
     if (!selectedText.trim()) {
@@ -85,6 +115,9 @@ export function NotesAiAssistModal({
       return;
     }
     onSavePersona(activePersonaStr);
+    abortRef.current?.abort();
+    const ctrl = new AbortController();
+    abortRef.current = ctrl;
     setLoading(true);
     setErrorMsg('');
     try {
@@ -94,14 +127,24 @@ export function NotesAiAssistModal({
         extra: extra.trim(),
         personaInstruction: activePersonaStr,
         thinkingMode: 'auto',
+        signal: ctrl.signal,
       });
+      if (ctrl.signal.aborted) return;
       const stripped = rawHtml.replace(/^```html\s*/i, '').replace(/```\s*$/g, '').trim();
       const clean = sanitizeNoteHtml(stripped);
       if (!clean) throw new Error('AI returned empty content.');
       setPreviewHtml(clean);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'AI Assist failed.');
+      const isAbort =
+        ctrl.signal.aborted ||
+        (err instanceof Error && (err.name === 'AbortError' || /abort|cancelled/i.test(err.message)));
+      if (!isAbort) {
+        setErrorMsg(err instanceof Error ? err.message : 'AI Assist failed.');
+      }
     } finally {
+      if (abortRef.current === ctrl) {
+        abortRef.current = null;
+      }
       setLoading(false);
     }
   };
@@ -122,9 +165,15 @@ export function NotesAiAssistModal({
   return (
     <div
       data-testid="notes-ai-assist-modal"
-      className="no-print fixed inset-0 z-50 bg-slate-950/80 flex items-center justify-center p-3 sm:p-4"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Notes AI Assist — Review Before Insert"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) handleCloseSafely();
+      }}
+      className="no-print fixed inset-0 z-[82] bg-slate-900/28 dark:bg-slate-950/42 backdrop-blur-[6px] flex items-center justify-center p-3 sm:p-4"
     >
-      <div className="w-full max-w-2xl max-h-[90vh] flex flex-col rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 shadow-2xl overflow-hidden">
+      <div className="w-full max-w-2xl max-h-[90vh] flex flex-col rounded-2xl bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border border-slate-200/90 dark:border-slate-700/80 shadow-2xl overflow-hidden">
         <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2 shrink-0">
           <div className="flex items-center gap-2.5 min-w-0">
             <span className="w-8 h-8 rounded-xl bg-gradient-to-br from-indigo-600 to-violet-600 text-white flex items-center justify-center shrink-0">
@@ -158,7 +207,7 @@ export function NotesAiAssistModal({
             <button
               type="button"
               aria-label="Close AI Assist Modal"
-              onClick={onClose}
+              onClick={handleCloseSafely}
               className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-white cursor-pointer"
             >
               <X className="w-4 h-4" />
@@ -219,7 +268,7 @@ export function NotesAiAssistModal({
                 value={customPersona}
                 onChange={(e) => setCustomPersona(e.target.value)}
                 placeholder="Optional custom persona instructions (e.g. Include ICAI section references)..."
-                className="w-full px-3 py-1.5 rounded-lg border text-xs"
+                className="w-full px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 text-xs"
               />
             </div>
           )}
@@ -230,7 +279,7 @@ export function NotesAiAssistModal({
                 <label className="block text-[11px] font-bold uppercase text-slate-500 mb-1">
                   Source Text Excerpt
                 </label>
-                <div className="p-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-955/50 text-xs text-slate-600 dark:text-slate-300 max-h-24 overflow-y-auto whitespace-pre-wrap">
+                <div className="p-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 text-xs text-slate-600 dark:text-slate-300 max-h-24 overflow-y-auto whitespace-pre-wrap">
                   {selectedText || 'No text found in current note.'}
                 </div>
               </div>
@@ -247,7 +296,7 @@ export function NotesAiAssistModal({
                     id="notes-ai-action-select"
                     value={action}
                     onChange={(e) => setAction(e.target.value)}
-                    className="w-full px-3 py-2 rounded-xl border text-xs font-semibold"
+                    className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 text-xs font-semibold"
                   >
                     {AI_ASSIST_ACTIONS.map((a) => (
                       <option key={a.value} value={a.value}>
@@ -270,7 +319,7 @@ export function NotesAiAssistModal({
                     value={extra}
                     onChange={(e) => setExtra(e.target.value)}
                     placeholder="e.g. Add journal entry example or statutory limit..."
-                    className="w-full px-3 py-2 rounded-xl border text-xs"
+                    className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 text-xs"
                   />
                 </div>
               </div>
@@ -284,8 +333,8 @@ export function NotesAiAssistModal({
               <div className="flex items-center justify-end gap-2 pt-1">
                 <button
                   type="button"
-                  onClick={onClose}
-                  className="px-3 py-2 rounded-xl text-xs font-semibold text-slate-500 hover:text-slate-800 cursor-pointer"
+                  onClick={handleCloseSafely}
+                  className="px-3 py-2 rounded-xl text-xs font-semibold text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 cursor-pointer"
                 >
                   Cancel
                 </button>
@@ -311,7 +360,7 @@ export function NotesAiAssistModal({
               <div
                 ref={previewRef}
                 data-testid="notes-ai-assist-preview"
-                className="note-editor-surface rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-955/50 p-4 max-h-72 overflow-y-auto text-xs"
+                className="note-editor-surface rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 p-4 max-h-72 overflow-y-auto text-xs"
                 dangerouslySetInnerHTML={{ __html: previewHtml }}
               />
 
@@ -327,8 +376,8 @@ export function NotesAiAssistModal({
                 <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
-                    onClick={onClose}
-                    className="px-3 py-2 rounded-xl text-xs font-bold text-slate-500 hover:text-slate-800 cursor-pointer"
+                    onClick={handleCloseSafely}
+                    className="px-3 py-2 rounded-xl text-xs font-bold text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 cursor-pointer"
                   >
                     Discard
                   </button>

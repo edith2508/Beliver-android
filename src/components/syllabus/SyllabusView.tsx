@@ -31,6 +31,7 @@ import {
   X,
 } from 'lucide-react';
 import { useStudy } from '../../context/StudyContext';
+import { NumericDraftInput } from '../common/NumericDraftInput';
 import { exportSyllabusRoadmapToPdf } from '../../lib/pdfExport';
 import {
   buildSyllabusMonthMatrix,
@@ -1587,13 +1588,15 @@ export function SyllabusView() {
                 />
                 <div className="flex items-center gap-2">
                   <label className="text-xs text-slate-500">Hours:</label>
-                  <input
-                    type="number"
+                  <NumericDraftInput
                     min={0.5}
                     max={40}
                     step={0.5}
+                    allowDecimal
+                    fallback={2}
+                    aria-label="New topic estimated hours"
                     value={newTopicHours}
-                    onChange={(e) => setNewTopicHours(Number(e.target.value))}
+                    onValueChange={(next) => setNewTopicHours(next)}
                     className="w-20 px-2 py-1 text-xs rounded-lg border"
                   />
                 </div>
@@ -3066,13 +3069,15 @@ export function SyllabusView() {
               placeholder="Unit / Module"
             />
             <div className="grid grid-cols-3 gap-2">
-              <input
-                type="number"
+              <NumericDraftInput
                 min={0.5}
                 max={40}
                 step={0.5}
+                allowDecimal
+                fallback={1}
+                aria-label="Topic estimated hours"
                 value={editingTopic.hours}
-                onChange={(e) => setEditingTopic({ ...editingTopic, hours: Math.max(0.5, Number(e.target.value) || 1) })}
+                onValueChange={(next) => setEditingTopic({ ...editingTopic, hours: next })}
                 className="px-2 py-1.5 text-xs rounded-lg border"
               />
               <select
@@ -3345,12 +3350,13 @@ export function SyllabusView() {
                 <div className="space-y-2">
                   <div>
                     <label className="block text-xs font-semibold mb-1">Max Revisions Per Day (Cap)</label>
-                    <input
-                      type="number"
+                    <NumericDraftInput
                       min={1}
                       max={25}
+                      fallback={6}
+                      aria-label="Max revisions per day cap"
                       value={scheduleConfig.dailyRevisionCap}
-                      onChange={(e) => updateScheduleConfig({ dailyRevisionCap: Math.max(1, Number(e.target.value) || 6) })}
+                      onValueChange={(next) => updateScheduleConfig({ dailyRevisionCap: next })}
                       className="w-full px-3 py-2 text-xs rounded-lg border font-mono"
                     />
                   </div>
@@ -3398,13 +3404,14 @@ export function SyllabusView() {
                 {horizonMode === 'max_count' && (
                   <div className="flex items-center gap-2.5">
                     <label className="text-xs font-semibold text-slate-600 dark:text-slate-300">Total revision cycles:</label>
-                    <input
-                      type="number"
+                    <NumericDraftInput
                       data-testid="horizon-count-input"
+                      aria-label="Total revision cycles"
                       min={1}
                       max={60}
+                      fallback={5}
                       value={horizonCount}
-                      onChange={(e) => setHorizonCount(Math.max(1, Math.min(60, Number(e.target.value) || 5)))}
+                      onValueChange={(next) => setHorizonCount(next)}
                       className="w-28 px-3 py-1.5 text-xs rounded-lg border font-mono"
                     />
                   </div>

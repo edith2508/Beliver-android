@@ -6,6 +6,7 @@ import {
   ArrowUpDown,
   BookmarkPlus,
   BookOpen,
+  Check,
   ChevronDown,
   ChevronUp,
   Compass,
@@ -26,12 +27,14 @@ import {
   Minimize,
   PanelBottom,
   Pause,
+  Pencil,
   PenTool,
   Pin,
   PinOff,
   Play,
   Plus,
   Presentation,
+  RefreshCw,
   Settings,
   Sparkles,
   Trash2,
@@ -48,6 +51,7 @@ import type { WorkspaceBounds } from '../../lib/canvasWindowManager';
 import {
   deriveOpenCanvasStageState,
   shouldAutoOpenCanvasLaunchpad,
+  summarizeOpenCanvasSavedGroupPure,
 } from '../../lib/openCanvasEngine';
 import { getSectionMemory, patchSectionMemory } from '../../lib/sectionMemory';
 import type { CanvasSyncRule, CanvasTab, CanvasTabKind } from '../../types/study';
@@ -266,6 +270,10 @@ export function CanvasStudyView() {
     switchOpenCanvasSides,
     toggleLiveFullView,
     saveWorkspacePreset,
+    restoreWorkspacePreset,
+    updateWorkspacePresetSnapshot,
+    renameWorkspacePreset,
+    deleteWorkspacePreset,
     moveTabBetweenSplitAndFloat,
     toggleMinimizeFloating,
     bringFloatingWindowFront,
@@ -319,6 +327,8 @@ export function CanvasStudyView() {
   const [settingsDrawerOpen, setSettingsDrawerOpen] = useState(false);
   const [saveGroupModalOpen, setSaveGroupModalOpen] = useState(false);
   const [groupNameDraft, setGroupNameDraft] = useState('');
+  const [editingSavedGroupId, setEditingSavedGroupId] = useState<string | null>(null);
+  const [editingSavedGroupName, setEditingSavedGroupName] = useState('');
 
   const [syncSourceTabId, setSyncSourceTabId] = useState('');
   const [syncTargetTabId, setSyncTargetTabId] = useState('');
@@ -578,7 +588,12 @@ export function CanvasStudyView() {
   }, [derived.settings.topChromeAutoHide]);
 
   const openSaveGroupDialog = useCallback(() => {
-    const names = derived.splitTabIds
+    const allGroupIds = [
+      ...derived.splitTabIds,
+      ...derived.floatingWindows.map((fw) => fw.tabId),
+      ...derived.dockedTabIds,
+    ];
+    const names = allGroupIds
       .slice(0, 2)
       .map((id) => tabMap.get(id)?.title || '')
       .filter(Boolean);
@@ -586,7 +601,7 @@ export function CanvasStudyView() {
       names.length > 0 ? `Study Group — ${names.join(' + ')}`.slice(0, 60) : 'My Study Group'
     );
     setSaveGroupModalOpen(true);
-  }, [derived.splitTabIds, tabMap]);
+  }, [derived.dockedTabIds, derived.floatingWindows, derived.splitTabIds, tabMap]);
 
   const iconForKind = (kind: CanvasTabKind, url?: string) => {
     if (kind === 'youtube') return <Youtube className="w-3.5 h-3.5 text-rose-500 shrink-0" />;
@@ -655,6 +670,8 @@ export function CanvasStudyView() {
         slotZIndex?: number;
         slotOpacity?: number;
         compactMini?: boolean;
+        outlineOpen?: boolean;
+        onToggleOutline?: (next?: boolean) => void;
       }
     ): React.ReactNode => {
       if (!tab) {
@@ -707,7 +724,16 @@ export function CanvasStudyView() {
             </div>
           );
         }
-        return <RichNoteEditor note={note} compact />;
+        return (
+          <RichNoteEditor
+            note={note}
+            compact
+            externalOutlineOpen={options.location === 'floating' ? options.outlineOpen : undefined}
+            onExternalOutlineChange={
+              options.location === 'floating' ? options.onToggleOutline : undefined
+            }
+          />
+        );
       }
 
       if (tab.kind === 'a4') {
@@ -1527,18 +1553,22 @@ export function CanvasStudyView() {
                   <span>Swap Bottom</span>
                 </button>
               )}
-
-              <button
-                type="button"
-                data-testid="canvas-topbar-save-group-btn"
-                onClick={openSaveGroupDialog}
-                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-[var(--theme-border)] bg-[var(--theme-bg-elevated)] text-[11px] font-semibold text-[var(--theme-text-secondary)] hover:border-[var(--theme-accent)] hover:text-[var(--theme-accent)] cursor-pointer whitespace-nowrap"
-                title="Save Split Setup as Study Group"
-              >
-                <BookmarkPlus className="w-3 h-3 text-indigo-500 shrink-0" />
-                <span>Save Group</span>
-              </button>
             </>
+          )}
+
+          {(derived.splitTabIds.length + derived.floatingWindows.length + derived.dockedTabIds.length >= 2 ||
+            derived.floatingWindows.length >= 1 ||
+            derived.dockedTabIds.length >= 1) && (
+            <button
+              type="button"
+              data-testid="canvas-topbar-save-group-btn"
+              onClick={openSaveGroupDialog}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-[var(--theme-border)] bg-[var(--theme-bg-elevated)] text-[11px] font-semibold text-[var(--theme-text-secondary)] hover:border-[var(--theme-accent)] hover:text-[var(--theme-accent)] cursor-pointer whitespace-nowrap"
+              title="Save Split, Floating & Docked Windows as Study Group"
+            >
+              <BookmarkPlus className="w-3 h-3 text-indigo-500 shrink-0" />
+              <span>Save Group</span>
+            </button>
           )}
         </div>
 
@@ -1695,6 +1725,8 @@ export function CanvasStudyView() {
                 slotZIndex: opts.slotZIndex,
                 slotOpacity: opts.slotOpacity,
                 compactMini: opts.compactMini,
+                outlineOpen: opts.outlineOpen,
+                onToggleOutline: opts.onToggleOutline,
               })
             }
             onDragTabStart={(tabId) => setDraggingTabId(tabId)}
@@ -1973,67 +2005,238 @@ export function CanvasStudyView() {
           </div>
         </div>
       )}
-      {/* Inline Save Split Study Group Modal (Zero browser prompt/alert dialogs) */}
+      {/* Inline Save & Manage Study Groups Modal (Zero browser prompt/alert dialogs) */}
       {saveGroupModalOpen && (
         <div
           role="dialog"
           aria-modal="true"
           data-testid="save-study-group-modal"
-          onClick={() => setSaveGroupModalOpen(false)}
-          className="fixed inset-0 z-[95] bg-slate-950/75 flex items-center justify-center p-4"
+          onClick={() => {
+            setSaveGroupModalOpen(false);
+            setEditingSavedGroupId(null);
+          }}
+          className="fixed inset-0 z-[95] bg-slate-950/70 backdrop-blur-sm flex items-center justify-center p-4"
         >
-          <form
+          <div
             onClick={(e) => e.stopPropagation()}
-            onSubmit={(e) => {
-              e.preventDefault();
-              const clean = groupNameDraft.trim() || 'Study Group';
-              saveWorkspacePreset(clean);
-              setSaveGroupModalOpen(false);
-            }}
-            className="w-full max-w-sm rounded-2xl border border-[var(--theme-border-strong)] bg-[var(--theme-bg-surface)] shadow-2xl p-4 space-y-3"
+            className="w-full max-w-lg max-h-[85vh] flex flex-col rounded-2xl border border-[var(--theme-border-strong)] bg-[var(--theme-bg-surface)] shadow-2xl overflow-hidden"
           >
-            <div className="flex items-center justify-between">
+            <div className="px-4 py-3 border-b border-[var(--theme-border)] flex items-center justify-between shrink-0">
               <span className="text-sm font-bold flex items-center gap-1.5">
-                <BookmarkPlus className="w-4 h-4 text-[var(--theme-accent)]" /> Save Study Group
+                <BookmarkPlus className="w-4 h-4 text-[var(--theme-accent)]" /> Study Groups
               </span>
               <button
                 type="button"
-                onClick={() => setSaveGroupModalOpen(false)}
+                onClick={() => {
+                  setSaveGroupModalOpen(false);
+                  setEditingSavedGroupId(null);
+                }}
                 aria-label="Close save group modal"
                 className="p-1 rounded hover:bg-[var(--theme-bg-elevated)] cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <p className="text-xs text-[var(--theme-text-muted)]">
-              Save this {derived.splitTabIds.length}-window arrangement to reopen with one click inside App Manager &rarr; Workspaces.
-            </p>
-            <input
-              type="text"
-              autoFocus
-              data-testid="save-study-group-input"
-              value={groupNameDraft}
-              onChange={(e) => setGroupNameDraft(e.target.value)}
-              placeholder="e.g. Organic Chem Lecture + Notes"
-              className="w-full px-3 py-2 rounded-xl border border-[var(--theme-border)] bg-[var(--theme-bg-elevated)] text-xs focus:outline-none focus:border-[var(--theme-accent)]"
-            />
-            <div className="flex items-center justify-end gap-2 pt-1">
-              <button
-                type="button"
-                onClick={() => setSaveGroupModalOpen(false)}
-                className="px-3 py-1.5 rounded-lg border border-[var(--theme-border)] text-xs font-semibold cursor-pointer"
+
+            <div className="p-4 space-y-4 overflow-y-auto">
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const clean = groupNameDraft.trim() || 'Study Group';
+                  saveWorkspacePreset(clean);
+                  setGroupNameDraft('');
+                  setSaveGroupModalOpen(false);
+                }}
+                className="space-y-2.5"
               >
-                Cancel
-              </button>
-              <button
-                type="submit"
-                data-testid="save-study-group-confirm-btn"
-                className="px-3.5 py-1.5 rounded-lg bg-[var(--theme-accent)] text-white text-xs font-semibold cursor-pointer"
-              >
-                Save Study Group
-              </button>
+                <p className="text-xs text-[var(--theme-text-muted)]">
+                  Capture your current workspace arrangement (
+                  {[
+                    derived.splitTabIds.length > 0 ? `${derived.splitTabIds.length} split` : null,
+                    derived.floatingWindows.length > 0
+                      ? `${derived.floatingWindows.length} floating`
+                      : null,
+                    derived.dockedTabIds.length > 0 ? `${derived.dockedTabIds.length} docked` : null,
+                  ]
+                    .filter(Boolean)
+                    .join(' · ') || 'current layout'}
+                  ) with exact window positions &amp; tabs.
+                </p>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    autoFocus
+                    data-testid="save-study-group-input"
+                    value={groupNameDraft}
+                    onChange={(e) => setGroupNameDraft(e.target.value)}
+                    placeholder="e.g. Organic Chem Lecture + Notes"
+                    className="flex-1 px-3 py-2 rounded-xl border border-[var(--theme-border)] bg-[var(--theme-bg-elevated)] text-xs focus:outline-none focus:border-[var(--theme-accent)]"
+                  />
+                  <button
+                    type="submit"
+                    data-testid="save-study-group-confirm-btn"
+                    className="px-3.5 py-2 rounded-xl bg-[var(--theme-accent)] text-white text-xs font-semibold cursor-pointer whitespace-nowrap"
+                  >
+                    Save Group
+                  </button>
+                </div>
+              </form>
+
+              {(canvasWorkspace.savedWorkspaces || []).length > 0 && (
+                <div className="space-y-2 pt-2 border-t border-[var(--theme-border)]">
+                  <div className="text-[11px] font-bold uppercase tracking-wider text-[var(--theme-text-muted)]">
+                    Saved Study Groups ({(canvasWorkspace.savedWorkspaces || []).length})
+                  </div>
+                  <div className="space-y-2">
+                    {(canvasWorkspace.savedWorkspaces || []).map((preset) => {
+                      const summary = summarizeOpenCanvasSavedGroupPure(preset, studyTabs);
+                      const isEditing = editingSavedGroupId === preset.id;
+                      return (
+                        <div
+                          key={preset.id}
+                          data-testid={`saved-group-card-${preset.id}`}
+                          className="p-2.5 rounded-xl border border-[var(--theme-border)] bg-[var(--theme-bg-elevated)]/70 space-y-1.5"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            {isEditing ? (
+                              <form
+                                className="flex-1 flex items-center gap-1.5"
+                                onSubmit={(e) => {
+                                  e.preventDefault();
+                                  const nextName = editingSavedGroupName.trim();
+                                  if (nextName) renameWorkspacePreset(preset.id, nextName);
+                                  setEditingSavedGroupId(null);
+                                }}
+                              >
+                                <input
+                                  type="text"
+                                  autoFocus
+                                  data-testid={`saved-group-rename-input-${preset.id}`}
+                                  value={editingSavedGroupName}
+                                  onChange={(e) => setEditingSavedGroupName(e.target.value)}
+                                  className="flex-1 px-2 py-1 rounded-lg border border-[var(--theme-accent)] bg-[var(--theme-bg-surface)] text-xs focus:outline-none"
+                                />
+                                <button
+                                  type="submit"
+                                  data-testid={`saved-group-rename-save-${preset.id}`}
+                                  aria-label="Save study group name"
+                                  className="p-1 rounded-lg bg-[var(--theme-accent)] text-white cursor-pointer"
+                                >
+                                  <Check className="w-3.5 h-3.5" />
+                                </button>
+                              </form>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  restoreWorkspacePreset(preset.id);
+                                  setSaveGroupModalOpen(false);
+                                }}
+                                className="min-w-0 flex-1 text-left cursor-pointer group"
+                              >
+                                <div className="text-xs font-bold truncate group-hover:text-[var(--theme-accent)] transition-colors">
+                                  {preset.name}
+                                </div>
+                                <div className="text-[10.5px] text-[var(--theme-text-muted)] tabular-nums">
+                                  {[
+                                    summary.splitCount > 0 ? `${summary.splitCount} split` : null,
+                                    summary.floatingCount > 0
+                                      ? `${summary.floatingCount} floating`
+                                      : null,
+                                    summary.dockedCount > 0 ? `${summary.dockedCount} docked` : null,
+                                  ]
+                                    .filter(Boolean)
+                                    .join(' · ') || '0 windows'}
+                                </div>
+                              </button>
+                            )}
+
+                            {!isEditing && (
+                              <div className="flex items-center gap-1 shrink-0">
+                                <button
+                                  type="button"
+                                  data-testid={`saved-group-restore-${preset.id}`}
+                                  onClick={() => {
+                                    restoreWorkspacePreset(preset.id);
+                                    setSaveGroupModalOpen(false);
+                                  }}
+                                  className="px-2 py-1 rounded-lg bg-[var(--theme-accent)] text-white text-[10.5px] font-semibold cursor-pointer"
+                                >
+                                  Open
+                                </button>
+                                <button
+                                  type="button"
+                                  data-testid={`saved-group-update-${preset.id}`}
+                                  aria-label={`Update ${preset.name} with current layout`}
+                                  title="Overwrite this group with current Split + Floating + Dock layout"
+                                  onClick={() => updateWorkspacePresetSnapshot(preset.id)}
+                                  className="p-1.5 rounded-lg border border-[var(--theme-border)] text-[var(--theme-text-secondary)] hover:border-[var(--theme-accent)] hover:text-[var(--theme-accent)] cursor-pointer"
+                                >
+                                  <RefreshCw className="w-3 h-3" />
+                                </button>
+                                <button
+                                  type="button"
+                                  data-testid={`saved-group-rename-${preset.id}`}
+                                  aria-label={`Rename ${preset.name}`}
+                                  title="Rename Study Group"
+                                  onClick={() => {
+                                    setEditingSavedGroupId(preset.id);
+                                    setEditingSavedGroupName(preset.name);
+                                  }}
+                                  className="p-1.5 rounded-lg border border-[var(--theme-border)] text-[var(--theme-text-secondary)] hover:border-[var(--theme-accent)] hover:text-[var(--theme-accent)] cursor-pointer"
+                                >
+                                  <Pencil className="w-3 h-3" />
+                                </button>
+                                <button
+                                  type="button"
+                                  data-testid={`saved-group-delete-${preset.id}`}
+                                  aria-label={`Delete ${preset.name}`}
+                                  title="Delete Study Group"
+                                  onClick={() => deleteWorkspacePreset(preset.id)}
+                                  className="p-1.5 rounded-lg border border-[var(--theme-border)] text-[var(--theme-text-muted)] hover:border-rose-400 hover:text-rose-500 cursor-pointer"
+                                >
+                                  <Trash2 className="w-3 h-3" />
+                                </button>
+                              </div>
+                            )}
+                          </div>
+
+                          {summary.totalCount > 0 && (
+                            <div className="flex flex-wrap gap-1 pt-0.5">
+                              {summary.splitTitles.map((title, i) => (
+                                <span
+                                  key={`s-${i}`}
+                                  className="text-[10px] px-1.5 py-0.5 rounded bg-indigo-500/12 text-indigo-600 dark:text-indigo-300 border border-indigo-500/20 max-w-[160px] truncate"
+                                >
+                                  Split: {title}
+                                </span>
+                              ))}
+                              {summary.floatingTitles.map((title, i) => (
+                                <span
+                                  key={`f-${i}`}
+                                  className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/12 text-amber-700 dark:text-amber-300 border border-amber-500/20 max-w-[160px] truncate"
+                                >
+                                  Float: {title}
+                                </span>
+                              ))}
+                              {summary.dockedTitles.map((title, i) => (
+                                <span
+                                  key={`d-${i}`}
+                                  className="text-[10px] px-1.5 py-0.5 rounded bg-cyan-500/12 text-cyan-700 dark:text-cyan-300 border border-cyan-500/20 max-w-[160px] truncate"
+                                >
+                                  Dock: {title}
+                                </span>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
             </div>
-          </form>
+          </div>
         </div>
       )}
     </div>

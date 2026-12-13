@@ -426,9 +426,11 @@ export interface McqDeck {
   updatedAt: number;
 }
 
+export type RecycleBinEntityKind = 'resource' | 'note' | 'flashcard' | 'mcq' | 'board' | 'quest';
+
 export interface RecycleBinItem {
   id: string;
-  entityKind: 'resource' | 'note' | 'flashcard' | 'mcq';
+  entityKind: RecycleBinEntityKind;
   subKind: string;
   title: string;
   subtitle: string;
@@ -436,6 +438,7 @@ export interface RecycleBinItem {
   subjectCode?: string;
   topicId: string;
   trashedAt: number;
+  a4PageCount?: number;
 }
 
 export type CanvasTabKind =
@@ -627,6 +630,10 @@ export interface CanvasSavedWorkspacePreset {
   tripleLayoutOrientation?: 'left-stack' | 'right-stack';
   quadRatios?: CanvasQuadRatios;
   floatingTabIds?: string[];
+  floatingWindows?: CanvasFloatingWindow[];
+  dockedTabIds?: string[];
+  savedTabs?: CanvasTab[];
+  openCanvasTopRowRatio?: number;
   presentationMode?: CanvasPresentationMode;
   splitTree?: CanvasSplitNode;
   supportingTabIds?: string[];
@@ -939,6 +946,9 @@ export interface CanvasWorkspaceState {
   // Canvas Study v2: Bottom Hovering Dock (parked screens only) + Global Canvas Settings
   dockedTabIds?: string[];
   canvasSettings?: CanvasStudySettings;
+  // Universal Recycle Bin v2: soft-trashed Spatial Desks & Study Quests preserved safely
+  trashedBoards?: Array<CanvasStudyBoard & { trashedAt: number }>;
+  trashedQuests?: Array<CanvasStudyQuest & { trashedAt: number }>;
 }
 
 export type NotesGenType =
@@ -1055,6 +1065,8 @@ export interface AppPreferences {
   geminiKeys?: string[];
   activeGeminiKeyIndex?: number;
   geminiFallbackOrder?: string[];
+  geminiKeyFallbackOrder?: number[];
+  geminiPerKeyModelSequences?: Record<number, string[]>;
   scratchpadText: string;
   studyLogDates: Record<string, StudyLogDay>;
   pomodoroSettings: PomodoroSettings;

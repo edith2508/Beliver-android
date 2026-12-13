@@ -6,18 +6,37 @@ import android.appwidget.AppWidgetProvider;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
-import android.content.SharedPreferences;
 import android.net.Uri;
 import android.os.Build;
 import android.widget.RemoteViews;
 
-import org.json.JSONArray;
-
 public class BeliverChecklistWidgetProvider extends AppWidgetProvider {
+    public static final String ACTION_TOGGLE_CHECKLIST_ITEM = "com.beliver.studio.ACTION_TOGGLE_CHECKLIST_ITEM";
+    public static final String EXTRA_ITEM_ID = "extra_item_id";
+    public static final String EXTRA_ITEM_KIND = "extra_item_kind";
+    public static final String EXTRA_TOPIC_ID = "extra_topic_id";
+    public static final String EXTRA_CUSTOM_ID = "extra_custom_id";
+
+    @Override
+    public void onReceive(Context context, Intent intent) {
+        super.onReceive(context, intent);
+        if (context == null || intent == null) return;
+        if (ACTION_TOGGLE_CHECKLIST_ITEM.equals(intent.getAction())) {
+            String itemId = intent.getStringExtra(EXTRA_ITEM_ID);
+            String kind = intent.getStringExtra(EXTRA_ITEM_KIND);
+            String topicId = intent.getStringExtra(EXTRA_TOPIC_ID);
+            String customId = intent.getStringExtra(EXTRA_CUSTOM_ID);
+            BeliverWidgetDataHelper.toggleChecklistItemFromWidget(context, itemId, kind, topicId, customId);
+        }
+    }
+
     @Override
     public void onUpdate(Context context, AppWidgetManager appWidgetManager, int[] appWidgetIds) {
         for (int appWidgetId : appWidgetIds) {
             updateSingleWidget(context, appWidgetManager, appWidgetId);
+        }
+        if (appWidgetIds != null && appWidgetIds.length > 0) {
+            appWidgetManager.notifyAppWidgetViewDataChanged(appWidgetIds, R.id.widget_chk_list);
         }
     }
 
@@ -30,48 +49,56 @@ public class BeliverChecklistWidgetProvider extends AppWidgetProvider {
             for (int id : ids) {
                 updateSingleWidget(context, manager, id);
             }
+            manager.notifyAppWidgetViewDataChanged(ids, R.id.widget_chk_list);
         }
     }
 
     private static void updateSingleWidget(Context context, AppWidgetManager manager, int appWidgetId) {
-        SharedPreferences prefs = context.getSharedPreferences(BeliverWidgetProvider.PREFS_NAME, Context.MODE_PRIVATE);
-        int dueRevisions = prefs.getInt("dueRevisions", 0);
-        int dueTopics = prefs.getInt("dueTopics", 0);
-        String rawLines = prefs.getString("checklistLinesJson", "[]");
+        BeliverWidgetDataHelper.LiveWidgetState live = BeliverWidgetDataHelper.computeLiveState(context);
+        int totalItems = live.allChecklistItems.size();
+        int doneItems = live.getChecklistDoneCount();
 
-        String[] lines = new String[]{"", "", "", ""};
-        int count = 0;
-        try {
-            JSONArray arr = new JSONArray(rawLines);
-            for (int i = 0; i < Math.min(arr.length(), 4); i++) {
-                lines[i] = arr.optString(i, "");
-                if (!lines[i].isEmpty()) count++;
-            }
-        } catch (Exception ignored) {
-        }
-
-        if (count == 0) {
-            lines[0] = "All scheduled tasks clear · Tap to plan";
-        }
-
-        int totalDue = Math.max(0, dueRevisions) + Math.max(0, dueTopics);
         RemoteViews views = new RemoteViews(context.getPackageName(), R.layout.widget_beliver_checklist);
-        views.setTextViewText(R.id.widget_chk_badge, totalDue > 0 ? (totalDue + " due") : "Clear");
-        views.setTextViewText(R.id.widget_chk_line1, lines[0]);
-        views.setTextViewText(R.id.widget_chk_line2, lines[1]);
-        views.setTextViewText(R.id.widget_chk_line3, lines[2]);
-        views.setTextViewText(R.id.widget_chk_line4, lines[3]);
+        String badgeText = totalItems > 0
+                ? (doneItems + "/" + totalItems + " done")
+                : "Clear";
+        views.setTextViewText(R.id.widget_chk_badge, badgeText);
 
+        // Bind scrollable ListView adapter backed by BeliverChecklistWidgetService
+        Intent serviceIntent = new Intent(context, BeliverChecklistWidgetService.class);
+        serviceIntent.putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, appWidgetId);
+        serviceIntent.setData(Uri.parse(serviceIntent.toUri(Intent.URI_INTENT_SCHEME)));
+        views.setRemoteAdapter(R.id.widget_chk_list, serviceIntent);
+        views.setEmptyView(R.id.widget_chk_list, R.id.widget_chk_empty);
+
+        // PendingIntent template for interactive row checkmarks (must be MUTABLE on Android 12+ so fillInIntent merges!)
+        Intent toggleIntent = new Intent(context, BeliverChecklistWidgetProvider.class);
+        toggleIntent.setAction(ACTION_TOGGLE_CHECKLIST_ITEM);
+        toggleIntent.putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, appWidgetId);
+        int toggleFlags = PendingIntent.FLAG_UPDATE_CURRENT;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            toggleFlags |= PendingIntent.FLAG_MUTABLE;
+        }
+        PendingIntent togglePendingIntent = PendingIntent.getBroadcast(
+                context,
+                430 + appWidgetId,
+                toggleIntent,
+                toggleFlags
+        );
+        views.setPendingIntentTemplate(R.id.widget_chk_list, togglePendingIntent);
+
+        // Header tap opens Today's Brief inside BELIVER
         Intent launchIntent = new Intent(context, MainActivity.class);
         launchIntent.setAction(Intent.ACTION_VIEW);
         launchIntent.setData(Uri.parse("beliver://brief"));
         launchIntent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
-        int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+        int launchFlags = PendingIntent.FLAG_UPDATE_CURRENT;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            flags |= PendingIntent.FLAG_IMMUTABLE;
+            launchFlags |= PendingIntent.FLAG_IMMUTABLE;
         }
-        PendingIntent pendingIntent = PendingIntent.getActivity(context, 403, launchIntent, flags);
-        views.setOnClickPendingIntent(R.id.widget_checklist_root, pendingIntent);
+        PendingIntent openAppIntent = PendingIntent.getActivity(context, 403, launchIntent, launchFlags);
+        views.setOnClickPendingIntent(R.id.widget_chk_header, openAppIntent);
+        views.setOnClickPendingIntent(R.id.widget_chk_empty, openAppIntent);
 
         manager.updateAppWidget(appWidgetId, views);
     }

@@ -734,7 +734,7 @@ export function CanvasSettingsDrawer({
             </div>
 
             <p className="text-[11px] text-[var(--theme-text-muted)] leading-snug">
-              Resources deleted from Launchpad or Study Studio are stored safely here before permanent deletion.
+              Deleted resources, notes, decks, spatial desks &amp; quests are kept safely for 30 days before permanent removal.
             </p>
 
             {recycleBinItems.length === 0 ? (
@@ -759,7 +759,8 @@ export function CanvasSettingsDrawer({
                         </span>
                       </div>
                       <div className="text-[10.5px] text-[var(--theme-text-muted)] truncate mt-0.5">
-                        {item.subjectCode} · {item.subtitle}
+                        {item.subjectCode ? `${item.subjectCode} · ` : ''}
+                        {item.subtitle}
                       </div>
                     </div>
                     <div className="flex items-center gap-1 shrink-0">

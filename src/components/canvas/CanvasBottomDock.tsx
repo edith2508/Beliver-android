@@ -356,7 +356,7 @@ export function CanvasBottomDock({
           onTouchEnd={() => {
             swipeStartYRef.current = null;
           }}
-          className="group pointer-events-auto relative inline-flex items-center justify-center w-11 h-7 rounded-t-2xl rounded-b-lg border border-[var(--theme-border-strong)]/85 bg-[var(--theme-bg-surface)]/95 hover:bg-[var(--theme-bg-elevated)] backdrop-blur-md shadow-lg text-[var(--theme-text-secondary)] hover:text-[var(--theme-accent)] hover:border-[var(--theme-accent)] cursor-pointer transition-all hover:-translate-y-0.5"
+          className="group pointer-events-auto relative inline-flex items-center justify-center w-11 h-7 rounded-t-2xl rounded-b-lg border border-[var(--theme-border-strong)]/85 bg-[var(--theme-bg-surface)]/95 hover:bg-[var(--theme-bg-elevated)] backdrop-blur-md shadow-lg text-[var(--theme-text-secondary)] hover:text-[var(--theme-accent)] hover:border-[var(--theme-accent)] opacity-50 hover:opacity-85 focus-visible:opacity-95 cursor-pointer transition-all hover:-translate-y-0.5"
           title={`Hover, tap, swipe up, or press Alt+D to open Bottom Dock (${dockedTabs.length} parked)`}
         >
           <ChevronUp className="w-4 h-4 stroke-[2.5] transition-transform group-hover:-translate-y-0.5" />

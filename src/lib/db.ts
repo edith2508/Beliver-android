@@ -8,6 +8,8 @@ import type {
   FlashcardDeck,
   McqDeck,
   NoteA4SheetRecord,
+  NoteQuickCapture,
+  NoteTemplateItem,
   RevisionScheduleConfig,
   StudyNote,
   StudyResource,
@@ -43,6 +45,8 @@ export interface FullStudyState {
   mcqs: McqDeck[];
   canvasWorkspace: CanvasWorkspaceState;
   preferences: AppPreferences;
+  noteQuickCaptures?: NoteQuickCapture[];
+  noteCustomTemplates?: NoteTemplateItem[];
 }
 
 const VALID_THEMES = new Set<ThemeCatalogId>([
@@ -311,6 +315,8 @@ export async function loadFullStudyState(): Promise<FullStudyState> {
       canvasWorkspace,
       preferences,
       demoPurgedV14,
+      noteQuickCaptures,
+      noteCustomTemplates,
     ] = await Promise.all([
       getAllFromStore<Subject>(db, 'subjects'),
       getAllFromStore<SyllabusTopic>(db, 'topics'),
@@ -323,6 +329,8 @@ export async function loadFullStudyState(): Promise<FullStudyState> {
       getMeta<CanvasWorkspaceState>(db, 'canvasWorkspace'),
       getMeta<AppPreferences>(db, 'preferences'),
       getMeta<boolean>(db, 'demoDataPurged_v14'),
+      getMeta<NoteQuickCapture[]>(db, 'noteQuickCaptures'),
+      getMeta<NoteTemplateItem[]>(db, 'noteCustomTemplates'),
     ]);
 
     const fallback = createEmptyStudyState();
@@ -448,6 +456,8 @@ export async function loadFullStudyState(): Promise<FullStudyState> {
       scheduleConfig: nextScheduleConfig,
       canvasWorkspace: nextCanvasWorkspace,
       preferences: nextPreferences,
+      noteQuickCaptures: Array.isArray(noteQuickCaptures) ? noteQuickCaptures : [],
+      noteCustomTemplates: Array.isArray(noteCustomTemplates) ? noteCustomTemplates : [],
     };
   } catch (err) {
     console.warn('IndexedDB unavailable, falling back to clean in-memory state:', err);
@@ -456,7 +466,7 @@ export async function loadFullStudyState(): Promise<FullStudyState> {
 }
 
 export async function writeFullStudyState(state: FullStudyState): Promise<void> {
-  await Promise.all([
+  const writes: Array<Promise<unknown>> = [
     replaceStoreItems('subjects', state.subjects),
     replaceStoreItems('topics', state.topics),
     replaceStoreItems('resources', state.resources),
@@ -469,7 +479,14 @@ export async function writeFullStudyState(state: FullStudyState): Promise<void> 
     putMeta('preferences', state.preferences),
     putMeta('initialized', true),
     putMeta('demoDataPurged_v14', true),
-  ]);
+  ];
+  if (Array.isArray(state.noteQuickCaptures)) {
+    writes.push(putMeta('noteQuickCaptures', state.noteQuickCaptures));
+  }
+  if (Array.isArray(state.noteCustomTemplates)) {
+    writes.push(putMeta('noteCustomTemplates', state.noteCustomTemplates));
+  }
+  await Promise.all(writes);
 }
 
 export interface StoredCheckpointEntry {
@@ -487,8 +504,12 @@ export interface StoredCheckpointEntry {
     mcqs: number;
     mcqQuestions: number;
     resources: number;
+    boards?: number;
+    quests?: number;
+    trashedItems?: number;
   };
   state: FullStudyState;
+  companionStorage?: Record<string, string>;
 }
 
 const CHECKPOINTS_META_KEY = 'backup_checkpoints_v2';

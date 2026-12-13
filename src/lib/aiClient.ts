@@ -6,6 +6,12 @@ import type {
   PlannerPlanResult,
 } from '../types/study';
 import { resolveApiUrl } from './apiConfig';
+import {
+  createRequestAbortScope,
+  createSseLineParserState,
+  feedSseTextChunk,
+  flushSseLineBuffer,
+} from './aiStreamParser';
 import type { GeminiClientRuntimeConfig } from './geminiEngine';
 import {
   assistNoteTextStandalone,
@@ -47,6 +53,8 @@ let runtimeGeminiConfig: GeminiClientRuntimeConfig = {
   keys: ['', '', '', '', ''],
   activeKeyIndex: 0,
   fallbackOrder: undefined,
+  keyFallbackOrder: undefined,
+  perKeyModelSequences: undefined,
 };
 
 let fallbackListener: ((meta: AiExecutionMeta) => void) | null = null;
@@ -102,13 +110,15 @@ export async function fetchAiServerStatus(): Promise<{
   if (!url) {
     return getStandaloneAiStatus(runtimeGeminiConfig);
   }
+  const scope = createRequestAbortScope(undefined, 8_000);
   try {
     const res = await fetch(url, {
+      signal: scope.signal,
       headers: {
         'x-gemini-config': JSON.stringify(runtimeGeminiConfig),
       },
     });
-    if (!res.ok) return { configured: false, model: 'gemini-4-hydrogen' };
+    if (!res.ok) return getStandaloneAiStatus(runtimeGeminiConfig);
     return (await res.json()) as {
       configured: boolean;
       model: string;
@@ -117,6 +127,8 @@ export async function fetchAiServerStatus(): Promise<{
     };
   } catch {
     return getStandaloneAiStatus(runtimeGeminiConfig);
+  } finally {
+    scope.cleanup();
   }
 }
 
@@ -138,36 +150,73 @@ export async function testGeminiKeyViaApi(params: {
 
 async function readSseTextStream(
   res: Response,
-  onChunk: (delta: string) => void
+  onChunk: (delta: string) => void,
+  onReset?: () => void,
+  signal?: AbortSignal
 ): Promise<void> {
   if (!res.ok || !res.body) {
-    throw new Error(`AI request failed (${res.status}). Check your Gemini API Key & Model settings.`);
+    let serverErr = '';
+    try {
+      const txt = await res.text();
+      if (txt) {
+        const parsed = JSON.parse(txt) as { error?: string };
+        if (parsed?.error) serverErr = parsed.error;
+      }
+    } catch {
+      // ignore non-JSON error body
+    }
+    throw new Error(
+      serverErr || `AI request failed (${res.status}). Check your Gemini API Key & Model settings.`
+    );
   }
 
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
-  let buffer = '';
+  const parserState = createSseLineParserState();
+  const handlers = {
+    onText: onChunk,
+    onReset,
+    onMeta: notifyFallbackIfNeeded,
+  };
 
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const lines = buffer.split('\n');
-    buffer = lines.pop() || '';
-    for (const line of lines) {
-      const trimmed = line.trim();
-      if (!trimmed.startsWith('data:')) continue;
-      const rawJson = trimmed.slice(5).trim();
-      if (!rawJson) continue;
-      const evt = JSON.parse(rawJson) as {
-        text?: string;
-        error?: string;
-        done?: boolean;
-        meta?: AiExecutionMeta;
-      };
-      if (evt.error) throw new Error(evt.error);
-      if (evt.text) onChunk(evt.text);
-      if (evt.meta) notifyFallbackIfNeeded(evt.meta);
+  const onAbort = () => {
+    void reader.cancel().catch(() => {});
+  };
+  if (signal) {
+    if (signal.aborted) {
+      onAbort();
+      const abortErr = new Error('AI request cancelled.');
+      abortErr.name = 'AbortError';
+      throw abortErr;
+    }
+    signal.addEventListener('abort', onAbort, { once: true });
+  }
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      feedSseTextChunk(decoder.decode(value, { stream: true }), parserState, handlers);
+    }
+    const tail = decoder.decode();
+    if (tail) {
+      feedSseTextChunk(tail, parserState, handlers);
+    }
+    flushSseLineBuffer(parserState, handlers);
+
+    if (!signal?.aborted && !parserState.emittedNonEmptyText) {
+      throw new Error(
+        'AI stream completed without any generated text. Check your Gemini Key Vault or try another model.'
+      );
+    }
+  } finally {
+    if (signal) {
+      signal.removeEventListener('abort', onAbort);
+    }
+    try {
+      reader.releaseLock();
+    } catch {
+      // ignore release errors
     }
   }
 }
@@ -180,27 +229,38 @@ export async function streamContextualAiChat(params: {
   targetExam: string;
   thinkingMode: AiThinkingMode;
   onChunk: (delta: string) => void;
+  onReset?: () => void;
   signal?: AbortSignal;
 }): Promise<void> {
   const url = resolveApiUrl('/api/gemini/chat-stream');
   if (!url) {
     return streamChatStandalone(runtimeGeminiConfig, params, notifyFallbackIfNeeded);
   }
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: buildAiHeaders(),
-    signal: params.signal,
-    body: JSON.stringify({
-      history: params.history,
-      message: params.message,
-      contextItems: params.contextItems,
-      files: params.files,
-      targetExam: params.targetExam,
-      thinkingMode: params.thinkingMode,
-    }),
-  });
+  const scope = createRequestAbortScope(params.signal, 120_000);
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: buildAiHeaders(),
+      signal: scope.signal,
+      body: JSON.stringify({
+        history: params.history,
+        message: params.message,
+        contextItems: params.contextItems,
+        files: params.files,
+        targetExam: params.targetExam,
+        thinkingMode: params.thinkingMode,
+      }),
+    });
 
-  await readSseTextStream(res, params.onChunk);
+    await readSseTextStream(res, params.onChunk, params.onReset, scope.signal);
+  } catch (err) {
+    if (scope.didTimeout()) {
+      throw new Error('Contextual AI timed out waiting for a response. Please try again or pick a faster model.');
+    }
+    throw err;
+  } finally {
+    scope.cleanup();
+  }
 }
 
 export async function generateMasterNotesStreamViaApi(params: {
@@ -209,31 +269,46 @@ export async function generateMasterNotesStreamViaApi(params: {
   genType: NotesGenType;
   personaInstruction?: string;
   extraDirectives?: string;
+  sourceIssues?: string[];
+  allowKnowledgeFallback?: boolean;
   targetExam: string;
   thinkingMode: AiThinkingMode;
   onChunk: (delta: string) => void;
+  onReset?: () => void;
   signal?: AbortSignal;
 }): Promise<void> {
   const url = resolveApiUrl('/api/gemini/notes-stream');
   if (!url) {
     return streamMasterNotesStandalone(runtimeGeminiConfig, params, notifyFallbackIfNeeded);
   }
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: buildAiHeaders(),
-    signal: params.signal,
-    body: JSON.stringify({
-      topic: params.topic,
-      subjectName: params.subjectName,
-      genType: params.genType,
-      personaInstruction: params.personaInstruction,
-      extraDirectives: params.extraDirectives,
-      targetExam: params.targetExam,
-      thinkingMode: params.thinkingMode,
-    }),
-  });
+  const scope = createRequestAbortScope(params.signal, 150_000);
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: buildAiHeaders(),
+      signal: scope.signal,
+      body: JSON.stringify({
+        topic: params.topic,
+        subjectName: params.subjectName,
+        genType: params.genType,
+        personaInstruction: params.personaInstruction,
+        extraDirectives: params.extraDirectives,
+        sourceIssues: params.sourceIssues,
+        allowKnowledgeFallback: params.allowKnowledgeFallback ?? true,
+        targetExam: params.targetExam,
+        thinkingMode: params.thinkingMode,
+      }),
+    });
 
-  await readSseTextStream(res, params.onChunk);
+    await readSseTextStream(res, params.onChunk, params.onReset, scope.signal);
+  } catch (err) {
+    if (scope.didTimeout()) {
+      throw new Error('Master Notes synthesis timed out. Click Retry with Internet Knowledge or switch model.');
+    }
+    throw err;
+  } finally {
+    scope.cleanup();
+  }
 }
 
 export interface StudioSourcePayload {
@@ -353,22 +428,40 @@ export async function assistNoteTextViaApi(params: {
   extra?: string;
   personaInstruction?: string;
   thinkingMode: AiThinkingMode;
+  signal?: AbortSignal;
 }): Promise<string> {
   const url = resolveApiUrl('/api/gemini/notes-assist');
   if (!url) {
     return assistNoteTextStandalone(runtimeGeminiConfig, params, notifyFallbackIfNeeded);
   }
-  const res = await fetchWithTransientRetry(url, {
-    method: 'POST',
-    headers: buildAiHeaders(),
-    body: JSON.stringify(params),
-  });
-  const data = (await res.json()) as { html?: string; error?: string; meta?: AiExecutionMeta };
-  if (!res.ok || data.error) {
-    throw new Error(data.error || 'AI assist failed.');
+  const scope = createRequestAbortScope(params.signal, 90_000);
+  try {
+    const res = await fetchWithTransientRetry(url, {
+      method: 'POST',
+      headers: buildAiHeaders(),
+      signal: scope.signal,
+      body: JSON.stringify({
+        selectedText: params.selectedText,
+        action: params.action,
+        extra: params.extra,
+        personaInstruction: params.personaInstruction,
+        thinkingMode: params.thinkingMode,
+      }),
+    });
+    const data = (await res.json()) as { html?: string; error?: string; meta?: AiExecutionMeta };
+    if (!res.ok || data.error) {
+      throw new Error(data.error || 'AI assist failed.');
+    }
+    notifyFallbackIfNeeded(data.meta);
+    return data.html || '';
+  } catch (err) {
+    if (scope.didTimeout()) {
+      throw new Error('Inline AI Assist timed out. Please try again.');
+    }
+    throw err;
+  } finally {
+    scope.cleanup();
   }
-  notifyFallbackIfNeeded(data.meta);
-  return data.html || '';
 }
 
 export async function runAiPlannerViaApi(params: {

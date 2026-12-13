@@ -2,7 +2,7 @@ import 'dotenv/config';
 import express from 'express';
 import type { Request, Response } from 'express';
 import path from 'path';
-import { execFile, execFileSync } from 'child_process';
+import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { fileURLToPath } from 'url';
 import { createServer as createViteServer } from 'vite';
@@ -19,6 +19,28 @@ import {
   resolveModelFallbackChain,
   resolveSelectedModelId,
 } from './src/lib/geminiEngine.ts';
+import {
+  cleanGeneratedNotesHtml,
+  isGeneratedNotesBlank,
+} from './src/lib/aiAssistEngine.ts';
+import {
+  createNotesStreamBuffer,
+  parseStructuredJsonReply,
+} from './src/lib/aiStreamParser.ts';
+import {
+  extractBalancedJsonObject,
+  parseYoutubeStoryboardCandidates,
+} from './src/lib/youtubeFrameCapture.ts';
+import {
+  encodeDnsWireQueryPure,
+  parseDnsWireResponsePure,
+  validatePrivateDnsCustomUrl,
+} from './src/lib/browserVaultEngine.ts';
+import {
+  buildDriveProxyTargetUrl,
+  extractFilenameFromContentDisposition,
+  runFfmpegPipeAsync,
+} from './src/lib/serverMediaHelpers.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -31,6 +53,8 @@ interface ParsedClientAiHeader {
   keys?: string[];
   activeKeyIndex?: number;
   fallbackOrder?: string[];
+  keyFallbackOrder?: number[];
+  perKeyModelSequences?: Record<number, string[]>;
 }
 
 function makeGeminiClient(apiKey: string): GoogleGenAI {
@@ -61,7 +85,13 @@ function extractRequestGeminiConfig(req: Request) {
 
   const primaryModel = resolveSelectedModelId(cfg.model, cfg.customModel);
   const models = resolveModelFallbackChain(primaryModel, cfg.fallbackOrder);
-  const keys = resolveKeyCandidateOrder(cfg.keys, cfg.activeKeyIndex, process.env.GEMINI_API_KEY);
+  const keys = resolveKeyCandidateOrder(
+    cfg.keys,
+    cfg.activeKeyIndex,
+    process.env.GEMINI_API_KEY,
+    cfg.keyFallbackOrder,
+    cfg.perKeyModelSequences
+  );
   return {
     primaryModel,
     models,
@@ -197,6 +227,13 @@ async function startServer() {
     res.setHeader('Cache-Control', 'no-cache');
     res.setHeader('Connection', 'keep-alive');
 
+    const streamAbort = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) {
+        streamAbort.abort();
+      }
+    });
+
     try {
       const {
         history = [],
@@ -255,6 +292,7 @@ async function startServer() {
       const outcome = await executeWithGeminiFallback({
         keys,
         models,
+        signal: streamAbort.signal,
         run: async (apiKey, modelId) => {
           const ai = makeGeminiClient(apiKey);
           let localEmitted = false;
@@ -262,6 +300,7 @@ async function startServer() {
             model: modelId,
             contents,
             config: {
+              abortSignal: streamAbort.signal,
               systemInstruction: `You are an elite strategic academic mentor for ${targetExam}. Only reference workspace sources the student explicitly included in their selected context. Answer using clear structured prose, semantic HTML or Markdown formatting, KaTeX math ($...$ or $$...$$) where helpful, and Mermaid diagrams (\`\`\`mermaid ... \`\`\`) for flows or hierarchies when helpful.`,
               thinkingConfig: {
                 thinkingLevel: resolveThinkingLevelForModel(modelId, thinkingMode, isComplexTask),
@@ -271,17 +310,25 @@ async function startServer() {
 
           try {
             for await (const chunk of stream) {
+              if (streamAbort.signal.aborted) {
+                const abortErr = new Error('Client closed stream');
+                abortErr.name = 'AbortError';
+                throw abortErr;
+              }
               if (chunk.text) {
                 localEmitted = true;
                 writeSseEvent(res, { text: chunk.text });
               }
             }
             if (!localEmitted) {
-              writeSseEvent(res, { text: '' });
+              throw Object.assign(
+                new Error(`Model ${modelId} returned an empty chat stream. Switching fallback...`),
+                { statusCode: 503 }
+              );
             }
             return true;
           } catch (streamErr) {
-            if (localEmitted) {
+            if (localEmitted && !streamAbort.signal.aborted) {
               throw Object.assign(new Error(getErrorMessage(streamErr)), { statusCode: 500, fatalNoRetry: true });
             }
             throw streamErr;
@@ -289,26 +336,39 @@ async function startServer() {
         },
       });
 
-      writeSseEvent(res, {
-        done: true,
-        meta: {
-          usedModel: outcome.usedModel,
-          usedKeySlot: outcome.usedKeySlot,
-          fallbackNotes: outcome.fallbackNotes,
-        },
-      });
-      res.end();
+      if (!res.writableEnded) {
+        writeSseEvent(res, {
+          done: true,
+          meta: {
+            usedModel: outcome.usedModel,
+            usedKeySlot: outcome.usedKeySlot,
+            fallbackNotes: outcome.fallbackNotes,
+          },
+        });
+        res.end();
+      }
     } catch (err) {
-      writeSseEvent(res, { error: getErrorMessage(err) });
-      res.end();
+      if (!res.writableEnded) {
+        if (!streamAbort.signal.aborted) {
+          writeSseEvent(res, { error: getErrorMessage(err) });
+        }
+        res.end();
+      }
     }
   });
 
-  // 2. Notes Master Generator (SSE Streaming + Auto-Fallback)
+  // 2. Notes Master Generator (SSE Streaming + Auto-Fallback + Zero-Blank Knowledge Fallback)
   app.post('/api/gemini/notes-stream', async (req: Request, res: Response) => {
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache');
     res.setHeader('Connection', 'keep-alive');
+
+    const streamAbort = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) {
+        streamAbort.abort();
+      }
+    });
 
     try {
       const {
@@ -317,6 +377,8 @@ async function startServer() {
         genType = 'comprehensive',
         personaInstruction = '',
         extraDirectives = '',
+        sourceIssues = [],
+        allowKnowledgeFallback = true,
         targetExam = 'CA Inter',
         thinkingMode = 'auto',
       } = req.body as {
@@ -325,6 +387,8 @@ async function startServer() {
         genType?: string;
         personaInstruction?: string;
         extraDirectives?: string;
+        sourceIssues?: string[];
+        allowKnowledgeFallback?: boolean;
         targetExam?: string;
         thinkingMode?: ThinkingMode;
       };
@@ -347,14 +411,23 @@ async function startServer() {
       };
 
       const isComplexNotes = genType === 'comprehensive' || genType === 'casestudy' || genType === 'numerical';
+      const issueLines = Array.isArray(sourceIssues) && sourceIssues.length > 0
+        ? `\nSource Readability Notes:\n${sourceIssues.map((s) => `- ${s}`).join('\n')}`
+        : '';
+      const knowledgeFallbackClause = allowKnowledgeFallback
+        ? `\nCRITICAL FALLBACK RULE: If any attached link, YouTube URL, Google Drive document, or contextual excerpt cannot be read directly or is insufficient on its own, NEVER produce blank output or refuse. Automatically synthesize complete, authoritative, exam-ready notes from general/internet academic knowledge for "${topic}" (${targetExam}).`
+        : '';
 
       const { keys, models } = extractRequestGeminiConfig(req);
       const outcome = await executeWithGeminiFallback({
         keys,
         models,
+        signal: streamAbort.signal,
         run: async (apiKey, modelId) => {
           const ai = makeGeminiClient(apiKey);
-          let localEmitted = false;
+          const buffered = createNotesStreamBuffer(isGeneratedNotesBlank, (chunk) => {
+            writeSseEvent(res, { text: chunk });
+          });
           const stream = await ai.models.generateContentStream({
             model: modelId,
             contents: `Generate semantic HTML study notes (without <html> or <body> tags, just rich semantic tags like <h1>, <h2>, <h3>, <p>, <ul>, <li>, <table>, <blockquote>, and optional <div class="mermaid" data-mermaid-src="...">) for:
@@ -362,9 +435,10 @@ Target Exam: ${targetExam}
 Subject: ${subjectName || 'General'}
 Topic: ${topic}
 Mode Instructions: ${typePrompts[genType] || typePrompts.comprehensive}
-${extraDirectives ? `Specific User Directives: ${extraDirectives}` : ''}`,
+${extraDirectives ? `Specific User Directives: ${extraDirectives}` : ''}${issueLines}${knowledgeFallbackClause}`,
             config: {
-              systemInstruction: `${personaInstruction || 'Teach with deep academic rigor and clarity.'} Output clean semantic HTML only (no markdown backticks wrapping the whole HTML). Use LaTeX math ($...$ or $$...$$) when needed.`,
+              abortSignal: streamAbort.signal,
+              systemInstruction: `${personaInstruction || 'Teach with deep academic rigor and clarity.'} Output clean semantic HTML only (no markdown backticks wrapping the whole HTML). Use LaTeX math ($...$ or $$...$$) when needed. Never return an empty response.`,
               thinkingConfig: {
                 thinkingLevel: resolveThinkingLevelForModel(modelId, thinkingMode, isComplexNotes),
               },
@@ -373,14 +447,46 @@ ${extraDirectives ? `Specific User Directives: ${extraDirectives}` : ''}`,
 
           try {
             for await (const chunk of stream) {
+              if (streamAbort.signal.aborted) {
+                const abortErr = new Error('Client closed notes stream');
+                abortErr.name = 'AbortError';
+                throw abortErr;
+              }
               if (chunk.text) {
-                localEmitted = true;
-                writeSseEvent(res, { text: chunk.text });
+                buffered.push(chunk.text);
               }
             }
+
+            // Guard against silent blank / empty-tag generations: auto-fallback cleanly without stub prefix
+            if (isGeneratedNotesBlank(buffered.getCollected())) {
+              const fallbackResp = await ai.models.generateContent({
+                model: modelId,
+                contents: `Write complete, comprehensive, exam-ready semantic HTML study notes for "${topic}" (${subjectName || 'General'}, Target Exam: ${targetExam}) in "${genType}" mode using authoritative textbook and internet knowledge. Include <h1>, <h2>, clear structured sections, bullet takeaways, and exam traps. Output clean HTML only without markdown fences.`,
+                config: {
+                  abortSignal: streamAbort.signal,
+                  systemInstruction: 'Output clean semantic HTML study notes only. Never return an empty or refused response.',
+                  thinkingConfig: {
+                    thinkingLevel: resolveThinkingLevelForModel(modelId, 'auto', false),
+                  },
+                },
+              });
+              const cleanRetry = cleanGeneratedNotesHtml(fallbackResp.text || '');
+              if (!isGeneratedNotesBlank(cleanRetry)) {
+                if (buffered.hasReleased()) {
+                  writeSseEvent(res, { reset: true });
+                }
+                writeSseEvent(res, { text: cleanRetry });
+                return true;
+              }
+              throw Object.assign(
+                new Error(`Model ${modelId} returned blank notes for "${topic}". Trying next fallback model...`),
+                { statusCode: 404 }
+              );
+            }
+
             return true;
           } catch (streamErr) {
-            if (localEmitted) {
+            if (buffered.hasReleased() && !streamAbort.signal.aborted) {
               throw Object.assign(new Error(getErrorMessage(streamErr)), { statusCode: 500 });
             }
             throw streamErr;
@@ -388,18 +494,24 @@ ${extraDirectives ? `Specific User Directives: ${extraDirectives}` : ''}`,
         },
       });
 
-      writeSseEvent(res, {
-        done: true,
-        meta: {
-          usedModel: outcome.usedModel,
-          usedKeySlot: outcome.usedKeySlot,
-          fallbackNotes: outcome.fallbackNotes,
-        },
-      });
-      res.end();
+      if (!res.writableEnded) {
+        writeSseEvent(res, {
+          done: true,
+          meta: {
+            usedModel: outcome.usedModel,
+            usedKeySlot: outcome.usedKeySlot,
+            fallbackNotes: outcome.fallbackNotes,
+          },
+        });
+        res.end();
+      }
     } catch (err) {
-      writeSseEvent(res, { error: getErrorMessage(err) });
-      res.end();
+      if (!res.writableEnded) {
+        if (!streamAbort.signal.aborted) {
+          writeSseEvent(res, { error: getErrorMessage(err) });
+        }
+        res.end();
+      }
     }
   });
 
@@ -527,7 +639,7 @@ ${customInstruction ? `Custom Directives: ${customInstruction}` : ''}${sourceBlo
         },
       });
 
-      const parsed = JSON.parse(outcome.result.text || '[]');
+      const parsed = parseStructuredJsonReply<unknown[]>(outcome.result.text || '[]', []);
       res.json({
         cards: Array.isArray(parsed) ? parsed : [],
         meta: {
@@ -620,7 +732,7 @@ Make distractors subtle and realistic. Include a concise caseScenario where appl
         },
       });
 
-      const parsed = JSON.parse(outcome.result.text || '[]');
+      const parsed = parseStructuredJsonReply<unknown[]>(outcome.result.text || '[]', []);
       res.json({
         items: Array.isArray(parsed) ? parsed : [],
         meta: {
@@ -830,7 +942,7 @@ ${customInstruction ? `Focus Directives: ${customInstruction}` : ''}${sourceBloc
         },
       });
 
-      const parsed = JSON.parse(outcome.result.text || '{}');
+      const parsed = parseStructuredJsonReply<Record<string, unknown>>(outcome.result.text || '{}', {});
       res.json({
         artifact: parsed,
         meta: {
@@ -926,7 +1038,7 @@ Student Request: "${command}"`,
         },
       });
 
-      const parsed = JSON.parse(outcome.result.text || '{}');
+      const parsed = parseStructuredJsonReply<Record<string, unknown>>(outcome.result.text || '{}', {});
       res.json({
         ...parsed,
         meta: {
@@ -1051,7 +1163,7 @@ Ensure Section A MCQ total marks + Section B Descriptive marks accurately reflec
         },
       });
 
-      const parsed = JSON.parse(outcome.result.text || '{}');
+      const parsed = parseStructuredJsonReply<Record<string, unknown>>(outcome.result.text || '{}', {});
       res.json({
         ...parsed,
         meta: {
@@ -1163,7 +1275,7 @@ For each question, also provide:
         },
       });
 
-      const parsed = JSON.parse(outcome.result.text || '{}');
+      const parsed = parseStructuredJsonReply<Record<string, unknown>>(outcome.result.text || '{}', {});
       res.json({
         ...parsed,
         meta: {
@@ -1234,78 +1346,98 @@ For each question, also provide:
     };
 
     const tryFetchPlayerResp = async (): Promise<PlayerRespShape | null> => {
-      // 1. Fetch watch page HTML (fast, direct, contains storyboard spec for virtually all public YouTube videos)
+      // 1. Fetch watch page HTML with consent cookie + balanced JSON extraction
       try {
         const ctrl = new AbortController();
-        const timer = setTimeout(() => ctrl.abort(), 3500);
-        const r = await fetch(`https://www.youtube.com/watch?v=${rawId}`, {
+        const timer = setTimeout(() => ctrl.abort(), 4500);
+        const r = await fetch(`https://www.youtube.com/watch?v=${rawId}&hl=en`, {
           signal: ctrl.signal,
           headers: {
             'User-Agent':
-              'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+              'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36',
+            'Accept-Language': 'en-US,en;q=0.9',
+            Cookie: 'CONSENT=YES+cb.20240101-00-p0.en+FX+999',
           },
         });
         clearTimeout(timer);
         if (r.ok) {
           const html = await r.text();
-          const m = html.match(/ytInitialPlayerResponse\s*=\s*(\{.+?\});/);
-          if (m?.[1]) {
-            return JSON.parse(m[1]) as PlayerRespShape;
+          const rawJson = extractBalancedJsonObject(html, 'ytInitialPlayerResponse');
+          if (rawJson) {
+            const parsed = JSON.parse(rawJson) as PlayerRespShape;
+            if (parsed?.storyboards?.playerStoryboardSpecRenderer?.spec || parsed?.streamingData) {
+              return parsed;
+            }
+          }
+        }
+      } catch {
+        // continue to InnerTube fallback
+      }
+
+      // 2. Fallback: YouTube InnerTube player API (returns storyboard spec & video metadata cleanly)
+      try {
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), 4500);
+        const r = await fetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
+          method: 'POST',
+          signal: ctrl.signal,
+          headers: {
+            'Content-Type': 'application/json',
+            'User-Agent':
+              'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36',
+            Origin: 'https://www.youtube.com',
+            Referer: `https://www.youtube.com/watch?v=${rawId}`,
+          },
+          body: JSON.stringify({
+            videoId: rawId,
+            context: {
+              client: {
+                clientName: 'WEB',
+                clientVersion: '2.20250401.00.00',
+                hl: 'en',
+                gl: 'US',
+              },
+            },
+          }),
+        });
+        clearTimeout(timer);
+        if (r.ok) {
+          const parsed = (await r.json()) as PlayerRespShape;
+          if (parsed?.storyboards?.playerStoryboardSpecRenderer?.spec || parsed?.streamingData) {
+            return parsed;
           }
         }
       } catch {
         // continue
       }
+
       return null;
     };
 
     try {
       const player = await tryFetchPlayerResp();
       if (player) {
-        // 1. Priority: Extract frame from official YouTube Storyboard tiles (exact frame at playback second)
+        // 1. Priority: Extract exact timestamp frame from official YouTube Storyboard tiles (highest tier first)
         const spec = player.storyboards?.playerStoryboardSpecRenderer?.spec;
         if (spec) {
-          try {
-            const parts = spec.split('|');
-            const basePattern = parts[0];
-            const tierRaw = parts[parts.length - 1];
-            const fields = tierRaw.split('#');
-            if (fields.length >= 8 && basePattern) {
-              const tw = Number(fields[0]);
-              const th = Number(fields[1]);
-              const totalFrames = Number(fields[2]);
-              const cols = Math.max(1, Number(fields[3]));
-              const rows = Math.max(1, Number(fields[4]));
-              const intervalMs = Number(fields[5]);
-              const namePattern = fields[6] || 'M$M.jpg';
-              const sigh = fields[7];
-              const durMs = Math.max(1000, Number(player.videoDetails?.lengthSeconds || 0) * 1000);
-              const msPerFrame = intervalMs > 0 ? intervalMs : durMs / Math.max(1, totalFrames);
-              const frameIdx = Math.max(
-                0,
-                Math.min(Math.max(0, totalFrames - 1), Math.floor((secs * 1000) / Math.max(200, msPerFrame)))
-              );
-              const perSheet = cols * rows;
-              const sheetIdx = Math.floor(frameIdx / perSheet);
-              const idxInSheet = frameIdx % perSheet;
-              const col = idxInSheet % cols;
-              const row = Math.floor(idxInSheet / cols);
-              const level = parts.length - 2;
-              const sheetUrl = basePattern
-                .replace('$L', String(level))
-                .replace('$N', namePattern.replace('$M', String(sheetIdx)))
-                .concat(
-                  basePattern.includes('?') ? `&sigh=${encodeURIComponent(sigh)}` : `?sigh=${encodeURIComponent(sigh)}`
-                );
-
+          const durationSec = Number(player.videoDetails?.lengthSeconds || 0);
+          const candidates = parseYoutubeStoryboardCandidates(spec, durationSec, secs);
+          for (const cand of candidates) {
+            try {
               const sCtrl = new AbortController();
-              const sTimer = setTimeout(() => sCtrl.abort(), 3500);
-              const sheetRes = await fetch(sheetUrl, { signal: sCtrl.signal });
+              const sTimer = setTimeout(() => sCtrl.abort(), 4000);
+              const sheetRes = await fetch(cand.sheetUrl, {
+                signal: sCtrl.signal,
+                headers: {
+                  'User-Agent':
+                    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36',
+                },
+              });
               clearTimeout(sTimer);
 
               if (sheetRes.ok) {
                 const sheetBuf = Buffer.from(await sheetRes.arrayBuffer());
-                const cropped = execFileSync(
+                const cropped = await runFfmpegPipeAsync(
                   '/usr/bin/ffmpeg',
                   [
                     '-loglevel',
@@ -1315,7 +1447,7 @@ For each question, also provide:
                     '-i',
                     'pipe:0',
                     '-vf',
-                    `crop=${tw}:${th}:${col * tw}:${row * th},scale=640:-2`,
+                    `crop=${cand.tileWidth}:${cand.tileHeight}:${cand.cropX}:${cand.cropY},scale=720:-2`,
                     '-frames:v',
                     '1',
                     '-q:v',
@@ -1326,7 +1458,8 @@ For each question, also provide:
                     'mjpeg',
                     'pipe:1',
                   ],
-                  { input: sheetBuf, maxBuffer: 4 * 1024 * 1024, timeout: 4000 }
+                  sheetBuf,
+                  { timeoutMs: 4200, maxOutputBytes: 4 * 1024 * 1024 }
                 );
 
                 if (cropped && cropped.byteLength > 200) {
@@ -1340,9 +1473,9 @@ For each question, also provide:
                   return;
                 }
               }
+            } catch {
+              // try next storyboard resolution tier
             }
-          } catch {
-            // fallback
           }
         }
 
@@ -1476,25 +1609,12 @@ For each question, also provide:
       return;
     }
 
-    let fetchUrl = parsed.toString();
-    const docsMatch = fetchUrl.match(/docs\.google\.com\/(document|spreadsheets|presentation)\/d\/([A-Za-z0-9_-]+)/i);
-    const fileMatch = fetchUrl.match(/drive\.google\.com\/file\/d\/([A-Za-z0-9_-]+)/i);
-    const queryId = parsed.searchParams.get('id');
+    const fetchUrl = buildDriveProxyTargetUrl(parsed.toString());
 
-    if (docsMatch?.[1] && docsMatch?.[2]) {
-      const kind = docsMatch[1].toLowerCase();
-      const id = encodeURIComponent(docsMatch[2]);
-      fetchUrl =
-        kind === 'document'
-          ? `https://docs.google.com/document/d/${id}/export?format=pdf`
-          : `https://docs.google.com/${kind}/d/${id}/export/pdf`;
-    } else if (fileMatch?.[1]) {
-      fetchUrl = `https://drive.google.com/uc?export=download&id=${encodeURIComponent(fileMatch[1])}`;
-    } else if (hostLower === 'drive.google.com' && queryId && /^[A-Za-z0-9_-]+$/.test(queryId)) {
-      fetchUrl = `https://drive.google.com/uc?export=download&id=${encodeURIComponent(queryId)}`;
-    }
-
-    const safeFetchGoogle = async (urlToGet: string, hopsLeft = 4): Promise<{ buf: Buffer; contentType: string; finalUrl: string }> => {
+    const safeFetchGoogle = async (
+      urlToGet: string,
+      hopsLeft = 4
+    ): Promise<{ buf: Buffer; contentType: string; finalUrl: string; filename?: string }> => {
       let cur = new URL(urlToGet);
       for (let hop = 0; hop <= hopsLeft; hop += 1) {
         if (cur.protocol !== 'https:' || !isSafeGoogleMediaHost(cur.hostname)) {
@@ -1523,6 +1643,7 @@ For each question, also provide:
             throw new Error(`upstream_${upstream.status}`);
           }
           const ctype = (upstream.headers.get('content-type') || 'application/octet-stream').toLowerCase();
+          const filename = extractFilenameFromContentDisposition(upstream.headers.get('content-disposition'));
           const clen = Number(upstream.headers.get('content-length') || '0');
           if (clen > 25 * 1024 * 1024) {
             throw new Error('file_too_large');
@@ -1531,7 +1652,7 @@ For each question, also provide:
           if (ab.byteLength > 25 * 1024 * 1024) {
             throw new Error('file_too_large');
           }
-          return { buf: Buffer.from(ab), contentType: ctype, finalUrl: cur.toString() };
+          return { buf: Buffer.from(ab), contentType: ctype, finalUrl: cur.toString(), filename };
         } catch (err) {
           clearTimeout(timeout);
           throw err;
@@ -1557,7 +1678,7 @@ For each question, also provide:
         }
       }
 
-      const { buf, contentType } = result;
+      const { buf, contentType, filename } = result;
       const headAscii = buf.toString('ascii', 0, Math.min(buf.length, 16));
 
       if (headAscii.startsWith('%PDF-') || contentType.includes('application/pdf')) {
@@ -1565,6 +1686,7 @@ For each question, also provide:
           ok: true,
           kind: 'pdf',
           mimeType: 'application/pdf',
+          filename,
           dataUrl: `data:application/pdf;base64,${buf.toString('base64')}`,
         });
         return;
@@ -1581,6 +1703,7 @@ For each question, also provide:
           ok: true,
           kind: 'image',
           mimeType: mime,
+          filename,
           dataUrl: `data:${mime};base64,${buf.toString('base64')}`,
         });
         return;
@@ -1592,6 +1715,7 @@ For each question, also provide:
           ok: true,
           kind: 'txt',
           mimeType: 'text/plain',
+          filename,
           extractedText: text,
           dataUrl: `data:text/plain;base64,${buf.toString('base64')}`,
         });
@@ -1701,6 +1825,82 @@ For each question, also provide:
       }
     } catch {
       res.status(200).json({ ok: false, error: 'Unable to fetch clean article content' });
+    }
+  });
+
+  // SSRF-guarded real RFC 8484 Encrypted Private DNS (DoH) probe endpoint
+  app.post('/api/browser/doh-test', async (req: Request, res: Response) => {
+    try {
+      const body = (req.body as { dohUrl?: string; provider?: string } | undefined) || {};
+      const rawUrl = String(body.dohUrl || '').trim();
+      const validated = validatePrivateDnsCustomUrl(rawUrl);
+      if (!validated.valid || !validated.normalized) {
+        res.status(400).json({ ok: false, error: validated.error || 'Valid HTTPS DoH URL required.' });
+        return;
+      }
+
+      const probeWire = async (domain: string) => {
+        const packet = encodeDnsWireQueryPure(domain, 1);
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 5000);
+        try {
+          const startedAt = Date.now();
+          const upstream = await fetch(validated.normalized, {
+            method: 'POST',
+            signal: controller.signal,
+            headers: {
+              'Content-Type': 'application/dns-message',
+              Accept: 'application/dns-message',
+            },
+            body: Buffer.from(packet),
+          });
+          const latencyMs = Date.now() - startedAt;
+          if (!upstream.ok) {
+            return { ok: false as const, status: upstream.status, latencyMs };
+          }
+          const respBytes = new Uint8Array(await upstream.arrayBuffer());
+          const parsed = parseDnsWireResponsePure(respBytes);
+          return { ok: true as const, parsed, latencyMs };
+        } finally {
+          clearTimeout(timer);
+        }
+      };
+
+      const mainRes = await probeWire('example.com');
+      if (!mainRes.ok) {
+        res.json({
+          ok: false,
+          hostname: validated.hostname,
+          dohUrl: validated.normalized,
+          latencyMs: mainRes.latencyMs,
+          error: `DoH resolver returned HTTP ${mainRes.status}`,
+        });
+        return;
+      }
+      if (mainRes.parsed.rcode !== 0) {
+        res.json({
+          ok: false,
+          hostname: validated.hostname,
+          dohUrl: validated.normalized,
+          latencyMs: mainRes.latencyMs,
+          error: `DoH resolver returned DNS error (RCODE ${mainRes.parsed.rcode})`,
+        });
+        return;
+      }
+
+      const adRes = await probeWire('doubleclick.net').catch(() => null);
+      const resolvedIp = mainRes.parsed.answers[0] || 'Resolved';
+
+      res.json({
+        ok: true,
+        hostname: validated.hostname,
+        dohUrl: validated.normalized,
+        latencyMs: mainRes.latencyMs,
+        resolvedIp,
+        adTestBlocked: adRes && adRes.ok ? adRes.parsed.blocked : false,
+      });
+    } catch {
+      res.json({ ok: false, latencyMs: 0, error: 'Unable to reach Private DNS resolver.' });
     }
   });
 

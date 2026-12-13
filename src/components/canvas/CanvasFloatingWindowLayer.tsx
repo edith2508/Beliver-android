@@ -16,11 +16,13 @@ import {
   HelpCircle,
   Layers,
   ListChecks,
+  ListTree,
   Lock,
   LockOpen,
   Maximize2,
   Minimize2,
   MoreHorizontal,
+  PanelBottom,
   PenTool,
   Pin,
   PinOff,
@@ -34,9 +36,12 @@ import {
 import { useStudy } from '../../context/StudyContext';
 import { MIN_CONTENT_DIMENSIONS } from '../../lib/canvasFluidEngine';
 import {
+  computeFloatingBottomResizeRectPure,
+  computeFloatingMoveRectPure,
   deriveOpenCanvasStageState,
   resolveFloatingEdgeDockSide,
   resolveFloatingSplitDropTarget,
+  type FloatingBottomResizeEdge,
   type FloatingEdgeDockSide,
   type FloatingSplitDropTarget,
 } from '../../lib/openCanvasEngine';
@@ -57,7 +62,7 @@ import {
 } from './webDriveSessionRegistry';
 import { notifyVideoSlotsLayoutMoved } from './youtubeSessionRegistry';
 
-type ResizeEdge = 'n' | 's' | 'e' | 'w' | 'nw' | 'ne' | 'sw' | 'se';
+type ResizeEdge = FloatingBottomResizeEdge;
 
 const FLOAT_GROUPS = ['A', 'B', 'C'] as const;
 
@@ -65,7 +70,14 @@ interface CanvasFloatingWindowLayerProps {
   bounds: WorkspaceBounds;
   renderTabContent: (
     tab: CanvasTab,
-    options: { location: 'floating'; slotZIndex: number; slotOpacity?: number; compactMini?: boolean }
+    options: {
+      location: 'floating';
+      slotZIndex: number;
+      slotOpacity?: number;
+      compactMini?: boolean;
+      outlineOpen?: boolean;
+      onToggleOutline?: (next?: boolean) => void;
+    }
   ) => React.ReactNode;
   onDragTabStart?: (tabId: string) => void;
   onDragTabEnd?: () => void;
@@ -354,6 +366,8 @@ export function CanvasFloatingWindowLayer({
   const [armedEdgeDock, setArmedEdgeDock] = useState<FloatingEdgeDockSide>(null);
   const [snapGuides, setSnapGuides] = useState<Array<{ axis: 'x' | 'y'; pos: number }>>([]);
   const [isInteracting, setIsInteracting] = useState(false);
+  const [armedMoveTabId, setArmedMoveTabId] = useState<string | null>(null);
+  const [floatingOutlineMap, setFloatingOutlineMap] = useState<Record<string, boolean>>({});
   const [menuState, setMenuState] = useState<{
     tabId: string;
     anchor?: HTMLElement | null;
@@ -362,15 +376,15 @@ export function CanvasFloatingWindowLayer({
 
   const menuAnchorRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   const activePointerCleanupRef = useRef<(() => void) | null>(null);
-  const longPressTimerRef = useRef<number | null>(null);
+  const holdMoveTimerRef = useRef<number | null>(null);
   const suppressMenuClickRef = useRef(false);
 
   useEffect(() => {
     return () => {
       activePointerCleanupRef.current?.();
       activePointerCleanupRef.current = null;
-      if (longPressTimerRef.current !== null) {
-        window.clearTimeout(longPressTimerRef.current);
+      if (holdMoveTimerRef.current !== null) {
+        window.clearTimeout(holdMoveTimerRef.current);
       }
     };
   }, []);
@@ -460,28 +474,26 @@ export function CanvasFloatingWindowLayer({
     return { zone: null, viaExplicitDockChip: false };
   };
 
-  const startDragMove = (fw: CanvasFloatingWindow, e: React.PointerEvent<HTMLDivElement>) => {
+  const startThreeDotsGesture = (
+    fw: CanvasFloatingWindow,
+    e: React.PointerEvent<HTMLButtonElement>
+  ) => {
     if (e.button !== 0 && e.pointerType === 'mouse') return;
-    const targetEl = e.target as HTMLElement | null;
-    const isCenterDragHandle = Boolean(targetEl?.closest('[data-drag-handle="true"]'));
-    if ((!isCenterDragHandle && targetEl?.closest('button')) || targetEl?.closest('input')) return;
-    if (!isCenterDragHandle) {
-      e.preventDefault();
-    }
+    e.stopPropagation();
     suppressMenuClickRef.current = false;
     bringFloatingWindowFront(fw.tabId);
 
-    const tab = tabMap.get(fw.tabId);
-    const mins = tab ? MIN_CONTENT_DIMENSIONS[tab.kind] : { minW: 240, minH: 180 };
     const startX = e.clientX;
     const startY = e.clientY;
     let lastClientX = startX;
     let lastClientY = startY;
     const origX = fw.x;
     const origY = fw.y;
+    const lockedW = Math.round(fw.w);
+    const lockedH = Math.round(fw.h);
     let latestRawLeft = origX;
-    let latestRawRight = origX + fw.w;
-    let latestRect = { x: fw.x, y: fw.y, w: fw.w, h: fw.h };
+    let latestRawRight = origX + lockedW;
+    let latestRect = { x: origX, y: origY, w: lockedW, h: lockedH };
     let moveRafId: number | null = null;
     let pendingSnapHint: 'left' | 'right' | 'top' | 'bottom' | null = null;
     let pendingArmedSplit: FloatingSplitDropTarget = null;
@@ -489,20 +501,21 @@ export function CanvasFloatingWindowLayer({
     let pendingEdgeDock: FloatingEdgeDockSide = null;
     let pendingEligible = false;
     let pendingSnapGuides: Array<{ axis: 'x' | 'y'; pos: number }> = [];
-    let movedBeyondHold = false;
+    let holdArmed = false;
+    let movedDuringGesture = false;
     let edgeHoldZone: FloatingSplitDropTarget = null;
     let edgeHoldEnteredAt = 0;
 
-    if (longPressTimerRef.current !== null) window.clearTimeout(longPressTimerRef.current);
-    longPressTimerRef.current = window.setTimeout(() => {
-      longPressTimerRef.current = null;
-      if (!movedBeyondHold) {
-        activePointerCleanupRef.current?.();
-        activePointerCleanupRef.current = null;
-        setIsInteracting(false);
-        setMenuState({ tabId: fw.tabId, position: { x: startX, y: startY } });
-      }
-    }, 650);
+    // Brief press-and-hold on the centered three-dots handle arms Move Mode with visual confirmation
+    if (holdMoveTimerRef.current !== null) window.clearTimeout(holdMoveTimerRef.current);
+    holdMoveTimerRef.current = window.setTimeout(() => {
+      holdMoveTimerRef.current = null;
+      holdArmed = true;
+      suppressMenuClickRef.current = true;
+      setMenuState(null);
+      setArmedMoveTabId(fw.tabId);
+      setIsInteracting(true);
+    }, 180);
 
     const flushDragFrame = () => {
       moveRafId = null;
@@ -513,7 +526,13 @@ export function CanvasFloatingWindowLayer({
       setArmedEdgeDock(pendingEdgeDock);
       setSnapGuides(pendingEdgeDock ? [] : pendingSnapGuides);
       if (!fw.maximized) {
-        updateFloatingWindow(fw.tabId, { ...latestRect, autoFloatedVideo: false });
+        updateFloatingWindow(fw.tabId, {
+          x: latestRect.x,
+          y: latestRect.y,
+          w: lockedW,
+          h: lockedH,
+          autoFloatedVideo: false,
+        });
       }
       window.requestAnimationFrame(() => {
         notifyVideoSlotsLayoutMoved();
@@ -532,21 +551,24 @@ export function CanvasFloatingWindowLayer({
         const dy = ev.clientY - startY;
         const dist = Math.hypot(dx, dy);
 
-        // Mistouch guard: require > 10px drag before moving & cancel long-press at > 6px
-        if (dist > 6 && longPressTimerRef.current !== null) {
-          window.clearTimeout(longPressTimerRef.current);
-          longPressTimerRef.current = null;
-        }
-        if (!movedBeyondHold && dist > 10) {
-          movedBeyondHold = true;
+        // Moving > 8px (or dragging after hold-arm) immediately engages Move Mode with locked size
+        if (!movedDuringGesture && (dist > 8 || (holdArmed && dist > 3))) {
+          if (holdMoveTimerRef.current !== null) {
+            window.clearTimeout(holdMoveTimerRef.current);
+            holdMoveTimerRef.current = null;
+          }
+          holdArmed = true;
+          movedDuringGesture = true;
           suppressMenuClickRef.current = true;
+          setMenuState(null);
+          setArmedMoveTabId(fw.tabId);
           setIsInteracting(true);
         }
-        if (!movedBeyondHold || fw.maximized) return;
+        if (!movedDuringGesture || fw.maximized) return;
 
         pendingEligible = dist >= 48;
         latestRawLeft = origX + dx;
-        latestRawRight = latestRawLeft + fw.w;
+        latestRawRight = latestRawLeft + lockedW;
 
         const cand = detectCandidateSplitTarget(ev.clientX, ev.clientY);
         const layerRect = layerRef.current?.getBoundingClientRect();
@@ -576,20 +598,26 @@ export function CanvasFloatingWindowLayer({
               viaExplicitDockChip: cand.viaExplicitDockChip,
             });
 
-        const clamped = clampFloatingRect(
-          { x: latestRawLeft, y: origY + dy, w: fw.w, h: fw.h },
-          bounds,
-          mins.minW,
-          mins.minH
+        const moved = computeFloatingMoveRectPure(
+          { x: origX, y: origY, w: lockedW, h: lockedH },
+          dx,
+          dy,
+          bounds
         );
         const snapCheck = snapFloatingRectWithSiblings({
-          rect: clamped,
+          rect: moved,
           bounds,
           siblings: visibleWindows,
           movingTabId: fw.tabId,
           threshold: 14,
         });
-        latestRect = snapCheck.rect;
+        // Strictly lock width & height so moving can NEVER alter floating window dimensions
+        latestRect = {
+          x: snapCheck.rect.x,
+          y: snapCheck.rect.y,
+          w: lockedW,
+          h: lockedH,
+        };
         pendingSnapHint = snapCheck.snappedSide || null;
         pendingSnapGuides = snapCheck.guides;
         if (moveRafId === null) {
@@ -597,12 +625,13 @@ export function CanvasFloatingWindowLayer({
         }
       },
       onEnd: () => {
-        if (longPressTimerRef.current !== null) {
-          window.clearTimeout(longPressTimerRef.current);
-          longPressTimerRef.current = null;
+        if (holdMoveTimerRef.current !== null) {
+          window.clearTimeout(holdMoveTimerRef.current);
+          holdMoveTimerRef.current = null;
         }
         if (moveRafId !== null) window.cancelAnimationFrame(moveRafId);
         activePointerCleanupRef.current = null;
+        setArmedMoveTabId(null);
         setIsInteracting(false);
         setSnapHint(null);
         setDraggingSplitEligible(false);
@@ -611,23 +640,33 @@ export function CanvasFloatingWindowLayer({
         setArmedEdgeDock(null);
         setSnapGuides([]);
 
-        if (!movedBeyondHold) {
-          if (isCenterDragHandle) {
+        // Clear any trailing click-suppression after the current event tick so a
+        // hold-without-drag or cancelled touch NEVER leaves the next tap broken.
+        const releaseClickSuppressionSoon = () => {
+          window.setTimeout(() => {
+            suppressMenuClickRef.current = false;
+          }, 0);
+        };
+
+        // Quick tap on 3-dots (no hold-arm, no drag) -> open Window Menu
+        if (!movedDuringGesture) {
+          if (!holdArmed) {
             suppressMenuClickRef.current = true;
             const anchor = menuAnchorRefs.current[fw.tabId];
             setMenuState((prev) =>
               prev?.tabId === fw.tabId ? null : { tabId: fw.tabId, anchor }
             );
           }
+          releaseClickSuppressionSoon();
           return;
         }
+        releaseClickSuppressionSoon();
         if (fw.maximized) return;
 
         const finalDist = Math.hypot(lastClientX - startX, lastClientY - startY);
         const finalCand = detectCandidateSplitTarget(lastClientX, lastClientY);
         const layerRect = layerRef.current?.getBoundingClientRect();
 
-        // Reliable Left/Right Edge Sidebar Rail Dock Gesture (supports both edge-pointer AND window-overhang!)
         const finalEdgeDock = resolveFloatingEdgeDockSide({
           dragDistancePx: finalDist,
           clientX: lastClientX,
@@ -683,7 +722,13 @@ export function CanvasFloatingWindowLayer({
           movingTabId: fw.tabId,
           threshold: 16,
         });
-        updateFloatingWindow(fw.tabId, { ...snapped.rect, autoFloatedVideo: false });
+        updateFloatingWindow(fw.tabId, {
+          x: snapped.rect.x,
+          y: snapped.rect.y,
+          w: lockedW,
+          h: lockedH,
+          autoFloatedVideo: false,
+        });
         window.requestAnimationFrame(() => {
           notifyVideoSlotsLayoutMoved();
           notifyWebDriveSlotsLayoutMoved();
@@ -727,48 +772,11 @@ export function CanvasFloatingWindowLayer({
       onMove: (ev) => {
         const dx = ev.clientX - startX;
         const dy = ev.clientY - startY;
-
-        let nextX = orig.x;
-        let nextY = orig.y;
-        let nextW = orig.w;
-        let nextH = orig.h;
-
-        if (edge === 'se') {
-          nextW = Math.max(mins.minW, orig.w + dx);
-          nextH = Math.max(mins.minH, orig.h + dy);
-        } else if (edge === 'sw') {
-          const candidateW = Math.max(mins.minW, orig.w - dx);
-          nextX = orig.x + (orig.w - candidateW);
-          nextW = candidateW;
-          nextH = Math.max(mins.minH, orig.h + dy);
-        } else if (edge === 'ne') {
-          nextW = Math.max(mins.minW, orig.w + dx);
-          const candidateH = Math.max(mins.minH, orig.h - dy);
-          nextY = orig.y + (orig.h - candidateH);
-          nextH = candidateH;
-        } else if (edge === 'nw') {
-          const candidateW = Math.max(mins.minW, orig.w - dx);
-          nextX = orig.x + (orig.w - candidateW);
-          nextW = candidateW;
-          const candidateH = Math.max(mins.minH, orig.h - dy);
-          nextY = orig.y + (orig.h - candidateH);
-          nextH = candidateH;
-        } else if (edge === 'e') {
-          nextW = Math.max(mins.minW, orig.w + dx);
-        } else if (edge === 'w') {
-          const candidateW = Math.max(mins.minW, orig.w - dx);
-          nextX = orig.x + (orig.w - candidateW);
-          nextW = candidateW;
-        } else if (edge === 's') {
-          nextH = Math.max(mins.minH, orig.h + dy);
-        } else if (edge === 'n') {
-          const candidateH = Math.max(mins.minH, orig.h - dy);
-          nextY = orig.y + (orig.h - candidateH);
-          nextH = candidateH;
-        }
-
-        pendingRect = clampFloatingRect(
-          { x: nextX, y: nextY, w: nextW, h: nextH },
+        pendingRect = computeFloatingBottomResizeRectPure(
+          orig,
+          edge,
+          dx,
+          dy,
           bounds,
           mins.minW,
           mins.minH
@@ -841,7 +849,30 @@ export function CanvasFloatingWindowLayer({
             icon: <Maximize2 className="w-3.5 h-3.5 text-indigo-500" />,
             onSelect: () => moveTabBetweenSplitAndFloat(activeMenuFw.tabId, 'focus'),
           },
+          {
+            id: 'park-in-dock',
+            label: 'Park in Dock',
+            icon: <PanelBottom className="w-3.5 h-3.5 text-cyan-500" />,
+            onSelect: () => moveTabBetweenSplitAndFloat(activeMenuFw.tabId, 'dock'),
+          },
           { id: 'sep-win-0', type: 'separator' },
+          ...(tabMap.get(activeMenuFw.tabId)?.kind === 'note'
+            ? [
+                {
+                  id: 'toggle-note-outline',
+                  label: floatingOutlineMap[activeMenuFw.tabId]
+                    ? 'Hide Document Outline'
+                    : 'Show Document Outline',
+                  icon: <ListTree className="w-3.5 h-3.5 text-indigo-500" />,
+                  checked: Boolean(floatingOutlineMap[activeMenuFw.tabId]),
+                  onSelect: () =>
+                    setFloatingOutlineMap((prev) => ({
+                      ...prev,
+                      [activeMenuFw.tabId]: !prev[activeMenuFw.tabId],
+                    })),
+                } as CanvasContextMenuItem,
+              ]
+            : []),
           {
             id: 'maximize',
             label: activeMenuFw.maximized ? 'Restore Floating Size' : 'Maximize Floating Window',
@@ -1137,6 +1168,8 @@ export function CanvasFloatingWindowLayer({
         };
 
         const isCompactYoutube = tab.kind === 'youtube' && !fw.maximized && clampedRect.w < 460;
+        const isNarrowWindow = !fw.maximized && clampedRect.w < 360;
+        const isCompactTitlebar = !fw.maximized && clampedRect.w < 430;
 
         return (
           <section
@@ -1152,10 +1185,9 @@ export function CanvasFloatingWindowLayer({
                 : 'border-[var(--theme-border-strong)] shadow-2xl'
             } bg-[var(--theme-bg-surface)] flex flex-col overflow-hidden transition-shadow duration-150`}
           >
-            {/* Desktop Titlebar — Centered 3-dots menu, right window controls */}
+            {/* Desktop Titlebar — Centered 3-dots tap-for-menu & hold-to-move handle */}
             <div
               data-testid={`floating-header-${fw.tabId}`}
-              onPointerDown={(e) => startDragMove(fw, e)}
               onDoubleClick={() => toggleMaximizeFloating(fw.tabId)}
               onContextMenu={(e) => {
                 e.preventDefault();
@@ -1163,8 +1195,8 @@ export function CanvasFloatingWindowLayer({
                 setMenuState({ tabId: fw.tabId, position: { x: e.clientX, y: e.clientY } });
               }}
               className={`relative px-2.5 ${
-                fw.compactMode ? 'h-6' : 'h-8'
-              } border-b border-[var(--theme-border)] bg-[var(--theme-bg-elevated)]/95 backdrop-blur-md grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-1.5 select-none touch-none cursor-grab active:cursor-grabbing shrink-0`}
+                fw.compactMode ? 'h-7' : 'h-9'
+              } border-b border-[var(--theme-border)] bg-[var(--theme-bg-elevated)]/95 backdrop-blur-md grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-1.5 select-none shrink-0`}
             >
               <div className="flex items-center gap-1.5 min-w-0">
                 {iconForFloatingTab(tab.kind)}
@@ -1186,10 +1218,11 @@ export function CanvasFloatingWindowLayer({
                 )}
               </div>
 
-              {/* Centered Three-Dots Menu & Drag Handle (Tap opens menu, Drag moves & docks window) */}
+              {/* Centered Three-Dots Handle: Tap for Menu · Hold & Drag to Move (Size Strictly Locked) */}
               <div
                 className="flex items-center justify-center shrink-0"
                 onClick={(e) => e.stopPropagation()}
+                onDoubleClick={(e) => e.stopPropagation()}
               >
                 <button
                   ref={(el) => {
@@ -1197,8 +1230,11 @@ export function CanvasFloatingWindowLayer({
                   }}
                   type="button"
                   data-drag-handle="true"
+                  data-move-armed={armedMoveTabId === fw.tabId ? 'true' : 'false'}
                   data-testid={`floating-menu-btn-${fw.tabId}`}
-                  aria-label={`Window options for ${tab.title}`}
+                  aria-label={`Window menu and move handle for ${tab.title}`}
+                  onPointerDown={(e) => startThreeDotsGesture(fw, e)}
+                  onDoubleClick={(e) => e.stopPropagation()}
                   onClick={() => {
                     if (suppressMenuClickRef.current) {
                       suppressMenuClickRef.current = false;
@@ -1209,56 +1245,90 @@ export function CanvasFloatingWindowLayer({
                       prev?.tabId === fw.tabId ? null : { tabId: fw.tabId, anchor }
                     );
                   }}
-                  className="px-2 py-0.5 rounded-full text-[var(--theme-text-secondary)] hover:text-[var(--theme-accent)] hover:bg-[var(--theme-bg-surface)] cursor-grab active:cursor-grabbing transition-colors"
-                  title="Tap for window options, drag to move or dock to edge rail"
+                  className={`px-3 py-1 rounded-full border touch-none select-none cursor-grab active:cursor-grabbing transition-all inline-flex items-center justify-center ${
+                    armedMoveTabId === fw.tabId
+                      ? 'border-[var(--theme-accent)] bg-[var(--theme-accent)] text-white shadow-md scale-105'
+                      : 'border-[var(--theme-border)]/80 bg-[var(--theme-bg-surface)]/80 text-[var(--theme-text-secondary)] hover:text-[var(--theme-accent)] hover:border-[var(--theme-accent)]/60 hover:bg-[var(--theme-bg-surface)]'
+                  }`}
+                  title="Tap for menu · Hold & drag to move window (without resizing)"
                 >
-                  <MoreHorizontal className="w-3.5 h-3.5" />
+                  <MoreHorizontal className="w-4 h-4" />
                 </button>
               </div>
 
-              {/* Desktop Window Controls: Split Switch, Minimize to Rail, Maximize, Hide (Strictly NO Close X) */}
+              {/* Desktop Window Controls: Responsively collapse secondary buttons on narrow windows (<360px) */}
               <div
                 className="flex items-center justify-end gap-0.5 shrink-0"
                 onPointerDown={(e) => e.stopPropagation()}
                 onClick={(e) => e.stopPropagation()}
+                onDoubleClick={(e) => e.stopPropagation()}
               >
-                <button
-                  type="button"
-                  data-testid={`floating-to-split-btn-${fw.tabId}`}
-                  onClick={() => moveTabBetweenSplitAndFloat(fw.tabId, 'split')}
-                  title="Switch back to Open Canvas Split"
-                  className="hidden sm:inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md border border-[var(--theme-border)] bg-[var(--theme-bg-surface)] text-[10.5px] font-semibold text-[var(--theme-text-secondary)] hover:text-[var(--theme-accent)] hover:border-[var(--theme-accent)] cursor-pointer whitespace-nowrap"
-                >
-                  <Columns2 className="w-3 h-3" />
-                  <span>Split</span>
-                </button>
-                <button
-                  type="button"
-                  data-testid={`floating-lock-btn-${fw.tabId}`}
-                  aria-pressed={lockedTabSet.has(fw.tabId)}
-                  aria-label={
-                    lockedTabSet.has(fw.tabId)
-                      ? `Unlock ${tab.title} to allow auto-sleep`
-                      : `Lock ${tab.title} awake in memory`
-                  }
-                  onClick={() => toggleCanvasTabLock(fw.tabId)}
-                  title={
-                    lockedTabSet.has(fw.tabId)
-                      ? 'Locked Awake (won’t auto-sleep) · Tap to unlock'
-                      : 'Lock Awake (keep in memory even when minimized)'
-                  }
-                  className={`p-1 rounded-md cursor-pointer transition-colors ${
-                    lockedTabSet.has(fw.tabId)
-                      ? 'text-amber-600 dark:text-amber-400 bg-amber-500/15 hover:bg-amber-500/25'
-                      : 'text-[var(--theme-text-muted)] hover:text-amber-600 dark:hover:text-amber-400 hover:bg-[var(--theme-bg-surface)]'
-                  }`}
-                >
-                  {lockedTabSet.has(fw.tabId) ? (
-                    <Lock className="w-3 h-3" />
-                  ) : (
-                    <LockOpen className="w-3 h-3" />
-                  )}
-                </button>
+                {tab.kind === 'note' && (
+                  <button
+                    type="button"
+                    data-testid={`floating-note-outline-btn-${fw.tabId}`}
+                    aria-pressed={Boolean(floatingOutlineMap[fw.tabId])}
+                    aria-label={`Toggle outline for ${tab.title}`}
+                    onClick={() =>
+                      setFloatingOutlineMap((prev) => ({
+                        ...prev,
+                        [fw.tabId]: !prev[fw.tabId],
+                      }))
+                    }
+                    title="Toggle Document Outline"
+                    className={`inline-flex items-center gap-1 ${
+                      isCompactTitlebar ? 'p-1' : 'px-1.5 py-0.5'
+                    } rounded-md border text-[10.5px] font-semibold cursor-pointer whitespace-nowrap transition-colors ${
+                      floatingOutlineMap[fw.tabId]
+                        ? 'border-[var(--theme-accent)] bg-[var(--theme-accent)] text-white'
+                        : 'border-[var(--theme-border)] bg-[var(--theme-bg-surface)] text-[var(--theme-text-secondary)] hover:text-[var(--theme-accent)] hover:border-[var(--theme-accent)]'
+                    }`}
+                  >
+                    <ListTree className="w-3 h-3 shrink-0" />
+                    {!isCompactTitlebar && <span>Outline</span>}
+                  </button>
+                )}
+                {!isNarrowWindow && (
+                  <button
+                    type="button"
+                    data-testid={`floating-to-split-btn-${fw.tabId}`}
+                    onClick={() => moveTabBetweenSplitAndFloat(fw.tabId, 'split')}
+                    title="Switch back to Open Canvas Split"
+                    className="hidden sm:inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md border border-[var(--theme-border)] bg-[var(--theme-bg-surface)] text-[10.5px] font-semibold text-[var(--theme-text-secondary)] hover:text-[var(--theme-accent)] hover:border-[var(--theme-accent)] cursor-pointer whitespace-nowrap"
+                  >
+                    <Columns2 className="w-3 h-3" />
+                    {!isCompactTitlebar && <span>Split</span>}
+                  </button>
+                )}
+                {!isNarrowWindow && (
+                  <button
+                    type="button"
+                    data-testid={`floating-lock-btn-${fw.tabId}`}
+                    aria-pressed={lockedTabSet.has(fw.tabId)}
+                    aria-label={
+                      lockedTabSet.has(fw.tabId)
+                        ? `Unlock ${tab.title} to allow auto-sleep`
+                        : `Lock ${tab.title} awake in memory`
+                    }
+                    onClick={() => toggleCanvasTabLock(fw.tabId)}
+                    title={
+                      lockedTabSet.has(fw.tabId)
+                        ? 'Locked Awake (won’t auto-sleep) · Tap to unlock'
+                        : 'Lock Awake (keep in memory even when minimized)'
+                    }
+                    className={`p-1 rounded-md cursor-pointer transition-colors ${
+                      lockedTabSet.has(fw.tabId)
+                        ? 'text-amber-600 dark:text-amber-400 bg-amber-500/15 hover:bg-amber-500/25'
+                        : 'text-[var(--theme-text-muted)] hover:text-amber-600 dark:hover:text-amber-400 hover:bg-[var(--theme-bg-surface)]'
+                    }`}
+                  >
+                    {lockedTabSet.has(fw.tabId) ? (
+                      <Lock className="w-3 h-3" />
+                    ) : (
+                      <LockOpen className="w-3 h-3" />
+                    )}
+                  </button>
+                )}
                 <button
                   type="button"
                   data-testid={`floating-minimize-btn-${fw.tabId}`}
@@ -1303,42 +1373,50 @@ export function CanvasFloatingWindowLayer({
                   slotZIndex: slotZ,
                   slotOpacity: opacityVal,
                   compactMini: isCompactYoutube,
+                  outlineOpen: Boolean(floatingOutlineMap[fw.tabId]),
+                  onToggleOutline: (next) =>
+                    setFloatingOutlineMap((prev) => ({
+                      ...prev,
+                      [fw.tabId]: next !== undefined ? next : !prev[fw.tabId],
+                    })),
                 })}
               </ErrorBoundary>
             </div>
 
-            {/* Free Resize Handles: All 8 edges and corners */}
+            {/* Dedicated Non-Overlapping Bottom Resize Footer Rim (Zero overlap with YouTube/Drive corner buttons) */}
             {!fw.maximized && (
-              <>
-                <div data-gesture-scope="window-resize" data-resize-corner="n" title="Drag top edge to resize" onPointerDown={(e) => startResize(fw, 'n', e)} className="absolute top-0 inset-x-2 h-2 cursor-n-resize touch-none z-10" />
-                <div data-gesture-scope="window-resize" data-resize-corner="s" title="Drag bottom edge to resize" onPointerDown={(e) => startResize(fw, 's', e)} className="absolute bottom-0 inset-x-2 h-2 cursor-s-resize touch-none z-10" />
-                <div data-gesture-scope="window-resize" data-resize-corner="w" title="Drag left edge to resize" onPointerDown={(e) => startResize(fw, 'w', e)} className="absolute left-0 inset-y-2 w-2 cursor-w-resize touch-none z-10" />
-                <div data-gesture-scope="window-resize" data-resize-corner="e" title="Drag right edge to resize" onPointerDown={(e) => startResize(fw, 'e', e)} className="absolute right-0 inset-y-2 w-2 cursor-e-resize touch-none z-10" />
-                <div data-gesture-scope="window-resize" data-resize-corner="nw" title="Drag top-left corner to resize" onPointerDown={(e) => startResize(fw, 'nw', e)} className="absolute top-0 left-0 w-4 h-4 cursor-nwse-resize touch-none z-20" />
-                <div data-gesture-scope="window-resize" data-resize-corner="ne" title="Drag top-right corner to resize" onPointerDown={(e) => startResize(fw, 'ne', e)} className="absolute top-0 right-0 w-4 h-4 cursor-nesw-resize touch-none z-20" />
+              <div
+                data-testid={`floating-resize-rim-${fw.tabId}`}
+                className="h-3.5 shrink-0 border-t border-[var(--theme-border)]/45 bg-[var(--theme-bg-elevated)]/75 flex items-center justify-between select-none"
+              >
                 <div
                   data-gesture-scope="window-resize"
                   data-resize-corner="sw"
+                  data-testid={`floating-resize-sw-${fw.tabId}`}
                   title="Drag bottom-left corner to resize"
                   onPointerDown={(e) => startResize(fw, 'sw', e)}
-                  className="touch-resize-corner absolute bottom-0 left-0 w-6 h-6 cursor-nesw-resize touch-none flex items-end justify-start p-1 text-[var(--theme-text-muted)]/65 hover:text-[var(--theme-accent)] z-20"
+                  className="touch-resize-corner h-full w-14 cursor-nesw-resize touch-none flex items-center justify-start px-2 text-[var(--theme-text-muted)]/75 hover:text-[var(--theme-accent)] transition-colors"
                 >
-                  <svg className="w-3 h-3" viewBox="0 0 12 12" fill="none" aria-hidden="true">
-                    <path d="M2 3V10H9" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
+                  <svg className="w-2.5 h-2.5" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+                    <path d="M2 3V10H9" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" />
                   </svg>
                 </div>
+                <span className="text-[9px] font-mono text-[var(--theme-text-muted)]/55 pointer-events-none tabular-nums">
+                  {Math.round(clampedRect.w)}×{Math.round(clampedRect.h)}
+                </span>
                 <div
                   data-gesture-scope="window-resize"
                   data-resize-corner="se"
+                  data-testid={`floating-resize-se-${fw.tabId}`}
                   title="Drag bottom-right corner to resize"
                   onPointerDown={(e) => startResize(fw, 'se', e)}
-                  className="touch-resize-corner absolute bottom-0 right-0 w-6 h-6 cursor-nwse-resize touch-none flex items-end justify-end p-1 text-[var(--theme-text-muted)]/65 hover:text-[var(--theme-accent)] z-20"
+                  className="touch-resize-corner h-full w-14 cursor-nwse-resize touch-none flex items-center justify-end px-2 text-[var(--theme-text-muted)]/75 hover:text-[var(--theme-accent)] transition-colors"
                 >
-                  <svg className="w-3 h-3" viewBox="0 0 12 12" fill="none" aria-hidden="true">
-                    <path d="M10 3V10H3" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
+                  <svg className="w-2.5 h-2.5" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+                    <path d="M10 3V10H3" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" />
                   </svg>
                 </div>
-              </>
+              </div>
             )}
           </section>
         );

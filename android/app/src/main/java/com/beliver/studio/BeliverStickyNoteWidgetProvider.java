@@ -6,7 +6,6 @@ import android.appwidget.AppWidgetProvider;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
-import android.content.SharedPreferences;
 import android.net.Uri;
 import android.os.Build;
 import android.widget.RemoteViews;
@@ -32,15 +31,15 @@ public class BeliverStickyNoteWidgetProvider extends AppWidgetProvider {
     }
 
     private static void updateSingleWidget(Context context, AppWidgetManager manager, int appWidgetId) {
-        SharedPreferences prefs = context.getSharedPreferences(BeliverWidgetProvider.PREFS_NAME, Context.MODE_PRIVATE);
-        String stickyText = prefs.getString("pinnedStickyText", "");
+        BeliverWidgetDataHelper.LiveWidgetState live = BeliverWidgetDataHelper.computeLiveState(context);
+        String stickyText = live.pinnedStickyText;
 
         RemoteViews views = new RemoteViews(context.getPackageName(), R.layout.widget_beliver_sticky);
         views.setTextViewText(
                 R.id.widget_sticky_body,
                 stickyText != null && !stickyText.trim().isEmpty()
                         ? stickyText.trim()
-                        : "Pin a formula, section, or exam reminder from Today's Brief."
+                        : "Pin a formula, section, or exam reminder from Settings → Widgets."
         );
 
         Intent launchIntent = new Intent(context, MainActivity.class);

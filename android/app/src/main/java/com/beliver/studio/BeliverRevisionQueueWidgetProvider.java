@@ -6,12 +6,9 @@ import android.appwidget.AppWidgetProvider;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
-import android.content.SharedPreferences;
 import android.net.Uri;
 import android.os.Build;
 import android.widget.RemoteViews;
-
-import org.json.JSONArray;
 
 public class BeliverRevisionQueueWidgetProvider extends AppWidgetProvider {
     @Override
@@ -34,27 +31,19 @@ public class BeliverRevisionQueueWidgetProvider extends AppWidgetProvider {
     }
 
     private static void updateSingleWidget(Context context, AppWidgetManager manager, int appWidgetId) {
-        SharedPreferences prefs = context.getSharedPreferences(BeliverWidgetProvider.PREFS_NAME, Context.MODE_PRIVATE);
-        int dueRevisions = prefs.getInt("dueRevisions", 0);
-        String rawLines = prefs.getString("revisionQueueLinesJson", "[]");
+        BeliverWidgetDataHelper.LiveWidgetState live = BeliverWidgetDataHelper.computeLiveState(context);
 
         String[] lines = new String[]{"", "", "", ""};
-        int count = 0;
-        try {
-            JSONArray arr = new JSONArray(rawLines);
-            for (int i = 0; i < Math.min(arr.length(), 4); i++) {
-                lines[i] = arr.optString(i, "");
-                if (!lines[i].isEmpty()) count++;
-            }
-        } catch (Exception ignored) {
+        int count = Math.min(live.revisionQueueLines.size(), 4);
+        for (int i = 0; i < count; i++) {
+            lines[i] = live.revisionQueueLines.get(i);
         }
-
         if (count == 0) {
             lines[0] = "All spaced revisions clear · Tap to open Syllabus";
         }
 
         RemoteViews views = new RemoteViews(context.getPackageName(), R.layout.widget_beliver_revisions);
-        views.setTextViewText(R.id.widget_rev_badge, dueRevisions > 0 ? (dueRevisions + " due") : "Clear");
+        views.setTextViewText(R.id.widget_rev_badge, live.dueRevisions > 0 ? (live.dueRevisions + " due") : "Clear");
         views.setTextViewText(R.id.widget_rev_line1, lines[0]);
         views.setTextViewText(R.id.widget_rev_line2, lines[1]);
         views.setTextViewText(R.id.widget_rev_line3, lines[2]);

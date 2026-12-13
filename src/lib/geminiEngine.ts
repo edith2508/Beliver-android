@@ -91,6 +91,7 @@ export const DEFAULT_GEMINI_FALLBACK_ORDER: string[] = [
   'gemini-4-argon',
 ];
 export const GEMINI_KEY_SLOT_COUNT = 5;
+export const DEFAULT_GEMINI_KEY_FALLBACK_ORDER: number[] = [0, 1, 2, 3, 4];
 
 export type GeminiCompatibleThinkingLevel = 'MINIMAL' | 'LOW' | 'MEDIUM' | 'HIGH' | 'XHIGH';
 
@@ -100,11 +101,14 @@ export interface GeminiClientRuntimeConfig {
   keys: string[];
   activeKeyIndex: number;
   fallbackOrder?: string[];
+  keyFallbackOrder?: number[];
+  perKeyModelSequences?: Record<number, string[]>;
 }
 
 export interface KeyCandidate {
   slot: number; // 1..5 for user slots, 0 for server fallback env
   apiKey: string;
+  models?: string[];
 }
 
 export type GeminiErrorCategory = 'key_limit' | 'model' | 'transient_demand' | 'fatal';
@@ -232,22 +236,73 @@ export function resolveModelFallbackChain(primaryModel: string, customFallbackOr
   return out;
 }
 
+export function normalizeKeyFallbackOrder(raw?: unknown): number[] {
+  const arr = Array.isArray(raw) ? raw : [];
+  const seen = new Set<number>();
+  const out: number[] = [];
+  for (const item of arr) {
+    const n = Number(item);
+    if (Number.isInteger(n) && n >= 0 && n < GEMINI_KEY_SLOT_COUNT && !seen.has(n)) {
+      seen.add(n);
+      out.push(n);
+    }
+  }
+  for (let i = 0; i < GEMINI_KEY_SLOT_COUNT; i += 1) {
+    if (!seen.has(i)) out.push(i);
+  }
+  return out;
+}
+
+export function normalizePerKeyModelSequences(raw?: unknown): Record<number, string[]> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const rec = raw as Record<string, unknown>;
+  const out: Record<number, string[]> = {};
+  for (let i = 0; i < GEMINI_KEY_SLOT_COUNT; i += 1) {
+    const val = rec[String(i)] ?? rec[i];
+    if (Array.isArray(val)) {
+      const cleaned = val
+        .filter((m): m is string => typeof m === 'string' && Boolean(m.trim()))
+        .map((m) => m.trim())
+        .filter((id) => !id.includes('1.5') && !id.includes('2.0'));
+      const deduped = Array.from(new Set(cleaned));
+      if (deduped.length > 0) {
+        out[i] = deduped;
+      }
+    }
+  }
+  return out;
+}
+
 export function resolveKeyCandidateOrder(
   keysInput?: unknown,
   activeIndexInput?: unknown,
-  serverEnvKey?: string
+  serverEnvKey?: string,
+  customKeyFallbackOrder?: unknown,
+  perKeyModelSequences?: unknown
 ): KeyCandidate[] {
   const keys = normalizeGeminiKeys(keysInput);
   const start = clampGeminiKeyIndex(activeIndexInput);
+  const perKeyModels = normalizePerKeyModelSequences(perKeyModelSequences);
   const seenKeys = new Set<string>();
   const candidates: KeyCandidate[] = [];
 
-  for (let offset = 0; offset < GEMINI_KEY_SLOT_COUNT; offset += 1) {
-    const idx = (start + offset) % GEMINI_KEY_SLOT_COUNT;
+  // When a custom key fallback order is explicitly supplied, follow that exact slot sequence;
+  // otherwise keep the classic ring rotation starting from activeKeyIndex.
+  const hasCustomKeyOrder = Array.isArray(customKeyFallbackOrder) && customKeyFallbackOrder.length > 0;
+  const slotSequence: number[] = hasCustomKeyOrder
+    ? normalizeKeyFallbackOrder(customKeyFallbackOrder)
+    : Array.from({ length: GEMINI_KEY_SLOT_COUNT }, (_, offset) => (start + offset) % GEMINI_KEY_SLOT_COUNT);
+
+  for (const idx of slotSequence) {
     const k = keys[idx];
     if (k && !seenKeys.has(k)) {
       seenKeys.add(k);
-      candidates.push({ slot: idx + 1, apiKey: k });
+      const customSlotModels = perKeyModels[idx];
+      candidates.push(
+        customSlotModels
+          ? { slot: idx + 1, apiKey: k, models: [...customSlotModels] }
+          : { slot: idx + 1, apiKey: k }
+      );
     }
   }
 
@@ -257,6 +312,38 @@ export function resolveKeyCandidateOrder(
   }
 
   return candidates;
+}
+
+export interface LiveFallbackPlanEntry {
+  slotIndex: number; // 0..4
+  slotNumber: number; // 1..5
+  hasKey: boolean;
+  maskedKey: string;
+  usesCustomModels: boolean;
+  models: string[];
+}
+
+export function buildLiveKeyModelFallbackPlan(params: {
+  keys?: unknown;
+  keyFallbackOrder?: unknown;
+  perKeyModelSequences?: unknown;
+  globalModels: string[];
+}): LiveFallbackPlanEntry[] {
+  const keys = normalizeGeminiKeys(params.keys);
+  const order = normalizeKeyFallbackOrder(params.keyFallbackOrder);
+  const perKey = normalizePerKeyModelSequences(params.perKeyModelSequences);
+  return order.map((slotIndex) => {
+    const keyVal = keys[slotIndex] || '';
+    const customSeq = perKey[slotIndex];
+    return {
+      slotIndex,
+      slotNumber: slotIndex + 1,
+      hasKey: Boolean(keyVal),
+      maskedKey: maskApiKey(keyVal),
+      usesCustomModels: Boolean(customSeq && customSeq.length > 0),
+      models: customSeq && customSeq.length > 0 ? [...customSeq] : [...params.globalModels],
+    };
+  });
 }
 
 export function maskApiKey(key: string): string {
@@ -280,8 +367,14 @@ export function extractStatusCodeFromError(err: unknown): number | undefined {
 }
 
 export function classifyGeminiError(err: unknown): GeminiErrorCategory {
+  if (err && typeof err === 'object' && (err as { name?: string }).name === 'AbortError') {
+    return 'fatal';
+  }
   const status = extractStatusCodeFromError(err);
   const msg = (err instanceof Error ? err.message : String(err || '')).toLowerCase();
+  if (msg.includes('aborted by user') || msg === 'aborterror' || msg === 'aborted') {
+    return 'fatal';
+  }
 
   // Key / Quota / Auth / Rate limit triggers
   if (
@@ -364,6 +457,7 @@ export async function executeWithGeminiFallback<T>(params: {
   maxTransientRetries?: number;
   retryBaseDelayMs?: number;
   respectCooldowns?: boolean;
+  signal?: AbortSignal;
 }): Promise<FallbackExecutionResult<T>> {
   const {
     keys,
@@ -372,6 +466,7 @@ export async function executeWithGeminiFallback<T>(params: {
     maxTransientRetries = 2,
     retryBaseDelayMs = 450,
     respectCooldowns = true,
+    signal,
   } = params;
   if (keys.length === 0) {
     throw Object.assign(
@@ -396,10 +491,21 @@ export async function executeWithGeminiFallback<T>(params: {
   let modelIdx = 0;
   const visitedPairs = new Set<string>();
 
-  while (keyIdx < orderedKeys.length && modelIdx < models.length) {
+  const getModelsForKey = (cand: KeyCandidate): string[] =>
+    cand.models && cand.models.length > 0 ? cand.models : models;
+
+  while (keyIdx < orderedKeys.length) {
+    const keyCand = orderedKeys[keyIdx];
+    const keyModels = getModelsForKey(keyCand);
+    if (modelIdx >= keyModels.length) {
+      keyIdx += 1;
+      modelIdx = 0;
+      continue;
+    }
+
     const pairKey = `${keyIdx}:${modelIdx}`;
     if (visitedPairs.has(pairKey)) {
-      if (modelIdx + 1 < models.length) {
+      if (modelIdx + 1 < keyModels.length) {
         modelIdx += 1;
       } else {
         keyIdx += 1;
@@ -409,12 +515,16 @@ export async function executeWithGeminiFallback<T>(params: {
     }
     visitedPairs.add(pairKey);
 
-    const keyCand = orderedKeys[keyIdx];
-    const modelId = models[modelIdx];
+    const modelId = keyModels[modelIdx];
     const keyLabel = keyCand.slot === 0 ? 'Server Key' : `Key #${keyCand.slot}`;
 
     let transientAttempt = 0;
     while (true) {
+      if (signal?.aborted) {
+        const abortErr = new Error('AI request cancelled.');
+        abortErr.name = 'AbortError';
+        throw abortErr;
+      }
       try {
         const result = await run(keyCand.apiKey, modelId);
         return {
@@ -424,6 +534,14 @@ export async function executeWithGeminiFallback<T>(params: {
           fallbackNotes,
         };
       } catch (err) {
+        if (err && typeof err === 'object' && (err as { name?: string }).name === 'AbortError') {
+          throw err;
+        }
+        if (signal?.aborted) {
+          const abortErr = new Error('AI request cancelled.');
+          abortErr.name = 'AbortError';
+          throw abortErr;
+        }
         lastError = err;
         const category = classifyGeminiError(err);
 
@@ -431,12 +549,17 @@ export async function executeWithGeminiFallback<T>(params: {
           if (transientAttempt < maxTransientRetries) {
             const jitter = Math.round(retryBaseDelayMs * 0.2 * Math.random());
             await sleepMs(retryBaseDelayMs * (transientAttempt + 1) + jitter);
+            if (signal?.aborted) {
+              const abortErr = new Error('AI request cancelled.');
+              abortErr.name = 'AbortError';
+              throw abortErr;
+            }
             transientAttempt += 1;
             continue;
           }
           // Exhausted local backoff retries on this (key, model); rotate model then key
-          if (modelIdx + 1 < models.length) {
-            const nextModel = models[modelIdx + 1];
+          if (modelIdx + 1 < keyModels.length) {
+            const nextModel = keyModels[modelIdx + 1];
             fallbackNotes.push(`Model ${modelId} experiencing high demand → switched to ${nextModel}`);
             modelIdx += 1;
             break;
@@ -453,18 +576,18 @@ export async function executeWithGeminiFallback<T>(params: {
         }
 
         if (category === 'key_limit') {
-          // If a paid model fails on billing/access/tier on the current key while free models exist later in the chain,
+          // If a paid model fails on billing/access/tier on the current key while free models exist later in this key's chain,
           // switch to the next free model on the SAME key first before burning key slots.
           const errMsg = (err instanceof Error ? err.message : String(err || '')).toLowerCase();
           const looksLikeTierOrBilling =
             isPaidGeminiModel(modelId) &&
             (errMsg.includes('billing') || errMsg.includes('permission') || errMsg.includes('tier') || extractStatusCodeFromError(err) === 403);
           const nextFreeIdx = looksLikeTierOrBilling
-            ? models.findIndex((m, idx) => idx > modelIdx && isFreeGeminiModel(m))
+            ? keyModels.findIndex((m, idx) => idx > modelIdx && isFreeGeminiModel(m))
             : -1;
 
           if (nextFreeIdx !== -1) {
-            const freeModel = models[nextFreeIdx];
+            const freeModel = keyModels[nextFreeIdx];
             fallbackNotes.push(`${modelId} requires billing/tier on ${keyLabel} → switched to ${freeModel}`);
             modelIdx = nextFreeIdx;
             break;
@@ -479,16 +602,29 @@ export async function executeWithGeminiFallback<T>(params: {
             const nextLabel = nextKey.slot === 0 ? 'Server Key' : `Key #${nextKey.slot}`;
             fallbackNotes.push(`${keyLabel} hit limit/auth error → switched to ${nextLabel}`);
             keyIdx += 1;
+            // If next key has its own custom model sequence, start from its #1 model; otherwise keep current modelIdx if valid
+            const nextKeyModels = getModelsForKey(nextKey);
+            if ((nextKey.models && nextKey.models.length > 0) || modelIdx >= nextKeyModels.length) {
+              modelIdx = 0;
+            }
             break;
           }
           throw err;
         }
 
         if (category === 'model') {
-          if (modelIdx + 1 < models.length) {
-            const nextModel = models[modelIdx + 1];
+          if (modelIdx + 1 < keyModels.length) {
+            const nextModel = keyModels[modelIdx + 1];
             fallbackNotes.push(`Model ${modelId} unavailable → switched to ${nextModel}`);
             modelIdx += 1;
+            break;
+          }
+          if (keyIdx + 1 < orderedKeys.length) {
+            const nextKey = orderedKeys[keyIdx + 1];
+            const nextLabel = nextKey.slot === 0 ? 'Server Key' : `Key #${nextKey.slot}`;
+            fallbackNotes.push(`All models in ${keyLabel} unavailable → switched to ${nextLabel}`);
+            keyIdx += 1;
+            modelIdx = 0;
             break;
           }
           throw err;

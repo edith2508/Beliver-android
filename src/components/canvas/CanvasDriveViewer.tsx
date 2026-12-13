@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   AlertCircle,
   BookmarkCheck,
@@ -7,19 +8,23 @@ import {
   ChevronLeft,
   ChevronRight,
   Copy,
+  Eraser,
   ExternalLink,
   FileSpreadsheet,
   FileText,
   FolderOpen,
   Globe,
+  Hand,
   HardDrive,
   Highlighter,
   Link2,
   ListChecks,
   Moon,
+  MousePointerClick,
   NotebookPen,
-  PenTool,
+  Pencil,
   Presentation,
+  Redo2,
   RefreshCw,
   RotateCcw,
   Sparkles,
@@ -35,8 +40,31 @@ import {
 } from 'lucide-react';
 import { useStudy } from '../../context/StudyContext';
 import { resolveApiUrl } from '../../lib/apiConfig';
+import {
+  appendFilteredStrokePoint,
+  clampDriveZoom,
+  computeOneFingerPanScroll,
+  computePinchZoomTransform,
+  computeTwoFingerDistance,
+  computeTwoFingerMidpoint,
+  contentNormalizedToViewportPx,
+  drawSmoothStrokeOnCanvas,
+  findStrokesHitByEraser,
+  getEraserPixelRadius,
+  screenPointToContentNormalized,
+  type DriveMarkupPin,
+  type DriveMarkupSize,
+  type DriveMarkupStore,
+  type DriveMarkupStroke,
+  type DriveMarkupTool,
+  type DrivePoint,
+} from '../../lib/driveViewerEngine';
+import {
+  buildPdfMarksExportHtml,
+  resolveDriveMarkupStorageKey,
+} from '../../lib/pdfAnnotatorEngine';
 import { classifyDriveUrl, parseStudyUrl, sanitizeExternalUrl } from '../../lib/urlHelpers';
-import type { CanvasTab, ResourceKind, StudyResource } from '../../types/study';
+import type { CanvasTab, PdfHighlightAnnotation, ResourceKind, StudyResource } from '../../types/study';
 import { NoteTtsControlBar } from '../notes/NoteTtsControlBar';
 import { CanvasDocPane } from './CanvasDocPane';
 import {
@@ -47,28 +75,7 @@ import {
 
 type DriveComfortMode = 'original' | 'warm' | 'dim';
 type DriveViewEngine = 'live' | 'reader' | 'companion';
-type DriveMarkupTool = 'off' | 'highlight' | 'pen' | 'pin';
-
-interface DriveMarkupStroke {
-  id: string;
-  tool: 'highlight' | 'pen';
-  color: string;
-  points: Array<{ x: number; y: number }>;
-}
-
-interface DriveMarkupPin {
-  id: string;
-  x: number;
-  y: number;
-  page: number;
-  text: string;
-  createdAt: number;
-}
-
-interface DriveMarkupStore {
-  strokes: DriveMarkupStroke[];
-  pins: DriveMarkupPin[];
-}
+type DriveZoomPanMode = 'auto' | 'pan' | 'interact';
 
 interface ProxyDocPayload {
   kind: ResourceKind;
@@ -77,7 +84,38 @@ interface ProxyDocPayload {
   filename?: string;
 }
 
+interface OverlayRect {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+  clipPath?: string;
+}
+
 const DRIVE_MARKUP_STORAGE_KEY = 'beliver.drive.markup.v1';
+const DRIVE_READER_ANNOTATIONS_KEY = 'beliver.drive.readerAnnotations.v1';
+const MARKUP_SWATCHES = ['#ef4444', '#f59e0b', '#10b981', '#3b82f6', '#a855f7', '#0f172a'] as const;
+
+function loadDriveReaderAnnotations(key: string): PdfHighlightAnnotation[] {
+  if (typeof window === 'undefined' || !key) return [];
+  try {
+    const raw = window.localStorage.getItem(`${DRIVE_READER_ANNOTATIONS_KEY}:${key}`);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as PdfHighlightAnnotation[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveDriveReaderAnnotations(key: string, items: PdfHighlightAnnotation[]) {
+  if (typeof window === 'undefined' || !key) return;
+  try {
+    window.localStorage.setItem(`${DRIVE_READER_ANNOTATIONS_KEY}:${key}`, JSON.stringify(items));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
 
 function escapeHtml(raw: string): string {
   return String(raw || '')
@@ -94,10 +132,35 @@ function loadDriveMarkup(key: string): DriveMarkupStore {
     const raw = window.localStorage.getItem(`${DRIVE_MARKUP_STORAGE_KEY}:${key}`);
     if (!raw) return { strokes: [], pins: [] };
     const parsed = JSON.parse(raw);
-    return {
-      strokes: Array.isArray(parsed?.strokes) ? parsed.strokes : [],
-      pins: Array.isArray(parsed?.pins) ? parsed.pins : [],
-    };
+    const rawStrokes = Array.isArray(parsed?.strokes) ? parsed.strokes : [];
+    const strokes: DriveMarkupStroke[] = rawStrokes
+      .filter((s: unknown) => Boolean(s && typeof s === 'object'))
+      .map((s: Record<string, unknown>, idx: number) => ({
+        id: typeof s.id === 'string' ? s.id : `stroke-migrated-${idx}`,
+        tool: s.tool === 'highlight' ? 'highlight' : 'pen',
+        color: typeof s.color === 'string' ? s.color : '#ef4444',
+        size: s.size === 'sm' || s.size === 'lg' ? s.size : 'md',
+        page: typeof s.page === 'number' ? s.page : 1,
+        points: Array.isArray(s.points)
+          ? s.points.filter(
+              (pt: unknown): pt is DrivePoint =>
+                Boolean(pt && typeof pt === 'object' && typeof (pt as DrivePoint).x === 'number' && typeof (pt as DrivePoint).y === 'number')
+            )
+          : [],
+      }))
+      .filter((s: DriveMarkupStroke) => s.points.length > 0);
+    const rawPins = Array.isArray(parsed?.pins) ? parsed.pins : [];
+    const pins: DriveMarkupPin[] = rawPins
+      .filter((p: unknown) => Boolean(p && typeof p === 'object'))
+      .map((p: Record<string, unknown>, idx: number) => ({
+        id: typeof p.id === 'string' ? p.id : `pin-migrated-${idx}`,
+        x: typeof p.x === 'number' ? p.x : 0.5,
+        y: typeof p.y === 'number' ? p.y : 0.5,
+        page: typeof p.page === 'number' && p.page >= 1 ? p.page : 1,
+        text: typeof p.text === 'string' ? p.text : '',
+        createdAt: typeof p.createdAt === 'number' ? p.createdAt : Date.now(),
+      }));
+    return { strokes, pins };
   } catch {
     return { strokes: [], pins: [] };
   }
@@ -139,12 +202,22 @@ export function CanvasDriveViewer({
   slotOpacity?: number;
 }) {
   const {
+    activeSection,
+    aiDrawerOpen,
+    settingsModalOpen,
+    backupModalOpen,
+    geminiVaultOpen,
+    pomodoroOverlayOpen,
+    launchpadMode,
+    windowNavigatorOpen,
+    canvasOverlayOpen,
     resources,
     notes,
     canvasWorkspace,
     updateTabViewState,
     updateCanvasTabMeta,
     saveOrFindUrlResource,
+    saveResourceAnnotations,
     appendHtmlToNote,
     createAndOpenNoteInCanvas,
     openInCanvas,
@@ -160,12 +233,20 @@ export function CanvasDriveViewer({
 
   const [zoom, setZoom] = useState<number>(() => {
     const v = savedView?.docZoom;
-    return typeof v === 'number' && v >= 0.5 && v <= 2.4 ? v : 1;
+    return typeof v === 'number' && v >= 0.6 && v <= 3.0 ? clampDriveZoom(v) : 1;
+  });
+  const [zoomPanMode, setZoomPanMode] = useState<DriveZoomPanMode>('auto');
+  const [scrollOffset, setScrollOffset] = useState<{ left: number; top: number }>({
+    left: savedView?.docScrollX || 0,
+    top: savedView?.docScrollY || 0,
   });
   const [pageNumber, setPageNumber] = useState<number>(() => {
     const p = savedView?.docPage;
     return typeof p === 'number' && p >= 1 ? p : 1;
   });
+  const pageNumberRef = useRef<number>(pageNumber);
+  pageNumberRef.current = pageNumber;
+
   const [comfortMode, setComfortMode] = useState<DriveComfortMode>('original');
   const [viewEngine, setViewEngine] = useState<DriveViewEngine>('live');
   const [reloadNonce, setReloadNonce] = useState(0);
@@ -176,28 +257,77 @@ export function CanvasDriveViewer({
   const [proxyStatus, setProxyStatus] = useState<'idle' | 'loading' | 'ready' | 'unavailable'>('idle');
   const [proxyDoc, setProxyDoc] = useState<ProxyDocPayload | null>(null);
 
-  // Study tools: Markup, Listen (TTS), Capture Drawer
+  // Upgraded Study Markup Studio: Pen, Highlight, Eraser, Note Pin (Ink Pen removed)
   const [markupTool, setMarkupTool] = useState<DriveMarkupTool>('off');
-  const [markupColor, setMarkupColor] = useState<string>('#f59e0b');
+  const [markupColor, setMarkupColor] = useState<string>('#ef4444');
+  const [markupSize, setMarkupSize] = useState<DriveMarkupSize>('md');
   const [ttsOpen, setTtsOpen] = useState(false);
   const [captureOpen, setCaptureOpen] = useState(false);
   const [captureText, setCaptureText] = useState('');
   const [selectedNoteId, setSelectedNoteId] = useState<string>('');
   const [copiedUrl, setCopiedUrl] = useState(false);
 
-  // Markup data persisted per Drive file/URL
+  // Markup data + Undo/Redo stacks persisted per Drive file/URL
   const markupKey = useMemo(() => {
     const cls = classifyDriveUrl(currentUrl);
-    return cls.fileId ? `id-${cls.fileId}` : `tab-${tab.id}`;
+    return resolveDriveMarkupStorageKey(currentUrl, tab.id, cls.fileId);
   }, [currentUrl, tab.id]);
 
   const [markupData, setMarkupData] = useState<DriveMarkupStore>(() => loadDriveMarkup(markupKey));
-  const [draftStroke, setDraftStroke] = useState<DriveMarkupStroke | null>(null);
+  const [readerAnnotations, setReaderAnnotations] = useState<PdfHighlightAnnotation[]>(() =>
+    loadDriveReaderAnnotations(markupKey)
+  );
+  const [undoStack, setUndoStack] = useState<DriveMarkupStore[]>([]);
+  const [redoStack, setRedoStack] = useState<DriveMarkupStore[]>([]);
   const [pendingPinPos, setPendingPinPos] = useState<{ x: number; y: number } | null>(null);
   const [pinDraftText, setPinDraftText] = useState('');
+  const [eraserCursor, setEraserCursor] = useState<DrivePoint | null>(null);
 
+  const driveRootRef = useRef<HTMLDivElement | null>(null);
   const slotHostRef = useRef<HTMLDivElement | null>(null);
-  const markupSurfaceRef = useRef<HTMLDivElement | null>(null);
+  const markupCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const overlayHostRef = useRef<HTMLDivElement | null>(null);
+  const [overlayRect, setOverlayRect] = useState<OverlayRect | null>(null);
+
+  // Live stroke / eraser refs (zero React re-render overhead during active pointer sweep!)
+  const liveStrokeRef = useRef<DriveMarkupStroke | null>(null);
+  const activeMarkupPointerIdRef = useRef<number | null>(null);
+  const eraserSwipeActiveRef = useRef<boolean>(false);
+  const eraserSnapshotPushedRef = useRef<boolean>(false);
+  const markupDataRef = useRef(markupData);
+  markupDataRef.current = markupData;
+
+  // Live zoom/pan refs for smooth 60fps 2-finger pinch & 1-finger pan gestures
+  const zoomRef = useRef(zoom);
+  zoomRef.current = zoom;
+  const scrollOffsetRef = useRef(scrollOffset);
+  scrollOffsetRef.current = scrollOffset;
+  const activeGesturePointersRef = useRef<Map<number, DrivePoint>>(new Map());
+  const pinchOriginRef = useRef<{
+    startDistance: number;
+    startZoom: number;
+    startScrollLeft: number;
+    startScrollTop: number;
+  } | null>(null);
+  const panOriginRef = useRef<{
+    pointerId: number;
+    startClientX: number;
+    startClientY: number;
+    startScrollLeft: number;
+    startScrollTop: number;
+  } | null>(null);
+  const lastTapRef = useRef<{ time: number; x: number; y: number } | null>(null);
+
+  // Item #18: Keep Drive markup visible behind the blurred AI Assist backdrop (pointer-events blocked by backdrop z-[79])
+  const portalOccluded =
+    activeSection !== 'canvas' ||
+    settingsModalOpen ||
+    backupModalOpen ||
+    geminiVaultOpen ||
+    pomodoroOverlayOpen ||
+    windowNavigatorOpen ||
+    canvasOverlayOpen ||
+    launchpadMode !== 'closed';
 
   // Sync external tab.url updates
   useEffect(() => {
@@ -209,15 +339,22 @@ export function CanvasDriveViewer({
     }
   }, [initialSafeUrl, currentUrl]);
 
-  // Reload markup when Drive file changes
+  // Reload markup & fallback reader annotations when Drive file changes
   useEffect(() => {
     setMarkupData(loadDriveMarkup(markupKey));
+    setReaderAnnotations(loadDriveReaderAnnotations(markupKey));
+    setUndoStack([]);
+    setRedoStack([]);
   }, [markupKey]);
 
-  const updateMarkup = useCallback(
-    (updater: (prev: DriveMarkupStore) => DriveMarkupStore) => {
+  const commitMarkupChange = useCallback(
+    (updater: (prev: DriveMarkupStore) => DriveMarkupStore, recordUndo = true) => {
       setMarkupData((prev) => {
         const next = updater(prev);
+        if (recordUndo) {
+          setUndoStack((stack) => [...stack.slice(-29), prev]);
+          setRedoStack([]);
+        }
         saveDriveMarkup(markupKey, next);
         return next;
       });
@@ -230,7 +367,6 @@ export function CanvasDriveViewer({
   const embedSrc = parsedUrl?.embedUrl || currentUrl;
   const DriveIcon = getDriveKindIcon(driveInfo.driveKind);
 
-  // Find whether this Drive file is already in the Application Library
   const linkedResource = useMemo(() => {
     const clean = currentUrl.toLowerCase();
     return resources.find(
@@ -241,7 +377,6 @@ export function CanvasDriveViewer({
     );
   }, [resources, tab.entityId, currentUrl, driveInfo.fileId]);
 
-  // Pick a sensible default note for Capture drawer
   useEffect(() => {
     if (selectedNoteId && notes.some((n) => n.id === selectedNoteId)) return;
     const openNoteTab = canvasWorkspace.tabs.find((t) => t.kind === 'note' && t.entityId);
@@ -254,7 +389,7 @@ export function CanvasDriveViewer({
     }
   }, [notes, canvasWorkspace.tabs, selectedNoteId]);
 
-  // Attempt lightweight proxy fetch for document-like public Drive files so user can switch to Native Reader Studio
+  // Optional proxy fetch for public Drive PDFs / docs so user can switch to Native Reader Studio
   useEffect(() => {
     if (!currentUrl || !driveInfo.isDrive || !driveInfo.isDocumentLike) {
       setProxyStatus('unavailable');
@@ -304,7 +439,25 @@ export function CanvasDriveViewer({
     };
   }, [currentUrl, driveInfo.isDrive, driveInfo.isDocumentLike, reloadNonce]);
 
-  // Build synthetic StudyResource when in Reader Studio mode
+  const effectiveReaderAnnotations = useMemo(
+    () =>
+      linkedResource && Array.isArray(linkedResource.annotations)
+        ? linkedResource.annotations
+        : readerAnnotations,
+    [linkedResource, readerAnnotations]
+  );
+
+  const handleSaveReaderAnnotations = useCallback(
+    (nextList: PdfHighlightAnnotation[]) => {
+      setReaderAnnotations(nextList);
+      saveDriveReaderAnnotations(markupKey, nextList);
+      if (linkedResource?.id) {
+        saveResourceAnnotations(linkedResource.id, nextList);
+      }
+    },
+    [linkedResource?.id, markupKey, saveResourceAnnotations]
+  );
+
   const readerResource = useMemo<StudyResource | undefined>(() => {
     if (!proxyDoc) return undefined;
     return {
@@ -320,9 +473,19 @@ export function CanvasDriveViewer({
       updatedAt: linkedResource?.updatedAt || Date.now(),
       pinned: Boolean(linkedResource?.pinned),
       tags: linkedResource?.tags || ['drive'],
-      annotations: linkedResource?.annotations,
+      annotations: effectiveReaderAnnotations,
     };
-  }, [proxyDoc, linkedResource, tab.id, tab.title, tab.subjectId, tab.topicId, driveInfo.displayLabel, currentUrl]);
+  }, [
+    proxyDoc,
+    linkedResource,
+    tab.id,
+    tab.title,
+    tab.subjectId,
+    tab.topicId,
+    driveInfo.displayLabel,
+    currentUrl,
+    effectiveReaderAnnotations,
+  ]);
 
   // Persist zoom & page into Canvas tab view state
   useEffect(() => {
@@ -330,6 +493,23 @@ export function CanvasDriveViewer({
   }, [tab.id, zoom, pageNumber, updateTabViewState]);
 
   const showLiveFrame = viewEngine === 'live' && !frameFailed && Boolean(embedSrc);
+  const isZoomedIn = zoom > 1.01;
+  const isGestureLayerActive =
+    showLiveFrame &&
+    markupTool === 'off' &&
+    (zoomPanMode === 'pan' || (zoomPanMode === 'auto' && isZoomedIn));
+
+  const applyScrollPosition = useCallback(
+    (left: number, top: number) => {
+      const safeLeft = Math.max(0, Math.round(left));
+      const safeTop = Math.max(0, Math.round(top));
+      scrollOffsetRef.current = { left: safeLeft, top: safeTop };
+      setScrollOffset({ left: safeLeft, top: safeTop });
+      getWebDriveController(tab.id)?.setScrollPosition(safeLeft, safeTop);
+      updateTabViewState(tab.id, { docScrollX: safeLeft, docScrollY: safeTop });
+    },
+    [tab.id, updateTabViewState]
+  );
 
   // Register persistent Drive viewport slot (zero-reload across Split / Focus / Float)
   useEffect(() => {
@@ -347,7 +527,7 @@ export function CanvasDriveViewer({
       zoom,
       reloadNonce,
       showFallback: false,
-      interactive: markupTool === 'off',
+      interactive: markupTool === 'off' && !isGestureLayerActive,
       useNativeWebView: false,
       onLoad: () => {
         setFrameLoaded(true);
@@ -357,6 +537,10 @@ export function CanvasDriveViewer({
         setFrameFailed(true);
       },
       onScrollPersist: (scrollLeft, scrollTop) => {
+        scrollOffsetRef.current = { left: scrollLeft, top: scrollTop };
+        setScrollOffset((prev) =>
+          prev.left === scrollLeft && prev.top === scrollTop ? prev : { left: scrollLeft, top: scrollTop }
+        );
         updateTabViewState(tab.id, { docScrollX: scrollLeft, docScrollY: scrollTop });
       },
       initialScrollLeft: savedView?.docScrollX,
@@ -377,33 +561,165 @@ export function CanvasDriveViewer({
     zoom,
     reloadNonce,
     markupTool,
+    isGestureLayerActive,
     updateTabViewState,
     savedView?.docScrollX,
     savedView?.docScrollY,
   ]);
 
-  // Notify slot positioning when drawers or sidebars resize the host container
+  // Measure slotHostRef rect so our portal overlay (Zoom/Pan + Markup Canvas + Comfort Tint)
+  // always renders CLEANLY ABOVE PersistentWebDriveLayer (never buried behind the iframe!)
   useEffect(() => {
+    if (!showLiveFrame || portalOccluded) {
+      setOverlayRect(null);
+      return;
+    }
     const el = slotHostRef.current;
-    if (!el || typeof ResizeObserver === 'undefined') return;
-    const ro = new ResizeObserver(() => {
+    if (!el) return;
+
+    let rafId: number | null = null;
+    const measure = () => {
+      if (!el.isConnected) {
+        setOverlayRect(null);
+        return;
+      }
+      const r = el.getBoundingClientRect();
+      if (r.width < 24 || r.height < 24) {
+        setOverlayRect(null);
+        return;
+      }
+      const stageEl = el.closest('[data-canvas-stage]');
+      let clipPath: string | undefined;
+      if (stageEl) {
+        const sr = stageEl.getBoundingClientRect();
+        if (r.right <= sr.left || r.left >= sr.right || r.bottom <= sr.top || r.top >= sr.bottom) {
+          setOverlayRect(null);
+          return;
+        }
+        const topClip = Math.max(0, Math.round(sr.top - r.top));
+        const rightClip = Math.max(0, Math.round(r.right - sr.right));
+        const bottomClip = Math.max(0, Math.round(r.bottom - sr.bottom));
+        const leftClip = Math.max(0, Math.round(sr.left - r.left));
+        if (topClip > 0 || rightClip > 0 || bottomClip > 0 || leftClip > 0) {
+          clipPath = `inset(${topClip}px ${rightClip}px ${bottomClip}px ${leftClip}px)`;
+        }
+      }
+      const l = Math.round(r.left);
+      const t = Math.round(r.top);
+      const w = Math.round(r.width);
+      const h = Math.round(r.height);
+      setOverlayRect((prev) => {
+        if (
+          prev &&
+          prev.left === l &&
+          prev.top === t &&
+          prev.width === w &&
+          prev.height === h &&
+          prev.clipPath === clipPath
+        ) {
+          return prev;
+        }
+        return { left: l, top: t, width: w, height: h, clipPath };
+      });
+    };
+
+    const scheduleMeasure = () => {
+      if (rafId !== null) return;
+      rafId = window.requestAnimationFrame(() => {
+        rafId = null;
+        measure();
+      });
+    };
+
+    measure();
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(() => {
+      measure();
       notifyWebDriveSlotsLayoutMoved();
-    });
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, [captureOpen, ttsOpen, viewEngine]);
+    }) : null;
+    ro?.observe(el);
+    const stageEl = el.closest('[data-canvas-stage]');
+    if (stageEl) ro?.observe(stageEl);
+
+    window.addEventListener('resize', scheduleMeasure);
+    window.addEventListener('scroll', scheduleMeasure, { capture: true, passive: true });
+    const interval = window.setInterval(measure, 800);
+    return () => {
+      ro?.disconnect();
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
+      window.removeEventListener('resize', scheduleMeasure);
+      window.removeEventListener('scroll', scheduleMeasure, true);
+      window.clearInterval(interval);
+    };
+  }, [showLiveFrame, portalOccluded, captureOpen, ttsOpen, viewEngine, markupTool]);
+
+  // Crisp HiDPI Canvas Redraw for Saved + Live Strokes
+  const redrawMarkupCanvas = useCallback(() => {
+    const canvas = markupCanvasRef.current;
+    if (!canvas || !overlayRect) return;
+    const dpr = Math.max(1, Math.min(2.5, window.devicePixelRatio || 1));
+    const targetW = Math.round(overlayRect.width * dpr);
+    const targetH = Math.round(overlayRect.height * dpr);
+    if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW;
+      canvas.height = targetH;
+    }
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, overlayRect.width, overlayRect.height);
+
+    const curZoom = zoomRef.current;
+    const activePage = pageNumberRef.current;
+    const { left: sLeft, top: sTop } = scrollOffsetRef.current;
+    for (const stroke of markupDataRef.current.strokes) {
+      if ((stroke.page ?? 1) !== activePage) continue;
+      drawSmoothStrokeOnCanvas(ctx, stroke, overlayRect.width, overlayRect.height, sLeft, sTop, curZoom);
+    }
+    if (liveStrokeRef.current && (liveStrokeRef.current.page ?? 1) === activePage) {
+      drawSmoothStrokeOnCanvas(
+        ctx,
+        liveStrokeRef.current,
+        overlayRect.width,
+        overlayRect.height,
+        sLeft,
+        sTop,
+        curZoom
+      );
+    }
+  }, [overlayRect]);
+
+  useEffect(() => {
+    redrawMarkupCanvas();
+  }, [redrawMarkupCanvas, markupData, pageNumber, zoom, scrollOffset, overlayRect]);
 
   const handleStepPage = useCallback(
     (direction: 'prev' | 'next') => {
+      setPendingPinPos(null);
       setPageNumber((prev) => (direction === 'next' ? prev + 1 : Math.max(1, prev - 1)));
       getWebDriveController(tab.id)?.stepScrollPage(direction);
     },
     [tab.id]
   );
 
-  const handleZoomDelta = useCallback((delta: number) => {
-    setZoom((prev) => Math.max(0.6, Math.min(2.4, Math.round((prev + delta) * 100) / 100)));
-  }, []);
+  const handleZoomDelta = useCallback(
+    (delta: number) => {
+      setZoom((prev) => {
+        const next = clampDriveZoom(prev + delta);
+        if (next <= 1.01) {
+          applyScrollPosition(0, 0);
+          if (zoomPanMode === 'interact') setZoomPanMode('auto');
+        }
+        return next;
+      });
+    },
+    [applyScrollPosition, zoomPanMode]
+  );
+
+  const handleResetZoom = useCallback(() => {
+    setZoom(1);
+    setZoomPanMode('auto');
+    applyScrollPosition(0, 0);
+  }, [applyScrollPosition]);
 
   const handleSwitchDriveUrl = useCallback(
     (e: React.FormEvent) => {
@@ -434,15 +750,29 @@ export function CanvasDriveViewer({
     if (!currentUrl) return;
     const saved = saveOrFindUrlResource({
       url: currentUrl,
-      title: tab.title || driveInfo.displayLabel,
+      title: proxyDoc?.filename || tab.title || driveInfo.displayLabel,
       subjectId: tab.subjectId,
       topicId: tab.topicId,
       tags: ['drive', driveInfo.driveKind],
     });
     if (saved) {
+      if (readerAnnotations.length > 0 && (!saved.annotations || saved.annotations.length === 0)) {
+        saveResourceAnnotations(saved.id, readerAnnotations);
+      }
       showToast(`Saved "${saved.title}" to Library.`, 'success');
     }
-  }, [currentUrl, tab.title, tab.subjectId, tab.topicId, driveInfo, saveOrFindUrlResource, showToast]);
+  }, [
+    currentUrl,
+    proxyDoc?.filename,
+    tab.title,
+    tab.subjectId,
+    tab.topicId,
+    driveInfo,
+    readerAnnotations,
+    saveOrFindUrlResource,
+    saveResourceAnnotations,
+    showToast,
+  ]);
 
   const handleOpenInBrowser = useCallback(() => {
     if (!currentUrl) return;
@@ -524,54 +854,342 @@ export function CanvasDriveViewer({
     ]
   );
 
-  // Markup surface pointer interactions
-  const getRelativePoint = useCallback((clientX: number, clientY: number) => {
-    const rect = markupSurfaceRef.current?.getBoundingClientRect();
-    if (!rect || rect.width === 0 || rect.height === 0) return null;
-    return {
-      x: Math.max(0, Math.min(1, (clientX - rect.left) / rect.width)),
-      y: Math.max(0, Math.min(1, (clientY - rect.top) / rect.height)),
-    };
+  // ── Two-Finger Pinch Zoom & One-Finger Pan Handlers ──────────────────────────
+
+  const handleGesturePointerDown = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      if (!isGestureLayerActive || !overlayRect) return;
+      e.preventDefault();
+      e.stopPropagation();
+      try {
+        e.currentTarget.setPointerCapture(e.pointerId);
+      } catch {
+        // ignore capture issues
+      }
+
+      const pt: DrivePoint = { x: e.clientX, y: e.clientY };
+      activeGesturePointersRef.current.set(e.pointerId, pt);
+      const pointers = Array.from(activeGesturePointersRef.current.values());
+
+      if (pointers.length >= 2) {
+        // Transition cleanly into 2-finger pinch zoom
+        panOriginRef.current = null;
+        pinchOriginRef.current = {
+          startDistance: computeTwoFingerDistance(pointers[0], pointers[1]),
+          startZoom: zoomRef.current,
+          startScrollLeft: scrollOffsetRef.current.left,
+          startScrollTop: scrollOffsetRef.current.top,
+        };
+      } else if (pointers.length === 1) {
+        // Check double-tap to quickly zoom 100% <-> 175%
+        const now = Date.now();
+        const prevTap = lastTapRef.current;
+        if (prevTap && now - prevTap.time < 300 && Math.hypot(pt.x - prevTap.x, pt.y - prevTap.y) < 32) {
+          lastTapRef.current = null;
+          if (zoomRef.current > 1.05) {
+            handleResetZoom();
+          } else {
+            const next = computePinchZoomTransform({
+              startDistance: 100,
+              currentDistance: 175,
+              startZoom: 1,
+              startScrollLeft: 0,
+              startScrollTop: 0,
+              midpointX: pt.x - overlayRect.left,
+              midpointY: pt.y - overlayRect.top,
+              viewportWidth: overlayRect.width,
+              viewportHeight: overlayRect.height,
+            });
+            setZoom(next.zoom);
+            window.requestAnimationFrame(() => applyScrollPosition(next.scrollLeft, next.scrollTop));
+          }
+          return;
+        }
+        lastTapRef.current = { time: now, x: pt.x, y: pt.y };
+
+        // Start 1-finger pan
+        panOriginRef.current = {
+          pointerId: e.pointerId,
+          startClientX: pt.x,
+          startClientY: pt.y,
+          startScrollLeft: scrollOffsetRef.current.left,
+          startScrollTop: scrollOffsetRef.current.top,
+        };
+      }
+    },
+    [isGestureLayerActive, overlayRect, handleResetZoom, applyScrollPosition]
+  );
+
+  const handleGesturePointerMove = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      if (!isGestureLayerActive || !overlayRect) return;
+      if (!activeGesturePointersRef.current.has(e.pointerId)) return;
+      e.preventDefault();
+      activeGesturePointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      const pointers = Array.from(activeGesturePointersRef.current.values());
+
+      if (pointers.length >= 2 && pinchOriginRef.current) {
+        const currentDist = computeTwoFingerDistance(pointers[0], pointers[1]);
+        const mid = computeTwoFingerMidpoint(pointers[0], pointers[1]);
+        const res = computePinchZoomTransform({
+          startDistance: pinchOriginRef.current.startDistance,
+          currentDistance: currentDist,
+          startZoom: pinchOriginRef.current.startZoom,
+          startScrollLeft: pinchOriginRef.current.startScrollLeft,
+          startScrollTop: pinchOriginRef.current.startScrollTop,
+          midpointX: mid.x - overlayRect.left,
+          midpointY: mid.y - overlayRect.top,
+          viewportWidth: overlayRect.width,
+          viewportHeight: overlayRect.height,
+        });
+        zoomRef.current = res.zoom;
+        setZoom(res.zoom);
+        applyScrollPosition(res.scrollLeft, res.scrollTop);
+        return;
+      }
+
+      if (pointers.length === 1 && panOriginRef.current && panOriginRef.current.pointerId === e.pointerId) {
+        const dx = e.clientX - panOriginRef.current.startClientX;
+        const dy = e.clientY - panOriginRef.current.startClientY;
+        const nextScroll = computeOneFingerPanScroll({
+          startScrollLeft: panOriginRef.current.startScrollLeft,
+          startScrollTop: panOriginRef.current.startScrollTop,
+          deltaX: dx,
+          deltaY: dy,
+          zoom: zoomRef.current,
+          viewportWidth: overlayRect.width,
+          viewportHeight: overlayRect.height,
+        });
+        applyScrollPosition(nextScroll.scrollLeft, nextScroll.scrollTop);
+      }
+    },
+    [isGestureLayerActive, overlayRect, applyScrollPosition]
+  );
+
+  const handleGesturePointerEnd = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
+    activeGesturePointersRef.current.delete(e.pointerId);
+    const remaining = Array.from(activeGesturePointersRef.current.entries());
+    if (remaining.length < 2) {
+      pinchOriginRef.current = null;
+    }
+    if (remaining.length === 1) {
+      const [id, pt] = remaining[0];
+      panOriginRef.current = {
+        pointerId: id,
+        startClientX: pt.x,
+        startClientY: pt.y,
+        startScrollLeft: scrollOffsetRef.current.left,
+        startScrollTop: scrollOffsetRef.current.top,
+      };
+    } else if (remaining.length === 0) {
+      panOriginRef.current = null;
+    }
   }, []);
+
+  const handleGestureWheel = useCallback(
+    (e: React.WheelEvent<HTMLDivElement>) => {
+      if (!isGestureLayerActive || !overlayRect) return;
+      if (e.ctrlKey || e.metaKey) {
+        e.preventDefault();
+        const factor = e.deltaY < 0 ? 1.12 : 0.89;
+        const res = computePinchZoomTransform({
+          startDistance: 100,
+          currentDistance: 100 * factor,
+          startZoom: zoomRef.current,
+          startScrollLeft: scrollOffsetRef.current.left,
+          startScrollTop: scrollOffsetRef.current.top,
+          midpointX: e.clientX - overlayRect.left,
+          midpointY: e.clientY - overlayRect.top,
+          viewportWidth: overlayRect.width,
+          viewportHeight: overlayRect.height,
+        });
+        setZoom(res.zoom);
+        applyScrollPosition(res.scrollLeft, res.scrollTop);
+      } else if (zoomRef.current > 1.01) {
+        const nextScroll = computeOneFingerPanScroll({
+          startScrollLeft: scrollOffsetRef.current.left,
+          startScrollTop: scrollOffsetRef.current.top,
+          deltaX: -e.deltaX,
+          deltaY: -e.deltaY,
+          zoom: zoomRef.current,
+          viewportWidth: overlayRect.width,
+          viewportHeight: overlayRect.height,
+        });
+        applyScrollPosition(nextScroll.scrollLeft, nextScroll.scrollTop);
+      }
+    },
+    [isGestureLayerActive, overlayRect, applyScrollPosition]
+  );
+
+  // ── Upgraded Markup Canvas Handlers (Pen, Highlight, Eraser, Note Pin) ──────
+
+  const eraseAtViewportPoint = useCallback(
+    (viewportX: number, viewportY: number) => {
+      if (!overlayRect) return;
+      const activePage = pageNumberRef.current;
+      const radiusPx = getEraserPixelRadius(markupSize);
+      const hitStrokeIds = findStrokesHitByEraser({
+        strokes: markupDataRef.current.strokes.filter((s) => (s.page ?? 1) === activePage),
+        eraserViewportX: viewportX,
+        eraserViewportY: viewportY,
+        eraserRadiusPx: radiusPx,
+        viewportWidth: overlayRect.width,
+        viewportHeight: overlayRect.height,
+        scrollLeft: scrollOffsetRef.current.left,
+        scrollTop: scrollOffsetRef.current.top,
+        zoom: zoomRef.current,
+      });
+
+      const hitPinIds = new Set<string>();
+      for (const pin of markupDataRef.current.pins) {
+        if ((pin.page ?? 1) !== activePage) continue;
+        const pPx = contentNormalizedToViewportPx(
+          { x: pin.x, y: pin.y },
+          overlayRect.width,
+          overlayRect.height,
+          scrollOffsetRef.current.left,
+          scrollOffsetRef.current.top,
+          zoomRef.current
+        );
+        if (Math.hypot(viewportX - pPx.x, viewportY - pPx.y) <= radiusPx + 12) {
+          hitPinIds.add(pin.id);
+        }
+      }
+
+      if (hitStrokeIds.size === 0 && hitPinIds.size === 0) return;
+
+      const shouldRecordUndo = !eraserSnapshotPushedRef.current;
+      eraserSnapshotPushedRef.current = true;
+      commitMarkupChange(
+        (prev) => ({
+          strokes: prev.strokes.filter((s) => !hitStrokeIds.has(s.id)),
+          pins: prev.pins.filter((p) => !hitPinIds.has(p.id)),
+        }),
+        shouldRecordUndo
+      );
+    },
+    [overlayRect, markupSize, commitMarkupChange]
+  );
 
   const handleMarkupPointerDown = useCallback(
     (e: React.PointerEvent<HTMLDivElement>) => {
-      if (markupTool === 'off') return;
-      const pt = getRelativePoint(e.clientX, e.clientY);
-      if (!pt) return;
+      if (markupTool === 'off' || !overlayRect) return;
+      // Ignore secondary mouse buttons
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+      e.preventDefault();
+      e.stopPropagation();
+
+      const normPt = screenPointToContentNormalized(
+        e.clientX,
+        e.clientY,
+        overlayRect,
+        scrollOffsetRef.current.left,
+        scrollOffsetRef.current.top,
+        zoomRef.current
+      );
+      if (!normPt) return;
+
       if (markupTool === 'pin') {
-        setPendingPinPos(pt);
+        setPendingPinPos(normPt);
         setPinDraftText('');
         return;
       }
-      e.currentTarget.setPointerCapture(e.pointerId);
-      setDraftStroke({
-        id: `stroke-${Date.now()}`,
+
+      try {
+        e.currentTarget.setPointerCapture(e.pointerId);
+      } catch {
+        // ignore capture error
+      }
+      activeMarkupPointerIdRef.current = e.pointerId;
+
+      if (markupTool === 'eraser') {
+        const vx = e.clientX - overlayRect.left;
+        const vy = e.clientY - overlayRect.top;
+        eraserSwipeActiveRef.current = true;
+        eraserSnapshotPushedRef.current = false;
+        setEraserCursor({ x: vx, y: vy });
+        eraseAtViewportPoint(vx, vy);
+        return;
+      }
+
+      liveStrokeRef.current = {
+        id: `stroke-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         tool: markupTool,
         color: markupColor,
-        points: [pt],
-      });
+        size: markupSize,
+        page: pageNumber,
+        points: [normPt],
+      };
+      redrawMarkupCanvas();
     },
-    [markupTool, markupColor, getRelativePoint]
+    [markupTool, overlayRect, markupColor, markupSize, pageNumber, eraseAtViewportPoint, redrawMarkupCanvas]
   );
 
   const handleMarkupPointerMove = useCallback(
     (e: React.PointerEvent<HTMLDivElement>) => {
-      if (!draftStroke) return;
-      const pt = getRelativePoint(e.clientX, e.clientY);
-      if (!pt) return;
-      setDraftStroke((prev) => (prev ? { ...prev, points: [...prev.points, pt] } : null));
+      if (!overlayRect) return;
+      if (markupTool === 'eraser') {
+        const vx = e.clientX - overlayRect.left;
+        const vy = e.clientY - overlayRect.top;
+        setEraserCursor({ x: vx, y: vy });
+        if (eraserSwipeActiveRef.current && activeMarkupPointerIdRef.current === e.pointerId) {
+          e.preventDefault();
+          eraseAtViewportPoint(vx, vy);
+        }
+        return;
+      }
+
+      if (!liveStrokeRef.current || activeMarkupPointerIdRef.current !== e.pointerId) return;
+      e.preventDefault();
+
+      // Use coalesced high-frequency events when available for ultra-smooth handwriting/pen curves
+      const nativeEvt = e.nativeEvent as PointerEvent;
+      const samples =
+        typeof nativeEvt.getCoalescedEvents === 'function' && nativeEvt.getCoalescedEvents().length > 0
+          ? nativeEvt.getCoalescedEvents()
+          : [nativeEvt];
+
+      let updatedPoints = liveStrokeRef.current.points;
+      for (const sample of samples) {
+        const normPt = screenPointToContentNormalized(
+          sample.clientX,
+          sample.clientY,
+          overlayRect,
+          scrollOffsetRef.current.left,
+          scrollOffsetRef.current.top,
+          zoomRef.current
+        );
+        if (normPt) {
+          updatedPoints = appendFilteredStrokePoint(updatedPoints, normPt);
+        }
+      }
+      if (updatedPoints !== liveStrokeRef.current.points) {
+        liveStrokeRef.current = { ...liveStrokeRef.current, points: updatedPoints };
+        redrawMarkupCanvas();
+      }
     },
-    [draftStroke, getRelativePoint]
+    [overlayRect, markupTool, eraseAtViewportPoint, redrawMarkupCanvas]
   );
 
-  const handleMarkupPointerUp = useCallback(() => {
-    if (!draftStroke) return;
-    if (draftStroke.points.length >= 2) {
-      updateMarkup((prev) => ({ ...prev, strokes: [...prev.strokes, draftStroke] }));
-    }
-    setDraftStroke(null);
-  }, [draftStroke, updateMarkup]);
+  const handleMarkupPointerEnd = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      if (activeMarkupPointerIdRef.current !== null && activeMarkupPointerIdRef.current !== e.pointerId) {
+        return;
+      }
+      activeMarkupPointerIdRef.current = null;
+      if (eraserSwipeActiveRef.current) {
+        eraserSwipeActiveRef.current = false;
+        eraserSnapshotPushedRef.current = false;
+        return;
+      }
+      const finished = liveStrokeRef.current;
+      liveStrokeRef.current = null;
+      if (finished && finished.points.length >= 1) {
+        commitMarkupChange((prev) => ({ ...prev, strokes: [...prev.strokes, finished] }), true);
+      }
+    },
+    [commitMarkupChange]
+  );
 
   const handleCommitPin = useCallback(
     (e: React.FormEvent) => {
@@ -590,30 +1208,150 @@ export function CanvasDriveViewer({
         text: clean,
         createdAt: Date.now(),
       };
-      updateMarkup((prev) => ({ ...prev, pins: [...prev.pins, nextPin] }));
+      commitMarkupChange((prev) => ({ ...prev, pins: [...prev.pins, nextPin] }), true);
       setPendingPinPos(null);
       setPinDraftText('');
       showToast('Note pin added to Drive page.', 'success');
     },
-    [pendingPinPos, pinDraftText, pageNumber, updateMarkup, showToast]
+    [pendingPinPos, pinDraftText, pageNumber, commitMarkupChange, showToast]
   );
 
   const handleUndoMarkup = useCallback(() => {
-    updateMarkup((prev) => {
-      if (prev.strokes.length > 0) {
-        return { ...prev, strokes: prev.strokes.slice(0, -1) };
-      }
-      if (prev.pins.length > 0) {
-        return { ...prev, pins: prev.pins.slice(0, -1) };
-      }
-      return prev;
-    });
-  }, [updateMarkup]);
+    if (undoStack.length > 0) {
+      const previous = undoStack[undoStack.length - 1];
+      setUndoStack((s) => s.slice(0, -1));
+      setRedoStack((r) => [...r.slice(-29), markupDataRef.current]);
+      setMarkupData(previous);
+      saveDriveMarkup(markupKey, previous);
+      return;
+    }
+    if (markupDataRef.current.strokes.length > 0 || markupDataRef.current.pins.length > 0) {
+      commitMarkupChange(
+        (prev) =>
+          prev.strokes.length > 0
+            ? { ...prev, strokes: prev.strokes.slice(0, -1) }
+            : { ...prev, pins: prev.pins.slice(0, -1) },
+        false
+      );
+    }
+  }, [undoStack, markupKey, commitMarkupChange]);
+
+  const handleRedoMarkup = useCallback(() => {
+    if (redoStack.length === 0) return;
+    const restored = redoStack[redoStack.length - 1];
+    setRedoStack((r) => r.slice(0, -1));
+    setUndoStack((u) => [...u.slice(-29), markupDataRef.current]);
+    setMarkupData(restored);
+    saveDriveMarkup(markupKey, restored);
+  }, [redoStack, markupKey]);
 
   const handleClearMarkup = useCallback(() => {
-    updateMarkup(() => ({ strokes: [], pins: [] }));
-    showToast('Cleared Drive page annotations.', 'info');
-  }, [updateMarkup, showToast]);
+    const activePage = pageNumberRef.current;
+    const hasCurrentPage =
+      markupDataRef.current.strokes.some((s) => (s.page ?? 1) === activePage) ||
+      markupDataRef.current.pins.some((p) => (p.page ?? 1) === activePage);
+    if (!hasCurrentPage) return;
+    commitMarkupChange(
+      (prev) => ({
+        strokes: prev.strokes.filter((s) => (s.page ?? 1) !== activePage),
+        pins: prev.pins.filter((p) => (p.page ?? 1) !== activePage),
+      }),
+      true
+    );
+    showToast(`Cleared Drive Page ${activePage} annotations.`, 'info');
+  }, [commitMarkupChange, showToast]);
+
+  const handleExportPinsToNote = useCallback(() => {
+    if (markupData.pins.length === 0) return;
+    let targetNoteId = selectedNoteId;
+    if (!targetNoteId || !notes.some((n) => n.id === targetNoteId)) {
+      const created = createAndOpenNoteInCanvas(
+        `${tab.title || driveInfo.displayLabel} Notes`,
+        tab.subjectId,
+        tab.topicId,
+        'split'
+      );
+      targetNoteId = created.id;
+      setSelectedNoteId(created.id);
+    }
+    const syntheticMarks: PdfHighlightAnnotation[] = markupData.pins.map((p) => ({
+      id: p.id,
+      page: p.page || 1,
+      kind: 'sticky',
+      xPct: p.x * 100,
+      yPct: p.y * 100,
+      wPct: 4,
+      hPct: 4,
+      color: '#f59e0b',
+      noteText: p.text,
+      createdAt: p.createdAt,
+    }));
+    const html = buildPdfMarksExportHtml({
+      title: `${tab.title || driveInfo.displayLabel} (Pinned Notes)`,
+      resourceUrl: currentUrl,
+      annotations: syntheticMarks,
+    });
+    if (!html) return;
+    appendHtmlToNote(targetNoteId, html);
+    showToast(`Exported ${markupData.pins.length} Drive note pin(s) to study note.`, 'success');
+  }, [
+    markupData.pins,
+    selectedNoteId,
+    notes,
+    createAndOpenNoteInCanvas,
+    tab.title,
+    tab.subjectId,
+    tab.topicId,
+    driveInfo.displayLabel,
+    currentUrl,
+    appendHtmlToNote,
+    showToast,
+  ]);
+
+  useEffect(() => {
+    if (activeSection !== 'canvas' || viewEngine !== 'live') return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)
+      ) {
+        if (e.key === 'Escape' && pendingPinPos) {
+          setPendingPinPos(null);
+        }
+        return;
+      }
+      const root = driveRootRef.current;
+      if (!root) return;
+      const insideDrive =
+        (document.activeElement && root.contains(document.activeElement)) || root.matches(':hover');
+      if (!insideDrive) return;
+
+      if (e.key === 'Escape') {
+        if (pendingPinPos) {
+          setPendingPinPos(null);
+          return;
+        }
+        if (markupTool !== 'off') {
+          setMarkupTool('off');
+          setEraserCursor(null);
+        }
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+        const key = e.key.toLowerCase();
+        if (key === 'z' && !e.shiftKey) {
+          e.preventDefault();
+          handleUndoMarkup();
+        } else if ((key === 'z' && e.shiftKey) || key === 'y') {
+          e.preventDefault();
+          handleRedoMarkup();
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [activeSection, viewEngine, pendingPinPos, markupTool, handleUndoMarkup, handleRedoMarkup]);
 
   const ttsPlainTextPages = useMemo(() => {
     if (proxyDoc?.extractedText) {
@@ -636,12 +1374,39 @@ export function CanvasDriveViewer({
         ? 'bg-slate-950/28'
         : '';
 
-  const allStrokes = draftStroke ? [...markupData.strokes, draftStroke] : markupData.strokes;
+  const pageStrokes = useMemo(
+    () => markupData.strokes.filter((s) => (s.page ?? 1) === pageNumber),
+    [markupData.strokes, pageNumber]
+  );
+  const pagePins = useMemo(
+    () => markupData.pins.filter((p) => (p.page ?? 1) === pageNumber),
+    [markupData.pins, pageNumber]
+  );
+  const hasPageMarkup = pageStrokes.length > 0 || pagePins.length > 0;
+  const hasAnyMarkup = markupData.strokes.length > 0 || markupData.pins.length > 0;
+  const eraserRadiusPx = getEraserPixelRadius(markupSize);
+
+  const shouldRenderPortal =
+    Boolean(overlayRect) &&
+    showLiveFrame &&
+    !portalOccluded &&
+    (comfortMode !== 'original' ||
+      isGestureLayerActive ||
+      isZoomedIn ||
+      markupTool !== 'off' ||
+      hasPageMarkup);
 
   return (
     <div
+      ref={driveRootRef}
       data-testid="canvas-drive-viewer"
       data-drive-tab-id={tab.id}
+      data-drive-page={pageNumber}
+      data-drive-zoom={zoom.toFixed(2)}
+      data-drive-gesture-active={isGestureLayerActive ? 'true' : 'false'}
+      data-drive-markup-tool={markupTool}
+      data-drive-stroke-count={pageStrokes.length}
+      data-drive-total-stroke-count={markupData.strokes.length}
       className="h-full w-full flex flex-col bg-[var(--theme-bg-base)] text-[var(--theme-text-primary)] overflow-hidden select-none"
     >
       {/* Dedicated Drive Studio Control Bar */}
@@ -704,7 +1469,7 @@ export function CanvasDriveViewer({
           </button>
         </div>
 
-        {/* Page Stepper + Zoom (shown in Live Drive mode) */}
+        {/* Page Stepper + Zoom + Pinch/Pan Mode (shown in Live Drive mode) */}
         {viewEngine === 'live' && (
           <>
             <div className="shrink-0 inline-flex items-center rounded-md border border-[var(--theme-border)] bg-[var(--theme-bg-base)]">
@@ -734,7 +1499,8 @@ export function CanvasDriveViewer({
             <div className="shrink-0 inline-flex items-center rounded-md border border-[var(--theme-border)] bg-[var(--theme-bg-base)]">
               <button
                 type="button"
-                onClick={() => handleZoomDelta(-0.15)}
+                data-testid="drive-viewer-zoom-out"
+                onClick={() => handleZoomDelta(-0.2)}
                 title="Zoom out"
                 aria-label="Zoom out"
                 className="h-7 w-5 inline-flex items-center justify-center hover:bg-[var(--theme-bg-elevated)] text-[var(--theme-text-secondary)] cursor-pointer"
@@ -743,7 +1509,8 @@ export function CanvasDriveViewer({
               </button>
               <button
                 type="button"
-                onClick={() => setZoom(1)}
+                data-testid="drive-viewer-zoom-reset"
+                onClick={handleResetZoom}
                 title="Reset zoom to 100%"
                 className="px-1 h-7 text-[10px] font-mono tabular-nums text-[var(--theme-text-primary)] hover:bg-[var(--theme-bg-elevated)] cursor-pointer"
               >
@@ -751,7 +1518,8 @@ export function CanvasDriveViewer({
               </button>
               <button
                 type="button"
-                onClick={() => handleZoomDelta(0.15)}
+                data-testid="drive-viewer-zoom-in"
+                onClick={() => handleZoomDelta(0.2)}
                 title="Zoom in"
                 aria-label="Zoom in"
                 className="h-7 w-5 inline-flex items-center justify-center hover:bg-[var(--theme-bg-elevated)] text-[var(--theme-text-secondary)] cursor-pointer"
@@ -759,6 +1527,33 @@ export function CanvasDriveViewer({
                 <ZoomIn className="w-3 h-3" />
               </button>
             </div>
+
+            {/* Pinch-Zoom & 1-Finger Pan Gesture Toggle */}
+            <button
+              type="button"
+              data-testid="drive-viewer-zoom-pan-toggle"
+              onClick={() => {
+                setMarkupTool('off');
+                setZoomPanMode((prev) => {
+                  if (prev === 'pan') return isZoomedIn ? 'interact' : 'auto';
+                  if (prev === 'auto' && isZoomedIn) return 'interact';
+                  return 'pan';
+                });
+              }}
+              title={
+                isGestureLayerActive
+                  ? 'Zoom/Pan Gesture Mode ON (2-finger pinch zoom & 1-finger pan). Click to interact directly with Drive.'
+                  : 'Enable 2-finger pinch zoom & 1-finger pan mode'
+              }
+              className={`shrink-0 h-7 px-2 rounded-md border text-[11px] font-semibold inline-flex items-center gap-1 transition-colors cursor-pointer ${
+                isGestureLayerActive
+                  ? 'border-sky-500/60 bg-sky-500/15 text-sky-500'
+                  : 'border-[var(--theme-border)] bg-[var(--theme-bg-base)] text-[var(--theme-text-secondary)] hover:text-[var(--theme-text-primary)]'
+              }`}
+            >
+              <Hand className="w-3.5 h-3.5" />
+              <span className="hidden xl:inline">{isGestureLayerActive ? 'Pan/Zoom' : 'Zoom Mode'}</span>
+            </button>
 
             {/* Reading Comfort Selector */}
             <div className="shrink-0 inline-flex items-center rounded-md border border-[var(--theme-border)] bg-[var(--theme-bg-base)] p-0.5">
@@ -789,16 +1584,16 @@ export function CanvasDriveViewer({
             <button
               type="button"
               data-testid="drive-viewer-markup-toggle"
-              onClick={() => setMarkupTool((t) => (t === 'off' ? 'highlight' : 'off'))}
-              title="Toggle Drive markup overlay"
+              onClick={() => setMarkupTool((t) => (t === 'off' ? 'pen' : 'off'))}
+              title="Toggle upgraded Drive markup tools (Pen, Highlighter, Eraser, Note Pin)"
               className={`shrink-0 h-7 px-2 rounded-md border text-[11px] font-semibold inline-flex items-center gap-1 transition-colors cursor-pointer ${
                 markupTool !== 'off'
                   ? 'border-amber-500/60 bg-amber-500/15 text-amber-500'
                   : 'border-[var(--theme-border)] bg-[var(--theme-bg-base)] text-[var(--theme-text-secondary)] hover:text-[var(--theme-text-primary)]'
               }`}
             >
-              <Highlighter className="w-3.5 h-3.5" />
-              <span className="hidden 2xl:inline">Mark</span>
+              <Pencil className="w-3.5 h-3.5" />
+              <span className="hidden 2xl:inline">Markup</span>
             </button>
           </>
         )}
@@ -852,7 +1647,7 @@ export function CanvasDriveViewer({
           <span className="hidden 2xl:inline">{linkedResource ? 'Saved' : 'Library'}</span>
         </button>
 
-        {/* Open in Browser (for full Chrome/Drive web actions) */}
+        {/* Open in Browser */}
         <button
           type="button"
           data-testid="drive-viewer-open-browser"
@@ -932,25 +1727,33 @@ export function CanvasDriveViewer({
         </form>
       )}
 
-      {/* Optional Markup Sub-Toolbar */}
+      {/* Upgraded Drive Markup Sub-Toolbar (Pen, Highlight, Eraser, Note Pin — NO Ink Pen) */}
       {viewEngine === 'live' && markupTool !== 'off' && (
-        <div className="shrink-0 px-3 py-1.5 border-b border-[var(--theme-border)] bg-[var(--theme-bg-elevated)] flex items-center gap-2 flex-wrap">
-          <span className="text-[11px] font-semibold text-[var(--theme-text-secondary)]">Drive Markup:</span>
+        <div
+          data-testid="drive-viewer-markup-toolbar"
+          className="shrink-0 px-3 py-1.5 border-b border-[var(--theme-border)] bg-[var(--theme-bg-elevated)] flex items-center gap-2 flex-wrap"
+        >
+          <span className="text-[11px] font-semibold text-[var(--theme-text-secondary)]">Markup:</span>
           {(
             [
+              { id: 'pen', label: 'Pen', icon: Pencil },
               { id: 'highlight', label: 'Highlight', icon: Highlighter },
-              { id: 'pen', label: 'Ink Pen', icon: PenTool },
+              { id: 'eraser', label: 'Eraser', icon: Eraser },
               { id: 'pin', label: 'Note Pin', icon: StickyNote },
             ] as const
           ).map(({ id, label, icon: Icon }) => (
             <button
               key={id}
               type="button"
-              onClick={() => setMarkupTool(id)}
-              className={`h-6 px-2 rounded text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer ${
+              data-testid={`drive-markup-tool-${id}`}
+              onClick={() => {
+                setMarkupTool(id);
+                if (id !== 'eraser') setEraserCursor(null);
+              }}
+              className={`h-6 px-2 rounded text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer transition-colors ${
                 markupTool === id
                   ? 'bg-[var(--theme-accent)] text-white'
-                  : 'bg-[var(--theme-bg-surface)] text-[var(--theme-text-secondary)] border border-[var(--theme-border)]'
+                  : 'bg-[var(--theme-bg-surface)] text-[var(--theme-text-secondary)] border border-[var(--theme-border)] hover:text-[var(--theme-text-primary)]'
               }`}
             >
               <Icon className="w-3 h-3" />
@@ -958,27 +1761,60 @@ export function CanvasDriveViewer({
             </button>
           ))}
 
-          <div className="inline-flex items-center gap-1 ml-1">
-            {['#f59e0b', '#10b981', '#3b82f6', '#ef4444', '#a855f7'].map((swatch) => (
-              <button
-                key={swatch}
-                type="button"
-                onClick={() => setMarkupColor(swatch)}
-                aria-label={`Select color ${swatch}`}
-                style={{ backgroundColor: swatch }}
-                className={`w-4 h-4 rounded-full cursor-pointer transition-transform ${
-                  markupColor === swatch ? 'ring-2 ring-offset-1 ring-[var(--theme-text-primary)] scale-110' : ''
-                }`}
-              />
-            ))}
-          </div>
+          {/* Stroke / Eraser Size Selector */}
+          {markupTool !== 'pin' && (
+            <div className="inline-flex items-center rounded border border-[var(--theme-border)] bg-[var(--theme-bg-surface)] p-0.5 ml-0.5">
+              {(
+                [
+                  { id: 'sm', label: 'S' },
+                  { id: 'md', label: 'M' },
+                  { id: 'lg', label: 'L' },
+                ] as const
+              ).map(({ id, label }) => (
+                <button
+                  key={id}
+                  type="button"
+                  data-testid={`drive-markup-size-${id}`}
+                  onClick={() => setMarkupSize(id)}
+                  title={`Size ${label}`}
+                  className={`h-5 w-5 rounded text-[10px] font-bold cursor-pointer ${
+                    markupSize === id
+                      ? 'bg-[var(--theme-accent)] text-white'
+                      : 'text-[var(--theme-text-secondary)] hover:text-[var(--theme-text-primary)]'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          )}
+
+          {/* Color Swatches (for Pen & Highlight) */}
+          {(markupTool === 'pen' || markupTool === 'highlight') && (
+            <div className="inline-flex items-center gap-1 ml-0.5">
+              {MARKUP_SWATCHES.map((swatch) => (
+                <button
+                  key={swatch}
+                  type="button"
+                  onClick={() => setMarkupColor(swatch)}
+                  aria-label={`Select color ${swatch}`}
+                  style={{ backgroundColor: swatch }}
+                  className={`w-4 h-4 rounded-full cursor-pointer transition-transform border border-white/40 ${
+                    markupColor === swatch ? 'ring-2 ring-offset-1 ring-[var(--theme-text-primary)] scale-110' : ''
+                  }`}
+                />
+              ))}
+            </div>
+          )}
 
           <div className="flex-1" />
 
           <button
             type="button"
+            data-testid="drive-markup-undo"
             onClick={handleUndoMarkup}
-            disabled={markupData.strokes.length === 0 && markupData.pins.length === 0}
+            disabled={undoStack.length === 0 && !hasAnyMarkup}
+            title="Undo markup"
             className="h-6 px-2 rounded border border-[var(--theme-border)] bg-[var(--theme-bg-surface)] text-[11px] font-medium inline-flex items-center gap-1 disabled:opacity-40 cursor-pointer"
           >
             <Undo2 className="w-3 h-3" />
@@ -986,16 +1822,32 @@ export function CanvasDriveViewer({
           </button>
           <button
             type="button"
-            onClick={handleClearMarkup}
-            disabled={markupData.strokes.length === 0 && markupData.pins.length === 0}
-            className="h-6 px-2 rounded border border-red-500/30 bg-red-500/10 text-red-500 text-[11px] font-medium inline-flex items-center gap-1 disabled:opacity-40 cursor-pointer"
+            data-testid="drive-markup-redo"
+            onClick={handleRedoMarkup}
+            disabled={redoStack.length === 0}
+            title="Redo markup"
+            className="h-6 px-2 rounded border border-[var(--theme-border)] bg-[var(--theme-bg-surface)] text-[11px] font-medium inline-flex items-center gap-1 disabled:opacity-40 cursor-pointer"
           >
-            <Trash2 className="w-3 h-3" />
-            Clear
+            <Redo2 className="w-3 h-3" />
+            Redo
           </button>
           <button
             type="button"
-            onClick={() => setMarkupTool('off')}
+            data-testid="drive-markup-clear"
+            onClick={handleClearMarkup}
+            disabled={!hasPageMarkup}
+            title={`Clear strokes & pins on Page ${pageNumber}`}
+            className="h-6 px-2 rounded border border-red-500/30 bg-red-500/10 text-red-500 text-[11px] font-medium inline-flex items-center gap-1 disabled:opacity-40 cursor-pointer"
+          >
+            <Trash2 className="w-3 h-3" />
+            Clear P{pageNumber}
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setMarkupTool('off');
+              setEraserCursor(null);
+            }}
             className="h-6 px-2 rounded bg-[var(--theme-bg-base)] border border-[var(--theme-border)] text-[11px] font-semibold cursor-pointer"
           >
             Done
@@ -1027,11 +1879,18 @@ export function CanvasDriveViewer({
             <CanvasDocPane
               resource={readerResource}
               tabId={tab.id}
+              onSaveAnnotationsOverride={handleSaveReaderAnnotations}
               sourceKindLabel={driveInfo.displayLabel}
               driveBanner={{
                 label: `${driveInfo.displayLabel} — Native Reader Studio`,
                 externalUrl: currentUrl,
-                onSwitchToInteractiveFrame: () => setViewEngine('live'),
+                onSwitchToInteractiveFrame: () => {
+                  const syncedPage = canvasWorkspace.tabViewStates?.[tab.id]?.docPage;
+                  if (typeof syncedPage === 'number' && syncedPage >= 1 && syncedPage !== pageNumber) {
+                    setPageNumber(syncedPage);
+                  }
+                  setViewEngine('live');
+                },
               }}
             />
           ) : viewEngine === 'companion' || frameFailed || !embedSrc ? (
@@ -1132,115 +1991,6 @@ export function CanvasDriveViewer({
                   </div>
                 )}
               </div>
-
-              {/* Reading Comfort Overlay */}
-              {comfortMode !== 'original' && (
-                <div className={`absolute inset-0 pointer-events-none z-20 ${comfortTintClass}`} />
-              )}
-
-              {/* Drive Markup & Note Pins Overlay */}
-              {(markupTool !== 'off' || allStrokes.length > 0 || markupData.pins.length > 0) && (
-                <div
-                  ref={markupSurfaceRef}
-                  onPointerDown={handleMarkupPointerDown}
-                  onPointerMove={handleMarkupPointerMove}
-                  onPointerUp={handleMarkupPointerUp}
-                  className={`absolute inset-0 z-30 ${
-                    markupTool !== 'off' ? 'pointer-events-auto cursor-crosshair' : 'pointer-events-none'
-                  }`}
-                >
-                  <svg className="w-full h-full" viewBox="0 0 100 100" preserveAspectRatio="none">
-                    {allStrokes.map((stroke) => {
-                      const d = stroke.points
-                        .map((pt, i) => `${i === 0 ? 'M' : 'L'} ${(pt.x * 100).toFixed(2)} ${(pt.y * 100).toFixed(2)}`)
-                        .join(' ');
-                      return (
-                        <path
-                          key={stroke.id}
-                          d={d}
-                          fill="none"
-                          stroke={stroke.color}
-                          strokeWidth={stroke.tool === 'highlight' ? 2.4 : 0.65}
-                          strokeOpacity={stroke.tool === 'highlight' ? 0.36 : 0.9}
-                          strokeLinecap="round"
-                          strokeLinejoin="round"
-                        />
-                      );
-                    })}
-                  </svg>
-
-                  {/* Saved Page Note Pins */}
-                  {markupData.pins.map((pin) => (
-                    <div
-                      key={pin.id}
-                      style={{ left: `${pin.x * 100}%`, top: `${pin.y * 100}%` }}
-                      className="absolute -translate-x-1/2 -translate-y-1/2 pointer-events-auto group"
-                    >
-                      <div className="w-6 h-6 rounded-full bg-amber-500 text-white shadow flex items-center justify-center text-[10px] font-bold">
-                        <StickyNote className="w-3.5 h-3.5" />
-                      </div>
-                      <div className="hidden group-hover:block absolute left-7 top-0 w-48 p-2 rounded-lg border border-[var(--theme-border)] bg-[var(--theme-bg-surface)] shadow-lg text-xs text-[var(--theme-text-primary)] z-40">
-                        <div className="flex items-center justify-between gap-1 mb-1 text-[10px] text-[var(--theme-text-muted)]">
-                          <span>Page {pin.page}</span>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              updateMarkup((prev) => ({
-                                ...prev,
-                                pins: prev.pins.filter((p) => p.id !== pin.id),
-                              }))
-                            }
-                            className="text-red-500 hover:underline cursor-pointer"
-                          >
-                            Remove
-                          </button>
-                        </div>
-                        <p className="leading-snug whitespace-pre-wrap">{pin.text}</p>
-                      </div>
-                    </div>
-                  ))}
-
-                  {/* Pending Pin Input Popover */}
-                  {pendingPinPos && (
-                    <form
-                      onSubmit={handleCommitPin}
-                      onClick={(e) => e.stopPropagation()}
-                      style={{
-                        left: `${Math.min(72, Math.max(8, pendingPinPos.x * 100))}%`,
-                        top: `${Math.min(78, Math.max(8, pendingPinPos.y * 100))}%`,
-                      }}
-                      className="absolute z-40 w-56 p-2.5 rounded-lg border border-[var(--theme-border)] bg-[var(--theme-bg-surface)] shadow-xl space-y-2 pointer-events-auto"
-                    >
-                      <div className="text-[11px] font-semibold text-[var(--theme-text-primary)]">
-                        Pin Note (P{pageNumber})
-                      </div>
-                      <input
-                        type="text"
-                        autoFocus
-                        value={pinDraftText}
-                        onChange={(e) => setPinDraftText(e.target.value)}
-                        placeholder="Key concept or reminder..."
-                        className="w-full h-7 px-2 rounded border border-[var(--theme-border)] bg-[var(--theme-bg-base)] text-xs select-text"
-                      />
-                      <div className="flex justify-end gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => setPendingPinPos(null)}
-                          className="h-6 px-2 rounded text-[11px] text-[var(--theme-text-muted)] cursor-pointer"
-                        >
-                          Cancel
-                        </button>
-                        <button
-                          type="submit"
-                          className="h-6 px-2.5 rounded bg-[var(--theme-accent)] text-white text-[11px] font-semibold cursor-pointer"
-                        >
-                          Save Pin
-                        </button>
-                      </div>
-                    </form>
-                  )}
-                </div>
-              )}
             </div>
           )}
         </div>
@@ -1320,8 +2070,18 @@ export function CanvasDriveViewer({
 
               {markupData.pins.length > 0 && (
                 <div className="pt-2 border-t border-[var(--theme-border)] space-y-2">
-                  <div className="text-[11px] font-semibold text-[var(--theme-text-secondary)]">
-                    Pinned Notes ({markupData.pins.length})
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-semibold text-[var(--theme-text-secondary)]">
+                      Pinned Notes ({markupData.pins.length})
+                    </span>
+                    <button
+                      type="button"
+                      data-testid="drive-export-pins-btn"
+                      onClick={handleExportPinsToNote}
+                      className="text-[11px] font-semibold text-emerald-600 dark:text-emerald-400 hover:underline cursor-pointer"
+                    >
+                      Export All to Note
+                    </button>
                   </div>
                   <div className="space-y-1.5">
                     {markupData.pins.map((pin) => (
@@ -1349,6 +2109,217 @@ export function CanvasDriveViewer({
           </aside>
         )}
       </div>
+
+      {/* Portal Overlay Positioned Strictly ABOVE PersistentWebDriveLayer (Comfort Tint + 2-Finger Zoom/1-Finger Pan + HiDPI Markup Canvas) */}
+      {shouldRenderPortal &&
+        overlayRect &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            ref={overlayHostRef}
+            data-testid={`drive-viewer-portal-overlay-${tab.id}`}
+            style={{
+              position: 'fixed',
+              left: `${overlayRect.left}px`,
+              top: `${overlayRect.top}px`,
+              width: `${overlayRect.width}px`,
+              height: `${overlayRect.height}px`,
+              zIndex: slotZIndex + 2,
+              clipPath: overlayRect.clipPath,
+              opacity: slotOpacity,
+              pointerEvents: 'none',
+            }}
+            className="overflow-hidden select-none"
+          >
+            {/* Reading Comfort Tint */}
+            {comfortMode !== 'original' && (
+              <div className={`absolute inset-0 pointer-events-none ${comfortTintClass}`} />
+            )}
+
+            {/* Two-Finger Pinch-Zoom & One-Finger Pan Gesture Capture Surface */}
+            {isGestureLayerActive && (
+              <div
+                data-testid="drive-viewer-gesture-surface"
+                onPointerDown={handleGesturePointerDown}
+                onPointerMove={handleGesturePointerMove}
+                onPointerUp={handleGesturePointerEnd}
+                onPointerCancel={handleGesturePointerEnd}
+                onWheel={handleGestureWheel}
+                style={{ touchAction: 'none' }}
+                className={`absolute inset-0 pointer-events-auto ${
+                  isZoomedIn ? 'cursor-grab active:cursor-grabbing' : 'cursor-zoom-in'
+                }`}
+              />
+            )}
+
+            {/* High-Precision HTML5 Canvas Markup Layer (Pen, Highlighter, Eraser, Note Pins) */}
+            {(markupTool !== 'off' || hasPageMarkup) && (
+              <div
+                data-testid="drive-viewer-markup-surface"
+                onPointerDown={handleMarkupPointerDown}
+                onPointerMove={handleMarkupPointerMove}
+                onPointerUp={handleMarkupPointerEnd}
+                onPointerCancel={handleMarkupPointerEnd}
+                onPointerLeave={() => {
+                  if (markupTool === 'eraser') setEraserCursor(null);
+                }}
+                style={{ touchAction: markupTool !== 'off' ? 'none' : 'auto' }}
+                className={`absolute inset-0 ${
+                  markupTool === 'off'
+                    ? 'pointer-events-none'
+                    : markupTool === 'eraser'
+                      ? 'pointer-events-auto cursor-none'
+                      : 'pointer-events-auto cursor-crosshair'
+                }`}
+              >
+                <canvas
+                  ref={markupCanvasRef}
+                  data-testid="drive-viewer-markup-canvas"
+                  className="w-full h-full block"
+                />
+
+                {/* Live Circular Eraser Ring Cursor */}
+                {markupTool === 'eraser' && eraserCursor && (
+                  <div
+                    aria-hidden="true"
+                    style={{
+                      left: `${eraserCursor.x}px`,
+                      top: `${eraserCursor.y}px`,
+                      width: `${eraserRadiusPx * 2}px`,
+                      height: `${eraserRadiusPx * 2}px`,
+                    }}
+                    className="pointer-events-none absolute -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-rose-500 bg-rose-500/15 shadow-xs"
+                  />
+                )}
+
+                {/* Saved Page Note Pins (Aligned with Zoom & Pan, Strictly Scoped to Page) */}
+                {pagePins.map((pin) => {
+                  const pos = contentNormalizedToViewportPx(
+                    { x: pin.x, y: pin.y },
+                    overlayRect.width,
+                    overlayRect.height,
+                    scrollOffset.left,
+                    scrollOffset.top,
+                    zoom
+                  );
+                  return (
+                    <div
+                      key={pin.id}
+                      style={{ left: `${pos.x}px`, top: `${pos.y}px` }}
+                      className="absolute -translate-x-1/2 -translate-y-1/2 pointer-events-auto group"
+                    >
+                      <div className="w-6 h-6 rounded-full bg-amber-500 text-white shadow flex items-center justify-center text-[10px] font-bold">
+                        <StickyNote className="w-3.5 h-3.5" />
+                      </div>
+                      <div className="hidden group-hover:block absolute left-7 top-0 w-48 p-2 rounded-lg border border-[var(--theme-border)] bg-[var(--theme-bg-surface)] shadow-lg text-xs text-[var(--theme-text-primary)] z-40">
+                        <div className="flex items-center justify-between gap-1 mb-1 text-[10px] text-[var(--theme-text-muted)]">
+                          <span>Page {pin.page}</span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              commitMarkupChange(
+                                (prev) => ({
+                                  ...prev,
+                                  pins: prev.pins.filter((p) => p.id !== pin.id),
+                                }),
+                                true
+                              )
+                            }
+                            className="text-red-500 hover:underline cursor-pointer"
+                          >
+                            Remove
+                          </button>
+                        </div>
+                        <p className="leading-snug whitespace-pre-wrap">{pin.text}</p>
+                      </div>
+                    </div>
+                  );
+                })}
+
+                {/* Pending Pin Input Popover */}
+                {pendingPinPos && (
+                  <form
+                    onSubmit={handleCommitPin}
+                    onPointerDown={(e) => e.stopPropagation()}
+                    onClick={(e) => e.stopPropagation()}
+                    style={{
+                      left: `${Math.min(Math.max(12, overlayRect.width - 236), Math.max(12, contentNormalizedToViewportPx(pendingPinPos, overlayRect.width, overlayRect.height, scrollOffset.left, scrollOffset.top, zoom).x))}px`,
+                      top: `${Math.min(Math.max(12, overlayRect.height - 130), Math.max(12, contentNormalizedToViewportPx(pendingPinPos, overlayRect.width, overlayRect.height, scrollOffset.left, scrollOffset.top, zoom).y))}px`,
+                    }}
+                    className="absolute z-40 w-56 p-2.5 rounded-lg border border-[var(--theme-border)] bg-[var(--theme-bg-surface)] shadow-xl space-y-2 pointer-events-auto"
+                  >
+                    <div className="text-[11px] font-semibold text-[var(--theme-text-primary)]">
+                      Pin Note (P{pageNumber})
+                    </div>
+                    <input
+                      type="text"
+                      autoFocus
+                      value={pinDraftText}
+                      onChange={(e) => setPinDraftText(e.target.value)}
+                      placeholder="Key concept or reminder..."
+                      className="w-full h-7 px-2 rounded border border-[var(--theme-border)] bg-[var(--theme-bg-base)] text-xs select-text"
+                    />
+                    <div className="flex justify-end gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setPendingPinPos(null)}
+                        className="h-6 px-2 rounded text-[11px] text-[var(--theme-text-muted)] cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="submit"
+                        className="h-6 px-2.5 rounded bg-[var(--theme-accent)] text-white text-[11px] font-semibold cursor-pointer"
+                      >
+                        Save Pin
+                      </button>
+                    </div>
+                  </form>
+                )}
+              </div>
+            )}
+
+            {/* Floating Zoom Mode HUD Pill (Pinch / 1-Finger Pan / Interact Switch) */}
+            {markupTool === 'off' && (isGestureLayerActive || isZoomedIn) && (
+              <div
+                data-testid="drive-viewer-zoom-hud"
+                className="absolute bottom-3 left-1/2 -translate-x-1/2 pointer-events-auto flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-slate-950/82 text-white border border-white/15 shadow-lg backdrop-blur-md text-[11px]"
+              >
+                <span className="font-mono font-bold text-sky-300">{Math.round(zoom * 100)}%</span>
+                <span className="text-slate-300 hidden sm:inline">
+                  {isGestureLayerActive ? '· 2-finger pinch · 1-finger pan' : '· Interact mode'}
+                </span>
+                <button
+                  type="button"
+                  data-testid="drive-viewer-hud-mode-btn"
+                  onClick={() => setZoomPanMode(isGestureLayerActive ? 'interact' : 'pan')}
+                  className="ml-1 inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-white/12 hover:bg-white/22 text-[10px] font-semibold cursor-pointer"
+                >
+                  {isGestureLayerActive ? (
+                    <>
+                      <MousePointerClick className="w-3 h-3" /> Interact
+                    </>
+                  ) : (
+                    <>
+                      <Hand className="w-3 h-3" /> Pan/Zoom
+                    </>
+                  )}
+                </button>
+                {isZoomedIn && (
+                  <button
+                    type="button"
+                    data-testid="drive-viewer-hud-reset-btn"
+                    onClick={handleResetZoom}
+                    className="px-2 py-0.5 rounded-full bg-sky-500/80 hover:bg-sky-500 text-white text-[10px] font-bold cursor-pointer"
+                  >
+                    Reset
+                  </button>
+                )}
+              </div>
+            )}
+          </div>,
+          document.body
+        )}
     </div>
   );
 }

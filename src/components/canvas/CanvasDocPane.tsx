@@ -10,6 +10,7 @@ import {
   ChevronRight,
   CopyPlus,
   Download,
+  Eraser,
   ExternalLink,
   Eye,
   EyeOff,
@@ -24,12 +25,14 @@ import {
   MousePointerClick,
   PenTool,
   Plus,
+  Redo2,
   Search,
   Sliders,
   Square,
   StickyNote,
   Trash2,
   Underline,
+  Undo2,
   Volume2,
   X,
   ZoomIn,
@@ -37,10 +40,22 @@ import {
 } from 'lucide-react';
 import { useStudy } from '../../context/StudyContext';
 import { computeAnchoredZoomScroll, migrateLegacyAnnotation } from '../../lib/canvasWindowManager';
+import { appendFilteredStrokePoint } from '../../lib/driveViewerEngine';
+import {
+  buildPdfMarksExportHtml,
+  buildSmoothSvgPathFromPctPoints,
+  extractTextInsideBoxPct,
+  filterDocAnnotationsByScope,
+  filterOutClearablePageMarks,
+  findDocAnnotationsHitByEraserPct,
+  hasClearablePageMarks,
+  type DocMarksFilter,
+} from '../../lib/pdfAnnotatorEngine';
 import { computeSafePdfRenderScale } from '../../lib/perfEngine';
 import { buildCrossResourceRelationships } from '../../lib/resourceEngine';
 import { computeClampedPopoverPosition, type ClampedPopoverPosition } from '../../lib/richTextTools';
 import { ProColorPicker, RainbowColorButton, useRecentColors } from '../common/ProColorPicker';
+import { sanitizeNumericDraftPure } from '../../lib/numericInput';
 import { NoteTtsControlBar } from '../notes/NoteTtsControlBar';
 import type { DocAnnotationKind, PdfHighlightAnnotation, StudyResource } from '../../types/study';
 
@@ -58,7 +73,7 @@ interface CanvasDocPaneProps {
   sourceKindLabel?: string;
 }
 
-type DocTool = 'pan' | 'select' | 'highlight' | 'area' | 'underline' | 'ink' | 'sticky';
+type DocTool = 'pan' | 'select' | 'highlight' | 'area' | 'underline' | 'ink' | 'sticky' | 'eraser';
 
 interface PdfTextSpan {
   key: string;
@@ -162,9 +177,11 @@ interface AnnotationSvgOverlayProps {
   activeColor: string;
   dragBox: { x1: number; y1: number; x2: number; y2: number } | null;
   inkDraft: Array<{ x: number; y: number }> | null;
+  eraserCursor?: { x: number; y: number } | null;
   onPointerDown: (e: React.PointerEvent<HTMLDivElement>) => void;
   onPointerMove: (e: React.PointerEvent<HTMLDivElement>) => void;
   onPointerUp: () => void;
+  onPointerLeave?: () => void;
   onSelectSticky: (ann: PdfHighlightAnnotation) => void;
 }
 
@@ -176,9 +193,11 @@ function AnnotationSvgOverlay({
   activeColor,
   dragBox,
   inkDraft,
+  eraserCursor,
   onPointerDown,
   onPointerMove,
   onPointerUp,
+  onPointerLeave,
   onSelectSticky,
 }: AnnotationSvgOverlayProps) {
   const interactiveDrawing = tool !== 'pan' && tool !== 'select';
@@ -188,15 +207,21 @@ function AnnotationSvgOverlay({
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}
       onPointerUp={onPointerUp}
+      onPointerCancel={onPointerUp}
+      onPointerLeave={onPointerLeave}
       className={`absolute inset-0 z-20 ${
-        interactiveDrawing ? 'cursor-crosshair pointer-events-auto touch-none' : 'pointer-events-none'
+        tool === 'eraser'
+          ? 'cursor-none pointer-events-auto touch-none'
+          : interactiveDrawing
+            ? 'cursor-crosshair pointer-events-auto touch-none'
+            : 'pointer-events-none'
       }`}
     >
       {annotationsVisible && (
         <svg viewBox="0 0 100 100" preserveAspectRatio="none" className="w-full h-full pointer-events-none">
           {annotations.map((ann) => {
-            if (ann.kind === 'ink' && ann.pointsPct && ann.pointsPct.length > 1) {
-              const d = ann.pointsPct.map((p, idx) => `${idx === 0 ? 'M' : 'L'} ${p.x} ${p.y}`).join(' ');
+            if (ann.kind === 'ink' && ann.pointsPct && ann.pointsPct.length > 0) {
+              const d = buildSmoothSvgPathFromPctPoints(ann.pointsPct);
               return (
                 <path
                   key={ann.id}
@@ -265,16 +290,30 @@ function AnnotationSvgOverlay({
               strokeDasharray="1 1"
             />
           )}
-          {inkDraft && inkDraft.length > 1 && (
+          {inkDraft && inkDraft.length > 0 && (
             <path
-              d={inkDraft.map((p, i) => `${i === 0 ? 'M' : 'L'} ${p.x} ${p.y}`).join(' ')}
+              d={buildSmoothSvgPathFromPctPoints(inkDraft)}
               fill="none"
               stroke={activeColor}
               strokeWidth={0.75}
               strokeLinecap="round"
+              strokeLinejoin="round"
             />
           )}
         </svg>
+      )}
+
+      {tool === 'eraser' && eraserCursor && (
+        <div
+          aria-hidden="true"
+          style={{
+            left: `${eraserCursor.x}%`,
+            top: `${eraserCursor.y}%`,
+            width: '28px',
+            height: '28px',
+          }}
+          className="pointer-events-none absolute -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-rose-500 bg-rose-500/15 shadow-xs"
+        />
       )}
 
       {annotationsVisible &&
@@ -285,6 +324,7 @@ function AnnotationSvgOverlay({
               key={`pin-${ann.id}`}
               type="button"
               onClick={(e) => {
+                if (tool === 'eraser') return;
                 e.stopPropagation();
                 onSelectSticky(ann);
               }}
@@ -294,7 +334,9 @@ function AnnotationSvgOverlay({
                 backgroundColor: ann.color,
               }}
               title={ann.noteText || 'View margin note'}
-              className="pointer-events-auto absolute -translate-y-1/2 w-5 h-5 rounded-md border border-slate-900/40 shadow-sm flex items-center justify-center text-slate-900 cursor-pointer hover:scale-110 transition-transform"
+              className={`${
+                tool === 'eraser' ? 'pointer-events-none opacity-80' : 'pointer-events-auto cursor-pointer hover:scale-110'
+              } absolute -translate-y-1/2 w-5 h-5 rounded-md border border-slate-900/40 shadow-sm flex items-center justify-center text-slate-900 transition-transform`}
             >
               <StickyNote className="w-3 h-3" />
             </button>
@@ -313,6 +355,7 @@ interface PdfSinglePageSurfaceProps {
   tool: DocTool;
   activeColor: string;
   onSaveAnnotation: (ann: PdfHighlightAnnotation) => void;
+  onEraseAnnotations: (ids: string[], recordUndo: boolean) => void;
   onSelectSticky: (ann: PdfHighlightAnnotation) => void;
 }
 
@@ -326,6 +369,7 @@ const PdfSinglePageSurface = React.memo(function PdfSinglePageSurface({
   tool,
   activeColor,
   onSaveAnnotation,
+  onEraseAnnotations,
   onSelectSticky,
 }: PdfSinglePageSurfaceProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -334,6 +378,9 @@ const PdfSinglePageSurface = React.memo(function PdfSinglePageSurface({
   const [textSpans, setTextSpans] = useState<PdfTextSpan[]>([]);
   const [dragBox, setDragBox] = useState<{ x1: number; y1: number; x2: number; y2: number } | null>(null);
   const [inkDraft, setInkDraft] = useState<Array<{ x: number; y: number }> | null>(null);
+  const [eraserCursor, setEraserCursor] = useState<{ x: number; y: number } | null>(null);
+  const eraserActiveRef = useRef(false);
+  const eraserUndoRecordedRef = useRef(false);
 
   const widthPx = pageDims.w * zoom;
   const heightPx = pageDims.h * zoom;
@@ -455,20 +502,37 @@ const PdfSinglePageSurface = React.memo(function PdfSinglePageSurface({
     };
   }, []);
 
-  const toPctCoords = (e: React.PointerEvent<HTMLDivElement>) => {
+  const toPctFromClient = (clientX: number, clientY: number) => {
     const rect = overlayRef.current!.getBoundingClientRect();
     return {
-      x: Math.max(0, Math.min(100, ((e.clientX - rect.left) / rect.width) * 100)),
-      y: Math.max(0, Math.min(100, ((e.clientY - rect.top) / rect.height) * 100)),
+      x: Math.max(0, Math.min(100, ((clientX - rect.left) / rect.width) * 100)),
+      y: Math.max(0, Math.min(100, ((clientY - rect.top) / rect.height) * 100)),
     };
   };
+
+  const toPctCoords = (e: React.PointerEvent<HTMLDivElement>) => toPctFromClient(e.clientX, e.clientY);
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (tool === 'pan' || tool === 'select') return;
     if (e.pointerType === 'touch' && !e.isPrimary) return;
     e.stopPropagation();
-    e.currentTarget.setPointerCapture(e.pointerId);
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore pointer capture issues
+    }
     const pt = toPctCoords(e);
+    if (tool === 'eraser') {
+      eraserActiveRef.current = true;
+      eraserUndoRecordedRef.current = false;
+      setEraserCursor(pt);
+      const hits = findDocAnnotationsHitByEraserPct(annotations, pageNumber, pt.x, pt.y, 2.8);
+      if (hits.size > 0) {
+        eraserUndoRecordedRef.current = true;
+        onEraseAnnotations(Array.from(hits), true);
+      }
+      return;
+    }
     if (tool === 'sticky') {
       const ann: PdfHighlightAnnotation = {
         id: `ann-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
@@ -495,9 +559,32 @@ const PdfSinglePageSurface = React.memo(function PdfSinglePageSurface({
 
   const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     if (tool === 'pan' || tool === 'select') return;
-    if (tool === 'ink' && inkDraft) {
+    if (tool === 'eraser') {
       const pt = toPctCoords(e);
-      setInkDraft((prev) => (prev ? [...prev, pt] : null));
+      setEraserCursor(pt);
+      if (eraserActiveRef.current) {
+        const hits = findDocAnnotationsHitByEraserPct(annotations, pageNumber, pt.x, pt.y, 2.8);
+        if (hits.size > 0) {
+          onEraseAnnotations(Array.from(hits), !eraserUndoRecordedRef.current);
+          eraserUndoRecordedRef.current = true;
+        }
+      }
+      return;
+    }
+    if (tool === 'ink' && inkDraft) {
+      const nativeEvt = e.nativeEvent as PointerEvent;
+      const samples =
+        typeof nativeEvt.getCoalescedEvents === 'function' && nativeEvt.getCoalescedEvents().length > 0
+          ? nativeEvt.getCoalescedEvents()
+          : [nativeEvt];
+      setInkDraft((prev) => {
+        if (!prev) return null;
+        let next = prev;
+        for (const sample of samples) {
+          next = appendFilteredStrokePoint(next, toPctFromClient(sample.clientX, sample.clientY), 0.24);
+        }
+        return next;
+      });
       return;
     }
     if (dragBox) {
@@ -507,6 +594,11 @@ const PdfSinglePageSurface = React.memo(function PdfSinglePageSurface({
   };
 
   const handlePointerUp = () => {
+    if (tool === 'eraser') {
+      eraserActiveRef.current = false;
+      eraserUndoRecordedRef.current = false;
+      return;
+    }
     if (tool === 'ink' && inkDraft) {
       const pts = inkDraft;
       setInkDraft(null);
@@ -534,15 +626,27 @@ const PdfSinglePageSurface = React.memo(function PdfSinglePageSurface({
       const hPct = Math.abs(dragBox.y2 - dragBox.y1);
       setDragBox(null);
       if (wPct < 1.5 || (tool !== 'underline' && hPct < 1)) return;
+      const resolvedKind = tool === 'underline' || tool === 'area' ? tool : 'highlight';
+      const normalizedH = resolvedKind === 'underline' ? Math.max(1.2, Math.min(hPct, 4)) : hPct;
+      const capturedExcerpt =
+        resolvedKind === 'highlight' || resolvedKind === 'underline'
+          ? extractTextInsideBoxPct(
+              textSpans,
+              { xPct, yPct, wPct, hPct: normalizedH },
+              widthPx,
+              heightPx
+            )
+          : '';
       onSaveAnnotation({
         id: `ann-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
         page: pageNumber,
-        kind: tool === 'underline' || tool === 'area' ? tool : 'highlight',
+        kind: resolvedKind,
         xPct,
         yPct,
         wPct,
-        hPct: tool === 'underline' ? Math.max(1.2, Math.min(hPct, 4)) : hPct,
+        hPct: normalizedH,
         color: activeColor,
+        excerptText: capturedExcerpt || undefined,
         createdAt: Date.now(),
       });
     }
@@ -596,9 +700,15 @@ const PdfSinglePageSurface = React.memo(function PdfSinglePageSurface({
         activeColor={activeColor}
         dragBox={dragBox}
         inkDraft={inkDraft}
+        eraserCursor={eraserCursor}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
+        onPointerLeave={() => {
+          eraserActiveRef.current = false;
+          eraserUndoRecordedRef.current = false;
+          setEraserCursor(null);
+        }}
         onSelectSticky={onSelectSticky}
       />
 
@@ -693,10 +803,22 @@ export function CanvasDocPane({
   const [mcqCorrectIdx, setMcqCorrectIdx] = useState(0);
   const [mcqExplain, setMcqExplain] = useState('');
 
-  // Generic (image/text) annotation overlay state
+  // Generic (image/text) annotation overlay & Annotator v2 Undo/Redo/Filter state
   const genericOverlayRef = useRef<HTMLDivElement | null>(null);
   const [genericDragBox, setGenericDragBox] = useState<{ x1: number; y1: number; x2: number; y2: number } | null>(null);
   const [genericInkDraft, setGenericInkDraft] = useState<Array<{ x: number; y: number }> | null>(null);
+  const [genericEraserCursor, setGenericEraserCursor] = useState<{ x: number; y: number } | null>(null);
+  const genericEraserActiveRef = useRef(false);
+  const genericEraserUndoRef = useRef(false);
+
+  const [pastHistory, setPastHistory] = useState<PdfHighlightAnnotation[][]>([]);
+  const [futureHistory, setFutureHistory] = useState<PdfHighlightAnnotation[][]>([]);
+  const pastHistoryRef = useRef<PdfHighlightAnnotation[][]>([]);
+  pastHistoryRef.current = pastHistory;
+  const futureHistoryRef = useRef<PdfHighlightAnnotation[][]>([]);
+  futureHistoryRef.current = futureHistory;
+  const [marksFilter, setMarksFilter] = useState<DocMarksFilter>('all');
+  const [continuousLimit, setContinuousLimit] = useState<number>(12);
 
   // Refs for gesture/pinch/scroll/selection
   const viewerRootRef = useRef<HTMLDivElement | null>(null);
@@ -985,6 +1107,9 @@ export function CanvasDocPane({
     (pageNum: number, emitSync = true) => {
       const total = effectiveTotalPagesRef.current;
       const clamped = Math.max(1, Math.min(total, Math.round(pageNum)));
+      setContinuousLimit((prevLimit) =>
+        clamped > prevLimit ? Math.ceil(clamped / 12) * 12 : prevLimit
+      );
       const prev = currentPageRef.current;
       if (clamped !== prev) {
         setFlipDirection(clamped > prev ? 'next' : 'prev');
@@ -1225,8 +1350,19 @@ export function CanvasDocPane({
   const annotationsRef = useRef(annotations);
   annotationsRef.current = annotations;
 
+  useEffect(() => {
+    setPastHistory([]);
+    setFutureHistory([]);
+    setMarksFilter('all');
+    setContinuousLimit(12);
+  }, [resource?.id]);
+
   const persistAnnotations = useCallback(
-    (rid: string, nextList: PdfHighlightAnnotation[]) => {
+    (rid: string, nextList: PdfHighlightAnnotation[], recordHistory = true) => {
+      if (recordHistory) {
+        setPastHistory((prev) => [...prev.slice(-29), annotationsRef.current]);
+        setFutureHistory([]);
+      }
       if (onSaveAnnotationsOverride) {
         onSaveAnnotationsOverride(nextList);
       } else {
@@ -1248,11 +1384,86 @@ export function CanvasDocPane({
         relatedNoteId: inferredNoteId,
         createdAt: ann.createdAt || Date.now(),
       };
-      persistAnnotations(rid, [...annotationsRef.current, enriched]);
+      persistAnnotations(rid, [...annotationsRef.current, enriched], true);
       showToast(`${ann.kind === 'sticky' ? 'Sticky note' : 'Annotation'} saved (Page ${ann.page})`, 'success');
     },
     [canvasWorkspace.tabs, persistAnnotations, selectedNoteId, showToast]
   );
+
+  const eraseAnnotationIds = useCallback(
+    (ids: string[], recordUndo: boolean) => {
+      const rid = resourceIdRef.current;
+      if (!rid || ids.length === 0) return;
+      const idSet = new Set(ids);
+      const next = annotationsRef.current.filter((a) => !idSet.has(a.id));
+      if (next.length === annotationsRef.current.length) return;
+      persistAnnotations(rid, next, recordUndo);
+      if (editingSticky && idSet.has(editingSticky.id)) {
+        setEditingSticky(null);
+      }
+    },
+    [editingSticky, persistAnnotations]
+  );
+
+  const handleUndoAnnotations = useCallback(() => {
+    const rid = resourceIdRef.current;
+    const past = pastHistoryRef.current;
+    if (!rid || past.length === 0) return;
+    const prevSnapshot = past[past.length - 1];
+    setPastHistory(past.slice(0, -1));
+    setFutureHistory((fut) => [...fut.slice(-29), annotationsRef.current]);
+    persistAnnotations(rid, prevSnapshot, false);
+  }, [persistAnnotations]);
+
+  const handleRedoAnnotations = useCallback(() => {
+    const rid = resourceIdRef.current;
+    const fut = futureHistoryRef.current;
+    if (!rid || fut.length === 0) return;
+    const restoredSnapshot = fut[fut.length - 1];
+    setFutureHistory(fut.slice(0, -1));
+    setPastHistory((past) => [...past.slice(-29), annotationsRef.current]);
+    persistAnnotations(rid, restoredSnapshot, false);
+  }, [persistAnnotations]);
+
+  useEffect(() => {
+    if (activeSection !== 'canvas') return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      const root = viewerRootRef.current;
+      if (!root) return;
+      const activeEl = document.activeElement;
+      const insideViewer = (activeEl && root.contains(activeEl)) || root.matches(':hover');
+      if (!insideViewer) return;
+
+      if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+        const key = e.key.toLowerCase();
+        if (key === 'z' && !e.shiftKey) {
+          if (pastHistoryRef.current.length > 0) {
+            e.preventDefault();
+            handleUndoAnnotations();
+          }
+        } else if ((key === 'z' && e.shiftKey) || key === 'y') {
+          if (futureHistoryRef.current.length > 0) {
+            e.preventDefault();
+            handleRedoAnnotations();
+          }
+        } else if (key === 'f') {
+          e.preventDefault();
+          setInlineSearchOpen(true);
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [activeSection, handleRedoAnnotations, handleUndoAnnotations]);
 
   const handleSelectStickyPin = useCallback((ann: PdfHighlightAnnotation) => {
     setEditingSticky(ann);
@@ -1587,13 +1798,19 @@ export function CanvasDocPane({
                 className="inline-flex items-center gap-1 shrink-0"
               >
                 <input
-                  type="number"
-                  min={1}
-                  max={effectiveTotalPages}
+                  type="text"
+                  inputMode="numeric"
                   aria-label="Jump to page number"
                   value={jumpDraft}
-                  onChange={(e) => setJumpDraft(e.target.value)}
-                  onBlur={() => goToPage(Number(jumpDraft) || currentPage)}
+                  onChange={(e) => setJumpDraft(sanitizeNumericDraftPure(e.target.value, false))}
+                  onBlur={() => {
+                    const parsed = Number(jumpDraft);
+                    if (!jumpDraft.trim() || !Number.isFinite(parsed)) {
+                      setJumpDraft(String(currentPage));
+                      return;
+                    }
+                    goToPage(parsed);
+                  }}
                   className="w-9 text-center font-mono text-[11px] font-bold bg-transparent focus:outline-none tabular-nums"
                 />
                 <span className="text-[11px] font-mono text-slate-400 whitespace-nowrap">/ {effectiveTotalPages}</span>
@@ -1937,22 +2154,28 @@ export function CanvasDocPane({
               { id: 'underline', label: 'Line', Icon: Underline },
               { id: 'ink', label: 'Ink', Icon: PenTool },
               { id: 'sticky', label: 'Note', Icon: StickyNote },
+              { id: 'eraser', label: 'Eraser', Icon: Eraser },
             ] as Array<{ id: DocTool; label: string; Icon: React.ComponentType<{ className?: string }> }>
           ).map(({ id, label, Icon }) => (
             <button
               key={id}
               type="button"
+              data-testid={`doc-tool-${id}`}
               onClick={() => setTool(id)}
               title={
                 id === 'pan'
                   ? 'Swipe Left/Right to flip pages, Pan & 2-Finger Pinch Zoom'
                   : id === 'select'
                     ? 'Select text inside document to Move to Note'
-                    : `${label} annotation tool`
+                    : id === 'eraser'
+                      ? 'Swipe across ink, highlights, underlines, or sticky notes to erase'
+                      : `${label} annotation tool`
               }
               className={`inline-flex items-center gap-1 px-2 py-1 rounded-md border text-[11px] font-semibold cursor-pointer whitespace-nowrap shrink-0 ${
                 tool === id
-                  ? 'bg-indigo-600 text-white border-indigo-600'
+                  ? id === 'eraser'
+                    ? 'bg-rose-600 text-white border-rose-600'
+                    : 'bg-indigo-600 text-white border-indigo-600'
                   : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:border-indigo-400'
               }`}
             >
@@ -1961,7 +2184,7 @@ export function CanvasDocPane({
             </button>
           ))}
 
-          {tool !== 'pan' && tool !== 'select' && (
+          {tool !== 'pan' && tool !== 'select' && tool !== 'eraser' && (
             <DocAnnotationColorGroup
               activeColor={activeColor}
               setActiveColor={setActiveColor}
@@ -1970,6 +2193,30 @@ export function CanvasDocPane({
               addRecentColor={addRecentColor}
             />
           )}
+
+          <button
+            type="button"
+            data-testid="doc-undo-btn"
+            disabled={pastHistory.length === 0}
+            onClick={handleUndoAnnotations}
+            title="Undo annotation (Ctrl/Cmd+Z)"
+            className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-[11px] font-semibold text-slate-700 dark:text-slate-200 disabled:opacity-40 cursor-pointer whitespace-nowrap shrink-0"
+          >
+            <Undo2 className="w-3 h-3" />
+            <span>Undo</span>
+          </button>
+
+          <button
+            type="button"
+            data-testid="doc-redo-btn"
+            disabled={futureHistory.length === 0}
+            onClick={handleRedoAnnotations}
+            title="Redo annotation (Ctrl/Cmd+Shift+Z)"
+            className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-[11px] font-semibold text-slate-700 dark:text-slate-200 disabled:opacity-40 cursor-pointer whitespace-nowrap shrink-0"
+          >
+            <Redo2 className="w-3 h-3" />
+            <span>Redo</span>
+          </button>
 
           <button
             type="button"
@@ -2259,6 +2506,7 @@ export function CanvasDocPane({
                         tool={tool}
                         activeColor={activeColor}
                         onSaveAnnotation={saveNewAnnotation}
+                        onEraseAnnotations={eraseAnnotationIds}
                         onSelectSticky={handleSelectStickyPin}
                       />
                       {currentPage + 1 <= effectiveTotalPages && (
@@ -2273,6 +2521,7 @@ export function CanvasDocPane({
                           tool={tool}
                           activeColor={activeColor}
                           onSaveAnnotation={saveNewAnnotation}
+                          onEraseAnnotations={eraseAnnotationIds}
                           onSelectSticky={handleSelectStickyPin}
                         />
                       )}
@@ -2280,7 +2529,7 @@ export function CanvasDocPane({
                   ) : docLayoutMode === 'continuous' && effectiveTotalPages > 1 ? (
                     <div className="flex flex-col items-center gap-5 py-2">
                       {Array.from(
-                        { length: Math.min(effectiveTotalPages, 12) },
+                        { length: Math.min(effectiveTotalPages, continuousLimit) },
                         (_, idx) => idx + 1
                       ).map((pageNum) => (
                         <PdfSinglePageSurface
@@ -2294,9 +2543,30 @@ export function CanvasDocPane({
                           tool={tool}
                           activeColor={activeColor}
                           onSaveAnnotation={saveNewAnnotation}
+                          onEraseAnnotations={eraseAnnotationIds}
                           onSelectSticky={handleSelectStickyPin}
                         />
                       ))}
+                      {continuousLimit < effectiveTotalPages && (
+                        <div className="flex items-center gap-2 py-2">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setContinuousLimit((n) => Math.min(effectiveTotalPages, n + 12))
+                            }
+                            className="px-3 py-1.5 rounded-lg bg-indigo-600 text-white text-xs font-semibold cursor-pointer"
+                          >
+                            Load Next {Math.min(12, effectiveTotalPages - continuousLimit)} Pages
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setContinuousLimit(effectiveTotalPages)}
+                            className="px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-semibold cursor-pointer"
+                          >
+                            Show All ({effectiveTotalPages - continuousLimit} left)
+                          </button>
+                        </div>
+                      )}
                     </div>
                   ) : (
                     <PdfSinglePageSurface
@@ -2310,6 +2580,7 @@ export function CanvasDocPane({
                       tool={tool}
                       activeColor={activeColor}
                       onSaveAnnotation={saveNewAnnotation}
+                      onEraseAnnotations={eraseAnnotationIds}
                       onSelectSticky={handleSelectStickyPin}
                     />
                   )
@@ -2355,11 +2626,27 @@ export function CanvasDocPane({
                       activeColor={activeColor}
                       dragBox={genericDragBox}
                       inkDraft={genericInkDraft}
+                      eraserCursor={genericEraserCursor}
                       onPointerDown={(e) => {
                         if (tool === 'pan' || tool === 'select') return;
                         e.stopPropagation();
-                        e.currentTarget.setPointerCapture(e.pointerId);
+                        try {
+                          e.currentTarget.setPointerCapture(e.pointerId);
+                        } catch {
+                          // ignore capture issues
+                        }
                         const pt = toGenericPct(e);
+                        if (tool === 'eraser') {
+                          genericEraserActiveRef.current = true;
+                          genericEraserUndoRef.current = false;
+                          setGenericEraserCursor(pt);
+                          const hits = findDocAnnotationsHitByEraserPct(annotations, 1, pt.x, pt.y, 2.8);
+                          if (hits.size > 0) {
+                            genericEraserUndoRef.current = true;
+                            eraseAnnotationIds(Array.from(hits), true);
+                          }
+                          return;
+                        }
                         if (tool === 'sticky') {
                           const ann: PdfHighlightAnnotation = {
                             id: `ann-${Date.now()}`,
@@ -2379,13 +2666,27 @@ export function CanvasDocPane({
                         else setGenericDragBox({ x1: pt.x, y1: pt.y, x2: pt.x, y2: pt.y });
                       }}
                       onPointerMove={(e) => {
-                        if (tool === 'ink' && genericInkDraft) setGenericInkDraft([...genericInkDraft, toGenericPct(e)]);
-                        else if (genericDragBox) {
-                          const pt = toGenericPct(e);
+                        const pt = toGenericPct(e);
+                        if (tool === 'eraser') {
+                          setGenericEraserCursor(pt);
+                          if (genericEraserActiveRef.current) {
+                            const hits = findDocAnnotationsHitByEraserPct(annotations, 1, pt.x, pt.y, 2.8);
+                            if (hits.size > 0) {
+                              eraseAnnotationIds(Array.from(hits), !genericEraserUndoRef.current);
+                              genericEraserUndoRef.current = true;
+                            }
+                          }
+                          return;
+                        }
+                        if (tool === 'ink' && genericInkDraft) {
+                          setGenericInkDraft(appendFilteredStrokePoint(genericInkDraft, pt, 0.24));
+                        } else if (genericDragBox) {
                           setGenericDragBox({ ...genericDragBox, x2: pt.x, y2: pt.y });
                         }
                       }}
                       onPointerUp={() => {
+                        genericEraserActiveRef.current = false;
+                        genericEraserUndoRef.current = false;
                         if (tool === 'ink' && genericInkDraft && genericInkDraft.length > 1) {
                           const xs = genericInkDraft.map((p) => p.x);
                           const ys = genericInkDraft.map((p) => p.y);
@@ -2419,6 +2720,11 @@ export function CanvasDocPane({
                         setGenericInkDraft(null);
                         setGenericDragBox(null);
                       }}
+                      onPointerLeave={() => {
+                        genericEraserActiveRef.current = false;
+                        genericEraserUndoRef.current = false;
+                        setGenericEraserCursor(null);
+                      }}
                       onSelectSticky={(ann) => {
                         setEditingSticky(ann);
                         setStickyTextDraft(ann.noteText || '');
@@ -2441,11 +2747,27 @@ export function CanvasDocPane({
                       activeColor={activeColor}
                       dragBox={genericDragBox}
                       inkDraft={genericInkDraft}
+                      eraserCursor={genericEraserCursor}
                       onPointerDown={(e) => {
                         if (tool === 'pan' || tool === 'select') return;
                         e.stopPropagation();
-                        e.currentTarget.setPointerCapture(e.pointerId);
+                        try {
+                          e.currentTarget.setPointerCapture(e.pointerId);
+                        } catch {
+                          // ignore capture issues
+                        }
                         const pt = toGenericPct(e);
+                        if (tool === 'eraser') {
+                          genericEraserActiveRef.current = true;
+                          genericEraserUndoRef.current = false;
+                          setGenericEraserCursor(pt);
+                          const hits = findDocAnnotationsHitByEraserPct(annotations, currentPage, pt.x, pt.y, 2.8);
+                          if (hits.size > 0) {
+                            genericEraserUndoRef.current = true;
+                            eraseAnnotationIds(Array.from(hits), true);
+                          }
+                          return;
+                        }
                         if (tool === 'sticky') {
                           const ann: PdfHighlightAnnotation = {
                             id: `ann-${Date.now()}`,
@@ -2465,13 +2787,27 @@ export function CanvasDocPane({
                         else setGenericDragBox({ x1: pt.x, y1: pt.y, x2: pt.x, y2: pt.y });
                       }}
                       onPointerMove={(e) => {
-                        if (tool === 'ink' && genericInkDraft) setGenericInkDraft([...genericInkDraft, toGenericPct(e)]);
-                        else if (genericDragBox) {
-                          const pt = toGenericPct(e);
+                        const pt = toGenericPct(e);
+                        if (tool === 'eraser') {
+                          setGenericEraserCursor(pt);
+                          if (genericEraserActiveRef.current) {
+                            const hits = findDocAnnotationsHitByEraserPct(annotations, currentPage, pt.x, pt.y, 2.8);
+                            if (hits.size > 0) {
+                              eraseAnnotationIds(Array.from(hits), !genericEraserUndoRef.current);
+                              genericEraserUndoRef.current = true;
+                            }
+                          }
+                          return;
+                        }
+                        if (tool === 'ink' && genericInkDraft) {
+                          setGenericInkDraft(appendFilteredStrokePoint(genericInkDraft, pt, 0.24));
+                        } else if (genericDragBox) {
                           setGenericDragBox({ ...genericDragBox, x2: pt.x, y2: pt.y });
                         }
                       }}
                       onPointerUp={() => {
+                        genericEraserActiveRef.current = false;
+                        genericEraserUndoRef.current = false;
                         if (tool === 'ink' && genericInkDraft && genericInkDraft.length > 1) {
                           const xs = genericInkDraft.map((p) => p.x);
                           const ys = genericInkDraft.map((p) => p.y);
@@ -2504,6 +2840,11 @@ export function CanvasDocPane({
                         }
                         setGenericInkDraft(null);
                         setGenericDragBox(null);
+                      }}
+                      onPointerLeave={() => {
+                        genericEraserActiveRef.current = false;
+                        genericEraserUndoRef.current = false;
+                        setGenericEraserCursor(null);
                       }}
                       onSelectSticky={(ann) => {
                         setEditingSticky(ann);
@@ -2626,89 +2967,180 @@ export function CanvasDocPane({
         {/* Saved Annotations & Margin Comments Drawer */}
         {viewTab === 'notes' && (
           <div className="flex-1 overflow-y-auto p-4 space-y-2.5">
+            {annotations.length > 0 && (
+              <div className="flex flex-wrap items-center justify-between gap-2 p-2.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                <div className="flex flex-wrap items-center gap-1">
+                  {(
+                    [
+                      { id: 'all', label: `All (${annotations.length})` },
+                      { id: 'current-page', label: `Page ${currentPage}` },
+                      { id: 'highlights', label: 'Highlights' },
+                      { id: 'ink', label: 'Ink' },
+                      { id: 'notes', label: 'Notes' },
+                    ] as Array<{ id: DocMarksFilter; label: string }>
+                  ).map((f) => (
+                    <button
+                      key={f.id}
+                      type="button"
+                      data-testid={`doc-marks-filter-${f.id}`}
+                      onClick={() => setMarksFilter(f.id)}
+                      className={`px-2 py-1 rounded-md text-[11px] font-semibold cursor-pointer ${
+                        marksFilter === f.id
+                          ? 'bg-indigo-600 text-white'
+                          : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                      }`}
+                    >
+                      {f.label}
+                    </button>
+                  ))}
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    data-testid="doc-export-marks-btn"
+                    onClick={() => {
+                      const html = buildPdfMarksExportHtml({
+                        title: resource.title,
+                        resourceUrl: resource.url,
+                        annotations,
+                      });
+                      if (!html) {
+                        showToast('Add a highlight, ink mark, or note first to export', 'info');
+                        return;
+                      }
+                      const target = resolveActiveNote();
+                      if (!target) {
+                        showToast('Open or create a Note first to export annotations', 'info');
+                        return;
+                      }
+                      appendHtmlToNote(target.id, html);
+                      showToast(`Exported annotations to "${target.title || 'Note'}"`, 'success');
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-emerald-600 text-white text-[11px] font-semibold cursor-pointer"
+                  >
+                    <ArrowRightToLine className="w-3 h-3" /> Export Marks to Note
+                  </button>
+                  {hasClearablePageMarks(annotations, currentPage) && (
+                    <button
+                      type="button"
+                      data-testid="doc-clear-page-marks-btn"
+                      onClick={() => {
+                        persistAnnotations(
+                          resource.id,
+                          filterOutClearablePageMarks(annotations, currentPage),
+                          true
+                        );
+                        showToast(`Cleared marks on Page ${currentPage}`, 'info');
+                      }}
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-rose-300 dark:border-rose-800 text-rose-600 text-[11px] font-semibold cursor-pointer"
+                    >
+                      <Trash2 className="w-3 h-3" /> Clear P{currentPage}
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
             {annotations.length === 0 ? (
               <div className="p-8 text-center text-xs text-slate-500 rounded-xl border border-dashed border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900">
                 No highlights, underlines, ink marks, or sticky notes yet. Select any annotation tool in Doc view to mark directly on pages.
               </div>
             ) : (
-              annotations.map((ann, idx) => (
-                <div
-                  key={ann.id}
-                  className="p-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs"
-                >
-                  <div className="flex items-center gap-2 min-w-0 flex-1">
-                    <span className="w-3 h-3 rounded-sm shrink-0 border border-black/15" style={{ backgroundColor: ann.color }} />
-                    <div className="min-w-0">
-                      <div className="font-semibold truncate text-slate-900 dark:text-slate-100">
-                        {ann.noteText || `${ann.kind.toUpperCase()} Mark #${idx + 1}`}
+              (() => {
+                const scopedMarks = filterDocAnnotationsByScope(annotations, marksFilter, currentPage);
+                if (scopedMarks.length === 0) {
+                  return (
+                    <div className="p-6 text-center text-xs text-slate-500 rounded-xl border border-dashed border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900">
+                      No annotations match the "{marksFilter}" filter.
+                    </div>
+                  );
+                }
+                return scopedMarks.map((ann, idx) => {
+                  const primaryText = ann.excerptText || ann.noteText;
+                  return (
+                    <div
+                      key={ann.id}
+                      className="p-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs"
+                    >
+                      <div className="flex items-center gap-2 min-w-0 flex-1">
+                        <span className="w-3 h-3 rounded-sm shrink-0 border border-black/15" style={{ backgroundColor: ann.color }} />
+                        <div className="min-w-0">
+                          <div className="font-semibold truncate text-slate-900 dark:text-slate-100">
+                            {ann.noteText || ann.excerptText || `${(ann.kind || 'highlight').toUpperCase()} Mark #${idx + 1}`}
+                          </div>
+                          {ann.excerptText && ann.noteText && (
+                            <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate italic">
+                              “{ann.excerptText}”
+                            </div>
+                          )}
+                          <div className="text-[10px] font-mono text-slate-400">
+                            Page {ann.page} · {ann.kind}
+                          </div>
+                        </div>
                       </div>
-                      <div className="text-[10px] font-mono text-slate-400">
-                        Page {ann.page} · {ann.kind}
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setViewTab('viewer');
+                            goToPage(ann.page);
+                          }}
+                          className="px-2 py-1 rounded border border-slate-200 dark:border-slate-700 text-[11px] font-semibold hover:border-indigo-400 cursor-pointer"
+                        >
+                          Go P{ann.page}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingSticky(ann);
+                            setStickyTextDraft(ann.noteText || '');
+                          }}
+                          className="px-2 py-1 rounded border border-slate-200 dark:border-slate-700 text-[11px] font-semibold hover:border-indigo-400 cursor-pointer"
+                        >
+                          Edit
+                        </button>
+                        {ann.relatedNoteId && notes.some((n) => n.id === ann.relatedNoteId && !n.trashed) && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelectedNoteId(ann.relatedNoteId!);
+                              setActiveSection('notes');
+                            }}
+                            className="px-2 py-1 rounded bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 text-[11px] font-semibold cursor-pointer"
+                          >
+                            Open Note
+                          </button>
+                        )}
+                        {primaryText && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => handleMoveSelectionToNote(primaryText)}
+                              className="px-2 py-1 rounded bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 text-[11px] font-semibold cursor-pointer"
+                            >
+                              Move to Note
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => openQuickStudyCreator('flashcard', primaryText, ann.page)}
+                              className="px-2 py-1 rounded bg-violet-50 dark:bg-violet-950/40 text-violet-600 dark:text-violet-300 text-[11px] font-semibold cursor-pointer"
+                            >
+                              +Card
+                            </button>
+                          </>
+                        )}
+                        <button
+                          type="button"
+                          aria-label="Delete highlight"
+                          onClick={() => removeAnnotation(ann.id)}
+                          className="p-1 text-slate-400 hover:text-rose-500 cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
                       </div>
                     </div>
-                  </div>
-                  <div className="flex items-center gap-1.5 shrink-0">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setViewTab('viewer');
-                        goToPage(ann.page);
-                      }}
-                      className="px-2 py-1 rounded border border-slate-200 dark:border-slate-700 text-[11px] font-semibold hover:border-indigo-400 cursor-pointer"
-                    >
-                      Go P{ann.page}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setEditingSticky(ann);
-                        setStickyTextDraft(ann.noteText || '');
-                      }}
-                      className="px-2 py-1 rounded border border-slate-200 dark:border-slate-700 text-[11px] font-semibold hover:border-indigo-400 cursor-pointer"
-                    >
-                      Edit
-                    </button>
-                    {ann.relatedNoteId && notes.some((n) => n.id === ann.relatedNoteId && !n.trashed) && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setSelectedNoteId(ann.relatedNoteId!);
-                          setActiveSection('notes');
-                        }}
-                        className="px-2 py-1 rounded bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 text-[11px] font-semibold cursor-pointer"
-                      >
-                        Open Note
-                      </button>
-                    )}
-                    {ann.noteText && (
-                      <>
-                        <button
-                          type="button"
-                          onClick={() => handleMoveSelectionToNote(ann.noteText!)}
-                          className="px-2 py-1 rounded bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 text-[11px] font-semibold cursor-pointer"
-                        >
-                          Move to Note
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => openQuickStudyCreator('flashcard', ann.noteText!, ann.page)}
-                          className="px-2 py-1 rounded bg-violet-50 dark:bg-violet-950/40 text-violet-600 dark:text-violet-300 text-[11px] font-semibold cursor-pointer"
-                        >
-                          +Card
-                        </button>
-                      </>
-                    )}
-                    <button
-                      type="button"
-                      aria-label="Delete highlight"
-                      onClick={() => removeAnnotation(ann.id)}
-                      className="p-1 text-slate-400 hover:text-rose-500 cursor-pointer"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                </div>
-              ))
+                  );
+                });
+              })()
             )}
           </div>
         )}

@@ -1,20 +1,28 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   BookOpen,
   Check,
+  ChevronDown,
+  ChevronUp,
   Clock,
   Copy,
   FilePlus2,
+  Globe,
+  KeyRound,
   Layers,
+  Link2,
   MessageSquare,
   Paperclip,
   Plus,
+  RefreshCw,
   Send,
   Sparkles,
   Square,
   Trash2,
   X,
 } from 'lucide-react';
+import { setNativeWebViewOverlayLock } from '../canvas/webDriveSessionRegistry';
 import { useStudy } from '../../context/StudyContext';
 import {
   fetchAiServerStatus,
@@ -26,6 +34,12 @@ import {
   type AiContextItemPayload,
   type AiThinkingMode,
 } from '../../lib/aiClient';
+import {
+  analyzeMasterNotesSources,
+  buildYoutubeContextPayload,
+  cleanGeneratedNotesHtml,
+  isGeneratedNotesBlank,
+} from '../../lib/aiAssistEngine';
 import { computeQuestStats } from '../../lib/canvasQuestEngine';
 import { deriveOpenCanvasStageState } from '../../lib/openCanvasEngine';
 import { processUploadedStudyFile } from '../../lib/pdfExtractor';
@@ -139,6 +153,7 @@ export function ContextualAiDrawer() {
     mcqs,
     canvasWorkspace,
     preferences,
+    setGeminiVaultOpen,
     createNote,
     appendHtmlToNote,
     createFlashcardDeck,
@@ -165,6 +180,8 @@ export function ContextualAiDrawer() {
   >([]);
   const [selectedContextIds, setSelectedContextIds] = useState<string[]>([]);
   const [contextPanelOpen, setContextPanelOpen] = useState(true);
+  // Item #15: Opt-in YouTube timestamp toggle — strictly OFF by default so only the real link is sent unless user enables timestamp
+  const [includeYoutubeTimestamp, setIncludeYoutubeTimestamp] = useState(false);
   const [wideMode, setWideMode] = useState(false);
 
   // Master Notes Studio State (/api/gemini/notes-stream)
@@ -174,26 +191,50 @@ export function ContextualAiDrawer() {
   const [notesDirectives, setNotesDirectives] = useState('');
   const [notesOutputHtml, setNotesOutputHtml] = useState('');
   const [notesStreaming, setNotesStreaming] = useState(false);
+  const [notesStatusNotice, setNotesStatusNotice] = useState<string | null>(null);
+  const [notesErrorMsg, setNotesErrorMsg] = useState<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+  const notesAbortRef = useRef<AbortController | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    if (aiDrawerOpen) {
-      fetchAiServerStatus().then(setServerStatus);
+    setNativeWebViewOverlayLock('ai-assist-drawer', aiDrawerOpen);
+    if (!aiDrawerOpen) {
+      abortRef.current?.abort();
+      notesAbortRef.current?.abort();
+      return;
     }
-  }, [aiDrawerOpen]);
+    fetchAiServerStatus().then(setServerStatus);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setAiDrawerOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [aiDrawerOpen, setAiDrawerOpen]);
+
+  useEffect(() => {
+    return () => {
+      setNativeWebViewOverlayLock('ai-assist-drawer', false);
+      abortRef.current?.abort();
+      notesAbortRef.current?.abort();
+    };
+  }, []);
 
   // Build dynamic student-controllable context options from current workspace
   const availableContextSources = useMemo(() => {
-    const items: Array<{ id: string; label: string; kind: string; content: string; defaultChecked: boolean }> = [];
+    const items: Array<{ id: string; label: string; kind: string; content: string; url?: string; defaultChecked: boolean }> = [];
 
     const activeNote = notes.find((n) => n.id === selectedNoteId && !n.trashed);
     if (activeNote) {
       items.push({
         id: `note:${activeNote.id}`,
-        label: `Active Note: ${activeNote.title}`,
+        label: `Active Note: ${activeNote.title?.trim() || 'Untitled Note'}`,
         kind: 'note',
         content: activeNote.plainText || activeNote.contentHtml,
         defaultChecked: activeSection === 'notes',
@@ -259,17 +300,15 @@ export function ContextualAiDrawer() {
           tabContent = `A4 Handwritten Drafting Sheet "${tab.title}" (${a4?.pages.length || 1} pages, ${strokeCount} strokes).`;
         } else if (tab.kind === 'youtube') {
           const currentSec = getActiveYoutubeTime(tab.id);
-          const bookmarks = (tab.videoBookmarks || [])
-            .map((b) => `@${formatSecondsCompact(b.seconds)} ${b.label}${b.note ? ` (${b.note})` : ''}`)
-            .join('; ');
-          tabContent = [
-            `YouTube Lecture: ${tab.title}`,
-            tab.url ? `URL: ${tab.url}` : '',
-            currentSec > 0 ? `Playback Timestamp: ${formatSecondsCompact(currentSec)}` : '',
-            bookmarks ? `Saved Bookmarks: ${bookmarks}` : '',
-          ]
-            .filter(Boolean)
-            .join('\n');
+          const ytPayload = buildYoutubeContextPayload({
+            title: tab.title,
+            url: tab.url,
+            entityId: tab.entityId,
+            currentSeconds: currentSec,
+            includeTimestamp: includeYoutubeTimestamp,
+            bookmarks: tab.videoBookmarks,
+          });
+          tabContent = ytPayload.content;
         } else if (tab.kind === 'flashcard') {
           const deck = flashcards.find((d) => d.id === tab.entityId);
           if (deck) {
@@ -292,12 +331,23 @@ export function ContextualAiDrawer() {
 
         const isVisibleOnCanvas =
           splitSlot !== undefined || (fw !== undefined && !fw.minimized);
+        const resolvedUrl =
+          tab.kind === 'youtube'
+            ? buildYoutubeContextPayload({
+                title: tab.title,
+                url: tab.url,
+                entityId: tab.entityId,
+                currentSeconds: getActiveYoutubeTime(tab.id),
+                includeTimestamp: includeYoutubeTimestamp,
+              }).effectiveUrl
+            : tab.url;
 
         items.push({
           id: `canvas:${tab.id}`,
           label: `${placementLabel}: ${tab.title}`,
           kind: `canvas-${tab.kind}`,
           content: tabContent,
+          url: resolvedUrl,
           defaultChecked: isVisibleOnCanvas,
         });
       }
@@ -356,6 +406,7 @@ export function ContextualAiDrawer() {
     canvasWorkspace,
     flashcards,
     getActiveYoutubeTime,
+    includeYoutubeTimestamp,
     mcqs,
     notes,
     resources,
@@ -401,16 +452,43 @@ export function ContextualAiDrawer() {
   }, [canvasWorkspace]);
 
   const activeYoutubeSeconds = activeYoutubeTab ? getActiveYoutubeTime(activeYoutubeTab.id) : 0;
+  const activeYoutubePayload = useMemo(
+    () =>
+      activeYoutubeTab
+        ? buildYoutubeContextPayload({
+            title: activeYoutubeTab.title,
+            url: activeYoutubeTab.url,
+            entityId: activeYoutubeTab.entityId,
+            currentSeconds: activeYoutubeSeconds,
+            includeTimestamp: includeYoutubeTimestamp,
+            bookmarks: activeYoutubeTab.videoBookmarks,
+          })
+        : null,
+    [activeYoutubeTab, activeYoutubeSeconds, includeYoutubeTimestamp]
+  );
+
+  const selectedContextSources = useMemo(
+    () => availableContextSources.filter((s) => selectedContextIds.includes(s.id)),
+    [availableContextSources, selectedContextIds]
+  );
+
+  const masterNotesDiagnosis = useMemo(
+    () => analyzeMasterNotesSources(selectedContextSources),
+    [selectedContextSources]
+  );
+
   const quickPresets = useMemo(() => {
     const base = SECTION_PRESETS[activeSection] || SECTION_PRESETS.canvas;
     if (activeSection === 'canvas' && activeYoutubeTab) {
       return [
-        `Explain the lecture concept around ${formatSecondsCompact(activeYoutubeSeconds)} and connect it to my open Split notes`,
+        includeYoutubeTimestamp && activeYoutubeSeconds > 0
+          ? `Explain the lecture concept around ${formatSecondsCompact(activeYoutubeSeconds)} and connect it to my open Split notes`
+          : `Summarize key exam concepts from my open YouTube lecture and connect them to my open Split notes`,
         ...base.slice(0, 3),
       ];
     }
     return base;
-  }, [activeSection, activeYoutubeSeconds, activeYoutubeTab]);
+  }, [activeSection, activeYoutubeSeconds, activeYoutubeTab, includeYoutubeTimestamp]);
 
   if (!aiDrawerOpen) return null;
 
@@ -507,41 +585,106 @@ export function ContextualAiDrawer() {
     }
   };
 
-  const handleGenerateMasterNotes = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const runMasterNotesGeneration = async (forceGeneralKnowledgeOnly = false) => {
     const topicClean = notesTopic.trim();
     if (!topicClean) {
       showToast('Enter a chapter or topic name to generate master notes', 'error');
       return;
     }
     const subName = subjects.find((s) => s.id === notesSubId)?.name || preferences.targetExam;
-    const contextAddon = availableContextSources
-      .filter((s) => selectedContextIds.includes(s.id))
-      .map((s) => `${s.label}: ${s.content.slice(0, 1200)}`)
-      .join('\n');
+    const diagnosis = forceGeneralKnowledgeOnly
+      ? {
+          issues: [],
+          readableCount: 0,
+          unreadableCount: 0,
+          shouldFallbackToInternetKnowledge: true,
+          summaryNotice:
+            'Generating full Master Notes directly from authoritative internet & textbook knowledge.',
+        }
+      : masterNotesDiagnosis;
 
-    const combinedDirectives = [notesDirectives.trim(), contextAddon ? `Reference Context:\n${contextAddon}` : '']
+    const contextAddon = forceGeneralKnowledgeOnly
+      ? ''
+      : selectedContextSources
+          .map((s) => `${s.label}: ${s.content.slice(0, 1800)}`)
+          .join('\n\n');
+
+    const combinedDirectives = [
+      notesDirectives.trim(),
+      contextAddon ? `Reference Context:\n${contextAddon}` : '',
+    ]
       .filter(Boolean)
       .join('\n\n');
 
     setNotesOutputHtml('');
+    setNotesErrorMsg(null);
+    setNotesStatusNotice(diagnosis.summaryNotice || null);
     setNotesStreaming(true);
 
+    notesAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    notesAbortRef.current = ctrl;
+
+    let accumulatedRaw = '';
     try {
       await generateMasterNotesStreamViaApi({
         topic: topicClean,
         subjectName: subName,
         genType: notesGenType,
         extraDirectives: combinedDirectives,
+        sourceIssues: diagnosis.issues.map((iss) => `${iss.label}: ${iss.reason}`),
+        allowKnowledgeFallback: true,
         targetExam: preferences.targetExam,
         thinkingMode,
-        onChunk: (delta) => setNotesOutputHtml((prev) => prev + delta),
+        signal: ctrl.signal,
+        onReset: () => {
+          accumulatedRaw = '';
+          setNotesOutputHtml('');
+        },
+        onChunk: (delta) => {
+          accumulatedRaw += delta;
+          setNotesOutputHtml(cleanGeneratedNotesHtml(accumulatedRaw));
+        },
       });
+
+      if (ctrl.signal.aborted) {
+        return;
+      }
+
+      // Zero-blank guard on client: if stream still completed with blank/empty output, communicate clearly!
+      if (isGeneratedNotesBlank(accumulatedRaw)) {
+        setNotesOutputHtml('');
+        const issueHint =
+          diagnosis.issues.length > 0
+            ? `Unreadable source detected (${diagnosis.issues.map((i) => i.label).join(', ')}). `
+            : '';
+        setNotesErrorMsg(
+          `${issueHint}The selected AI model returned blank notes. Click "Retry with Internet Knowledge" below or switch models in AI Keys.`
+        );
+        showToast('Master Notes returned empty — retry with General Knowledge fallback', 'error');
+      }
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Master Notes generation failed', 'error');
+      const isAbort =
+        ctrl.signal.aborted ||
+        (err instanceof Error && (err.name === 'AbortError' || /abort|cancelled/i.test(err.message)));
+      if (isAbort) {
+        setNotesStatusNotice('Master Notes generation stopped.');
+      } else {
+        const msg = err instanceof Error ? err.message : 'Master Notes generation failed';
+        setNotesErrorMsg(msg);
+        showToast(msg, 'error');
+      }
     } finally {
+      if (notesAbortRef.current === ctrl) {
+        notesAbortRef.current = null;
+      }
       setNotesStreaming(false);
     }
+  };
+
+  const handleGenerateMasterNotes = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await runMasterNotesGeneration(false);
   };
 
   const handleSaveMasterNotes = (openMode: 'notes' | 'canvas') => {
@@ -632,12 +775,21 @@ export function ContextualAiDrawer() {
   };
 
   return (
-    <aside
-      aria-label="Contextual AI Assist"
-      className={`fixed inset-y-0 right-0 z-[80] w-full ${
-        wideMode ? 'max-w-[50vw] min-w-[380px]' : 'max-w-md'
-      } bg-white dark:bg-slate-900 border-l border-slate-200 dark:border-slate-800 shadow-2xl flex flex-col transition-all`}
-    >
+    <>
+      {/* Item #18: Translucent blurred workspace backdrop — keeps live background content visibly blurred instead of a dark privacy mask */}
+      <div
+        data-testid="ai-assist-blurred-backdrop"
+        aria-hidden="true"
+        onClick={() => setAiDrawerOpen(false)}
+        className="fixed inset-0 z-[79] bg-slate-900/18 dark:bg-slate-950/28 backdrop-blur-[6px] transition-opacity no-print cursor-pointer"
+      />
+      <aside
+        aria-label="Contextual AI Assist"
+        data-testid="contextual-ai-drawer"
+        className={`fixed inset-y-0 right-0 z-[80] w-full ${
+          wideMode ? 'max-w-[50vw] min-w-[380px]' : 'max-w-md'
+        } bg-white/95 dark:bg-slate-900/95 backdrop-blur-xl border-l border-slate-200 dark:border-slate-800 shadow-2xl flex flex-col transition-all`}
+      >
       {/* Header */}
       <div className="flex items-center justify-between px-4 py-3 border-b border-slate-200 dark:border-slate-800 shrink-0 bg-gradient-to-r from-indigo-500/10 via-violet-500/10 to-purple-500/10">
         <div className="flex items-center gap-2 min-w-0">
@@ -735,64 +887,132 @@ export function ContextualAiDrawer() {
       </div>
 
       {!serverStatus.configured && (
-        <div className="mx-3 mt-3 p-3 rounded-lg border border-amber-300 dark:border-amber-700/60 bg-amber-50 dark:bg-amber-950/30 text-xs text-amber-900 dark:text-amber-200 shrink-0">
-          AI features require a server-configured <code className="font-mono">GEMINI_API_KEY</code> in{' '}
-          <strong>Settings &gt; Secrets</strong> (or <code className="font-mono">.env</code>). All study
-          tools work without it.
+        <div
+          data-testid="ai-key-setup-banner"
+          className="mx-3 mt-3 p-3 rounded-xl border border-amber-300 dark:border-amber-700/60 bg-amber-50/90 dark:bg-amber-950/35 text-xs text-amber-900 dark:text-amber-200 shrink-0 space-y-2"
+        >
+          <p className="leading-relaxed">
+            Configure your personal Gemini API key in <strong>AI Keys Vault</strong> (runs directly on-device) or set{' '}
+            <code className="font-mono">GEMINI_API_KEY</code> on the server. All offline study tools work without it.
+          </p>
+          <button
+            type="button"
+            data-testid="ai-open-key-vault-btn"
+            onClick={() => setGeminiVaultOpen(true)}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-bold cursor-pointer"
+          >
+            <KeyRound className="w-3.5 h-3.5" /> Open AI Keys Vault
+          </button>
         </div>
       )}
 
-      {/* Student Context Control Bar */}
-      <div className="border-b border-slate-200 dark:border-slate-800 px-3 py-2 bg-slate-50/70 dark:bg-slate-950/40 shrink-0">
+      {/* Student Context Control Bar (Item #16: Explicit Collapse/Expand + Item #15: Real YT Link & Opt-In Timestamp) */}
+      <div
+        data-testid="ai-context-control-bar"
+        data-context-collapsed={contextPanelOpen ? 'false' : 'true'}
+        className="border-b border-slate-200 dark:border-slate-800 px-3 py-2 bg-slate-50/70 dark:bg-slate-950/40 shrink-0"
+      >
         <div className="flex items-center justify-between gap-2">
           <button
             type="button"
+            data-testid="ai-context-collapse-btn"
+            aria-expanded={contextPanelOpen}
+            aria-label={contextPanelOpen ? 'Collapse Context Control' : 'Expand Context Control'}
             onClick={() => setContextPanelOpen((v) => !v)}
-            className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer"
+            className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer min-w-0"
           >
-            <Layers className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
-            <span>
+            <Layers className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400 shrink-0" />
+            <span className="truncate">
               Student Context Control ({selectedContextIds.length}/{availableContextSources.length} active)
             </span>
+            <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-[10px] font-bold text-slate-500 dark:text-slate-300 shrink-0">
+              {contextPanelOpen ? (
+                <>
+                  <ChevronUp className="w-3 h-3" /> Collapse
+                </>
+              ) : (
+                <>
+                  <ChevronDown className="w-3 h-3" /> Expand
+                </>
+              )}
+            </span>
           </button>
-          <button
-            type="button"
-            onClick={() =>
-              setSelectedContextIds(
-                selectedContextIds.length === availableContextSources.length
-                  ? []
-                  : availableContextSources.map((s) => s.id)
-              )
-            }
-            className="text-xs font-medium text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
-          >
-            {selectedContextIds.length === availableContextSources.length ? 'Clear all' : 'Select all'}
-          </button>
+          {contextPanelOpen && (
+            <button
+              type="button"
+              onClick={() =>
+                setSelectedContextIds(
+                  selectedContextIds.length === availableContextSources.length
+                    ? []
+                    : availableContextSources.map((s) => s.id)
+                )
+              }
+              className="text-xs font-medium text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer shrink-0"
+            >
+              {selectedContextIds.length === availableContextSources.length ? 'Clear all' : 'Select all'}
+            </button>
+          )}
         </div>
 
         {contextPanelOpen && (
-          <div className="mt-2 max-h-32 overflow-y-auto space-y-1 pr-1">
-            {availableContextSources.length === 0 ? (
-              <p className="text-xs text-slate-500">No workspace notes or resources active yet.</p>
-            ) : (
-              availableContextSources.map((src) => {
-                const checked = selectedContextIds.includes(src.id);
-                return (
-                  <label
-                    key={src.id}
-                    className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 py-0.5 cursor-pointer"
-                  >
-                    <input
-                      type="checkbox"
-                      checked={checked}
-                      onChange={() => toggleContextId(src.id)}
-                      className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
-                    />
-                    <span className="truncate">{src.label}</span>
-                  </label>
-                );
-              })
+          <div data-testid="ai-context-control-body" className="mt-2 space-y-1.5">
+            {/* Item #15: Real YouTube Lecture Link + Opt-in Timestamp Checkbox (DEFAULT OFF) */}
+            {activeYoutubeTab && activeYoutubePayload?.canonicalUrl && (
+              <div
+                data-testid="ai-youtube-link-panel"
+                data-youtube-effective-url={activeYoutubePayload.effectiveUrl}
+                data-youtube-timestamp-included={includeYoutubeTimestamp ? 'true' : 'false'}
+                className="rounded-lg border border-rose-200 dark:border-rose-800/70 bg-rose-50/70 dark:bg-rose-950/30 px-2.5 py-1.5 space-y-1"
+              >
+                <div className="flex items-center gap-1.5 text-[10px] text-rose-800 dark:text-rose-200 min-w-0">
+                  <Link2 className="w-3 h-3 shrink-0 text-rose-600 dark:text-rose-400" />
+                  <span className="font-bold shrink-0">YT Link:</span>
+                  <span className="font-mono truncate" title={activeYoutubePayload.effectiveUrl}>
+                    {activeYoutubePayload.effectiveUrl}
+                  </span>
+                </div>
+                <label className="flex items-center gap-2 text-[11px] font-medium text-slate-700 dark:text-slate-200 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    data-testid="ai-include-yt-timestamp-toggle"
+                    checked={includeYoutubeTimestamp}
+                    onChange={(e) => setIncludeYoutubeTimestamp(e.target.checked)}
+                    className="rounded border-rose-300 text-rose-600 focus:ring-rose-500"
+                  />
+                  <span>
+                    Include current timestamp{' '}
+                    <span className="font-mono font-bold text-rose-700 dark:text-rose-300">
+                      ({formatSecondsCompact(activeYoutubeSeconds)})
+                    </span>{' '}
+                    <span className="text-[10px] text-slate-500">(optional · off by default)</span>
+                  </span>
+                </label>
+              </div>
             )}
+
+            <div className="max-h-32 overflow-y-auto space-y-1 pr-1">
+              {availableContextSources.length === 0 ? (
+                <p className="text-xs text-slate-500">No workspace notes or resources active yet.</p>
+              ) : (
+                availableContextSources.map((src) => {
+                  const checked = selectedContextIds.includes(src.id);
+                  return (
+                    <label
+                      key={src.id}
+                      className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 py-0.5 cursor-pointer"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() => toggleContextId(src.id)}
+                        className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                      />
+                      <span className="truncate">{src.label}</span>
+                    </label>
+                  );
+                })
+              )}
+            </div>
           </div>
         )}
       </div>
@@ -1014,11 +1234,15 @@ export function ContextualAiDrawer() {
                 aria-label="Master Notes Subject"
                 value={notesSubId}
                 onChange={(e) => setNotesSubId(e.target.value)}
-                className="px-2.5 py-1.5 text-xs rounded-lg border"
+                className="px-2.5 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
               >
-                {subjects.map((s) => (
-                  <option key={s.id} value={s.id}>{s.code} — {s.name}</option>
-                ))}
+                {subjects.length === 0 ? (
+                  <option value="">General Study</option>
+                ) : (
+                  subjects.map((s) => (
+                    <option key={s.id} value={s.id}>{s.code} — {s.name}</option>
+                  ))
+                )}
               </select>
               <input
                 type="text"
@@ -1026,11 +1250,11 @@ export function ContextualAiDrawer() {
                 value={notesTopic}
                 onChange={(e) => setNotesTopic(e.target.value)}
                 placeholder="Topic (e.g. AS 21 Goodwill)"
-                className="px-2.5 py-1.5 text-xs rounded-lg border"
+                className="px-2.5 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 placeholder:text-slate-400"
               />
             </div>
 
-            <div className="grid grid-cols-4 gap-1">
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-1">
               {NOTES_GEN_MODES.map((m) => (
                 <button
                   key={m.id}
@@ -1054,26 +1278,100 @@ export function ContextualAiDrawer() {
                 value={notesDirectives}
                 onChange={(e) => setNotesDirectives(e.target.value)}
                 placeholder="Custom focus / statutory citations / depth directives..."
-                className="flex-1 px-2.5 py-1.5 text-xs rounded-lg border"
+                className="flex-1 px-2.5 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 placeholder:text-slate-400"
               />
-              <button
-                type="submit"
-                disabled={notesStreaming}
-                className="px-3 py-1.5 rounded-lg bg-gradient-to-r from-indigo-600 to-violet-600 text-white text-xs font-bold disabled:opacity-50 cursor-pointer whitespace-nowrap"
-              >
-                {notesStreaming ? 'Streaming...' : 'Generate'}
-              </button>
+              {notesStreaming ? (
+                <button
+                  type="button"
+                  aria-label="Stop Master Notes streaming"
+                  onClick={() => notesAbortRef.current?.abort()}
+                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold cursor-pointer whitespace-nowrap"
+                >
+                  <Square className="w-3 h-3 fill-current" /> Stop
+                </button>
+              ) : (
+                <button
+                  type="submit"
+                  className="px-3 py-1.5 rounded-lg bg-gradient-to-r from-indigo-600 to-violet-600 text-white text-xs font-bold cursor-pointer whitespace-nowrap"
+                >
+                  Generate
+                </button>
+              )}
             </div>
           </form>
 
-          <div className="flex-1 overflow-y-auto p-3">
+          <div className="flex-1 overflow-y-auto p-3 space-y-2.5">
+            {/* Item #17: Clear Source Readability & Auto Internet-Knowledge Fallback Banner */}
+            {(masterNotesDiagnosis.issues.length > 0 || notesStatusNotice) && (
+              <div
+                data-testid="master-notes-diagnostic-banner"
+                className={`rounded-xl border p-2.5 text-[11px] space-y-1.5 ${
+                  masterNotesDiagnosis.issues.length > 0
+                    ? 'border-amber-300 dark:border-amber-700/70 bg-amber-50/90 dark:bg-amber-950/30 text-amber-950 dark:text-amber-100'
+                    : 'border-indigo-200 dark:border-indigo-800/70 bg-indigo-50/80 dark:bg-indigo-950/30 text-indigo-900 dark:text-indigo-200'
+                }`}
+              >
+                <div className="flex items-start gap-2 font-bold">
+                  {masterNotesDiagnosis.issues.length > 0 ? (
+                    <AlertTriangle className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                  ) : (
+                    <Globe className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400 shrink-0 mt-0.5" />
+                  )}
+                  <span>
+                    {notesStatusNotice || masterNotesDiagnosis.summaryNotice}
+                  </span>
+                </div>
+                {masterNotesDiagnosis.issues.length > 0 && (
+                  <ul className="pl-5 list-disc space-y-0.5 text-[10px] opacity-90">
+                    {masterNotesDiagnosis.issues.map((iss) => (
+                      <li key={iss.sourceId}>
+                        <strong>{iss.label}:</strong> {iss.reason}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            )}
+
+            {/* Item #17: Clear Error / Blank Recovery Card with 1-Click Internet Knowledge Retry */}
+            {notesErrorMsg && !notesStreaming && (
+              <div
+                data-testid="master-notes-error-banner"
+                className="rounded-xl border border-rose-300 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/35 p-3 text-xs text-rose-900 dark:text-rose-200 space-y-2"
+              >
+                <div className="flex items-start gap-2 font-semibold">
+                  <AlertTriangle className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+                  <span>{notesErrorMsg}</span>
+                </div>
+                <button
+                  type="button"
+                  data-testid="master-notes-retry-knowledge-btn"
+                  onClick={() => void runMasterNotesGeneration(true)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 text-white text-[11px] font-bold hover:bg-indigo-700 cursor-pointer"
+                >
+                  <RefreshCw className="w-3 h-3" /> Retry with Internet Knowledge
+                </button>
+              </div>
+            )}
+
             {notesOutputHtml ? (
               <div
+                data-testid="master-notes-output"
                 className="prose prose-sm dark:prose-invert max-w-none note-editor-surface p-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40"
                 dangerouslySetInnerHTML={{
                   __html: sanitizeNoteHtml(renderInlineMathString(notesOutputHtml)),
                 }}
               />
+            ) : notesStreaming ? (
+              <div className="py-12 flex flex-col items-center justify-center text-center gap-2 text-xs text-indigo-600 dark:text-indigo-400">
+                <Sparkles className="w-5 h-5 animate-pulse" />
+                <p className="font-semibold">Synthesizing structured Master Notes...</p>
+                <p className="text-[11px] text-slate-500 max-w-xs">
+                  {masterNotesDiagnosis.shouldFallbackToInternetKnowledge
+                    ? 'Auto-supplementing with authoritative internet & exam reference knowledge.'
+                    : 'Reading selected study context and building structured notes.'}
+                </p>
+              </div>
             ) : (
               <div className="h-full flex flex-col items-center justify-center text-center p-6 text-xs text-slate-500 space-y-2">
                 <BookOpen className="w-6 h-6 text-indigo-500" />
@@ -1116,5 +1414,6 @@ export function ContextualAiDrawer() {
         </div>
       )}
     </aside>
+    </>
   );
 }

@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
   ArrowDown,
@@ -11,7 +11,9 @@ import {
   Eye,
   EyeOff,
   KeyRound,
+  Layers,
   Loader2,
+  Plus,
   RefreshCw,
   RotateCcw,
   ShieldCheck,
@@ -22,12 +24,16 @@ import { useStudy } from '../../context/StudyContext';
 import { testGeminiKeyViaApi } from '../../lib/aiClient';
 import {
   DEFAULT_GEMINI_FALLBACK_ORDER,
+  DEFAULT_GEMINI_KEY_FALLBACK_ORDER,
   DEFAULT_GEMINI_MODEL_ID,
   GEMINI_MODEL_CATALOG,
+  buildLiveKeyModelFallbackPlan,
   clampGeminiKeyIndex,
   maskApiKey,
   normalizeFallbackOrder,
   normalizeGeminiKeys,
+  normalizeKeyFallbackOrder,
+  normalizePerKeyModelSequences,
   resolveModelFallbackChain,
   resolveSelectedModelId,
 } from '../../lib/geminiEngine';
@@ -48,18 +54,45 @@ export function GeminiVaultModal() {
     () => normalizeFallbackOrder(preferences.geminiFallbackOrder),
     [preferences.geminiFallbackOrder]
   );
+  const keyFallbackOrder = useMemo(
+    () => normalizeKeyFallbackOrder(preferences.geminiKeyFallbackOrder),
+    [preferences.geminiKeyFallbackOrder]
+  );
+  const perKeyModelSequences = useMemo(
+    () => normalizePerKeyModelSequences(preferences.geminiPerKeyModelSequences),
+    [preferences.geminiPerKeyModelSequences]
+  );
 
   // Collapsed by default: displays ONLY the active key slot currently in use until expanded
   const [keysExpanded, setKeysExpanded] = useState(false);
   const [revealedSlots, setRevealedSlots] = useState<Record<number, boolean>>({});
   const [slotTests, setSlotTests] = useState<Record<number, SlotTestState>>({});
+  const [expandedKeyModelsSlot, setExpandedKeyModelsSlot] = useState<number | null>(null);
+  const [globalModelToAdd, setGlobalModelToAdd] = useState<string>('');
+  const [globalCustomAdd, setGlobalCustomAdd] = useState<string>('');
+  const [perKeyModelToAdd, setPerKeyModelToAdd] = useState<Record<number, string>>({});
+
+  useEffect(() => {
+    if (!geminiVaultOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setGeminiVaultOpen(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [geminiVaultOpen, setGeminiVaultOpen]);
 
   if (!geminiVaultOpen) return null;
 
   const effectiveModelId = resolveSelectedModelId(selectedModel, customModel);
   const fallbackChain = resolveModelFallbackChain(effectiveModelId, fallbackOrder);
   const populatedCount = keys.filter(Boolean).length;
-  const visibleSlotIndices = keysExpanded ? [0, 1, 2, 3, 4] : [activeKeyIndex];
+  const visibleSlotIndices = keysExpanded ? keyFallbackOrder : [activeKeyIndex];
+  const livePlan = buildLiveKeyModelFallbackPlan({
+    keys,
+    keyFallbackOrder,
+    perKeyModelSequences,
+    globalModels: fallbackChain,
+  });
 
   const handleKeyChange = (slotIdx: number, value: string) => {
     const next = [...keys];
@@ -69,10 +102,36 @@ export function GeminiVaultModal() {
   };
 
   const handleSelectActiveSlot = (slotIdx: number) => {
-    updatePreferences({ activeGeminiKeyIndex: slotIdx });
-    showToast(`Switched active Gemini Key to Slot #${slotIdx + 1}`, 'success');
+    // Also place selected active slot at the front of the key fallback sequence so active = Priority #1
+    const nextOrder = [slotIdx, ...keyFallbackOrder.filter((i) => i !== slotIdx)];
+    updatePreferences({
+      activeGeminiKeyIndex: slotIdx,
+      geminiKeyFallbackOrder: nextOrder,
+    });
+    showToast(`Switched primary Gemini Key to Slot #${slotIdx + 1}`, 'success');
   };
 
+  const handleMoveKeyInFallbackOrder = (orderPos: number, delta: -1 | 1) => {
+    const target = orderPos + delta;
+    if (target < 0 || target >= keyFallbackOrder.length) return;
+    const next = [...keyFallbackOrder];
+    const [picked] = next.splice(orderPos, 1);
+    next.splice(target, 0, picked);
+    updatePreferences({
+      geminiKeyFallbackOrder: next,
+      activeGeminiKeyIndex: next[0],
+    });
+  };
+
+  const handleResetKeyOrder = () => {
+    updatePreferences({
+      geminiKeyFallbackOrder: [...DEFAULT_GEMINI_KEY_FALLBACK_ORDER],
+      activeGeminiKeyIndex: 0,
+    });
+    showToast('Reset API key fallback sequence to #1 → #5', 'info');
+  };
+
+  // Global fallback model sequence handlers
   const handleMoveFallbackModel = (idx: number, delta: -1 | 1) => {
     const target = idx + delta;
     if (target < 0 || target >= fallbackOrder.length) return;
@@ -82,9 +141,90 @@ export function GeminiVaultModal() {
     updatePreferences({ geminiFallbackOrder: next });
   };
 
+  const handleAddGlobalFallbackModel = (rawId: string) => {
+    const clean = rawId.trim();
+    if (!clean) return;
+    if (clean.includes('1.5') || clean.includes('2.0')) {
+      showToast('Deprecated 1.5/2.0 models are unsupported. Pick an active 3.x or 4.0 Gemini model.', 'error');
+      return;
+    }
+    if (fallbackOrder.includes(clean)) {
+      showToast(`${clean} is already in your fallback sequence`, 'info');
+      return;
+    }
+    updatePreferences({ geminiFallbackOrder: [...fallbackOrder, clean] });
+    setGlobalModelToAdd('');
+    setGlobalCustomAdd('');
+  };
+
+  const handleRemoveGlobalFallbackModel = (id: string) => {
+    if (fallbackOrder.length <= 1) {
+      showToast('Keep at least one model in the fallback sequence', 'info');
+      return;
+    }
+    updatePreferences({ geminiFallbackOrder: fallbackOrder.filter((m) => m !== id) });
+  };
+
   const handleResetFallbackOrder = () => {
     updatePreferences({ geminiFallbackOrder: [...DEFAULT_GEMINI_FALLBACK_ORDER] });
     showToast('Reset auto-fallback sequence to recommended defaults', 'info');
+  };
+
+  // Per-API-Key model sequence handlers (Item #11)
+  const getModelsForSlot = (slotIdx: number): string[] =>
+    perKeyModelSequences[slotIdx] && perKeyModelSequences[slotIdx].length > 0
+      ? perKeyModelSequences[slotIdx]
+      : [...fallbackChain];
+
+  const saveSlotModels = (slotIdx: number, nextModels: string[]) => {
+    const nextMap = { ...perKeyModelSequences };
+    if (nextModels.length === 0) {
+      delete nextMap[slotIdx];
+    } else {
+      nextMap[slotIdx] = nextModels;
+    }
+    updatePreferences({ geminiPerKeyModelSequences: nextMap });
+  };
+
+  const handleMoveSlotModel = (slotIdx: number, idx: number, delta: -1 | 1) => {
+    const list = [...getModelsForSlot(slotIdx)];
+    const target = idx + delta;
+    if (target < 0 || target >= list.length) return;
+    const [picked] = list.splice(idx, 1);
+    list.splice(target, 0, picked);
+    saveSlotModels(slotIdx, list);
+  };
+
+  const handleAddSlotModel = (slotIdx: number, modelId: string) => {
+    const clean = modelId.trim();
+    if (!clean) return;
+    if (clean.includes('1.5') || clean.includes('2.0')) {
+      showToast('Deprecated 1.5/2.0 models are unsupported.', 'error');
+      return;
+    }
+    const list = [...getModelsForSlot(slotIdx)];
+    if (list.includes(clean)) {
+      showToast(`${clean} is already assigned to Key #${slotIdx + 1}`, 'info');
+      return;
+    }
+    saveSlotModels(slotIdx, [...list, clean]);
+    setPerKeyModelToAdd((prev) => ({ ...prev, [slotIdx]: '' }));
+  };
+
+  const handleRemoveSlotModel = (slotIdx: number, modelId: string) => {
+    const list = getModelsForSlot(slotIdx);
+    if (list.length <= 1) {
+      showToast('Each key needs at least 1 model in its sequence', 'info');
+      return;
+    }
+    saveSlotModels(slotIdx, list.filter((m) => m !== modelId));
+  };
+
+  const handleResetSlotModelsToGlobal = (slotIdx: number) => {
+    const nextMap = { ...perKeyModelSequences };
+    delete nextMap[slotIdx];
+    updatePreferences({ geminiPerKeyModelSequences: nextMap });
+    showToast(`Key #${slotIdx + 1} now inherits the global model sequence`, 'info');
   };
 
   const handleTestSlot = async (slotIdx: number) => {
@@ -96,13 +236,14 @@ export function GeminiVaultModal() {
       }));
       return;
     }
+    const slotFirstModel = getModelsForSlot(slotIdx)[0] || effectiveModelId;
     setSlotTests((prev) => ({ ...prev, [slotIdx]: { status: 'testing' } }));
     try {
-      const res = await testGeminiKeyViaApi({ apiKey, model: effectiveModelId });
+      const res = await testGeminiKeyViaApi({ apiKey, model: slotFirstModel });
       if (res.ok) {
         setSlotTests((prev) => ({
           ...prev,
-          [slotIdx]: { status: 'ok', message: `Verified on ${res.model || effectiveModelId}` },
+          [slotIdx]: { status: 'ok', message: `Verified on ${res.model || slotFirstModel}` },
         }));
       } else {
         setSlotTests((prev) => ({
@@ -122,15 +263,19 @@ export function GeminiVaultModal() {
   };
 
   const modelCatalogMap = new Map(GEMINI_MODEL_CATALOG.map((m) => [m.id, m]));
+  const availableToAddGlobally = GEMINI_MODEL_CATALOG.filter((m) => !fallbackOrder.includes(m.id));
 
   return (
     <div
       role="dialog"
       aria-modal="true"
       aria-label="Gemini API Key Vault and Model Selector"
-      className="fixed inset-0 z-[80] bg-slate-950/80 flex items-center justify-center p-3 sm:p-4 no-print"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) setGeminiVaultOpen(false);
+      }}
+      className="fixed inset-0 z-[80] bg-slate-900/30 dark:bg-slate-950/45 backdrop-blur-[6px] flex items-center justify-center p-3 sm:p-4 no-print"
     >
-      <div className="w-full max-w-3xl rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-2xl flex flex-col max-h-[90vh] overflow-hidden">
+      <div className="w-full max-w-3xl rounded-2xl bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border border-slate-200/90 dark:border-slate-700/80 shadow-2xl flex flex-col max-h-[90vh] overflow-hidden">
         {/* Header */}
         <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3 shrink-0 bg-gradient-to-r from-indigo-50/70 via-violet-50/60 to-cyan-50/60 dark:from-indigo-950/30 dark:via-violet-950/20 dark:to-cyan-950/20">
           <div className="flex items-center gap-3 min-w-0">
@@ -139,10 +284,10 @@ export function GeminiVaultModal() {
             </div>
             <div className="min-w-0">
               <h3 className="font-display font-extrabold text-sm sm:text-base text-slate-900 dark:text-white truncate">
-                Gemini AI Keys Vault &amp; Model Engine
+                Gemini AI Keys Vault &amp; Model Sequence Engine
               </h3>
               <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                Active Slot #{activeKeyIndex + 1} · {populatedCount}/5 backup keys saved · Model: {effectiveModelId}
+                Primary Key #{activeKeyIndex + 1} · {populatedCount}/5 saved · Primary Model: {effectiveModelId}
               </p>
             </div>
           </div>
@@ -162,24 +307,24 @@ export function GeminiVaultModal() {
             <ShieldCheck className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
             <div className="space-y-1">
               <div className="font-bold text-emerald-900 dark:text-emerald-200">
-                Resilient Auto-Fallback Active (Keys + Custom Model Chain)
+                Custom Key + Per-Key Model Fallback Sequence Active
               </div>
               <p className="text-[11px] text-emerald-800/90 dark:text-emerald-300/90 leading-relaxed">
-                If your active key hits rate limits or quota exhaustion, BELIVER automatically steps through populated backup slots (#1 → #5). If a model fails or is unavailable, it follows your custom model sequence below.
+                Arrange your API keys in any priority order and freely select which models (and their exact sequence) run inside each key. If a model or key hits quota limits, BELIVER automatically advances down your exact chain.
               </p>
             </div>
           </div>
 
-          {/* Section 1: Collapsible Active Key + 5-Slot Backup Ring */}
-          <section className="space-y-3">
+          {/* Section 1: API Key Fallback Sequence + Per-Key Model Sequence */}
+          <section className="space-y-3" data-testid="gemini-key-fallback-section">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <h4 className="font-display font-bold text-xs uppercase tracking-wider text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
                   <KeyRound className="w-3.5 h-3.5 text-indigo-500" />
                   <span>
                     {keysExpanded
-                      ? '5-Slot Backup Key Ring (Click slot badge to activate)'
-                      : `Active API Key Slot (#${activeKeyIndex + 1} of 5)`}
+                      ? 'API Key Fallback Sequence (Drag/Arrows + Per-Key Models)'
+                      : `Primary API Key Slot (#${activeKeyIndex + 1} of 5)`}
                   </span>
                 </h4>
                 <span className="px-2 py-0.5 rounded-md bg-indigo-50 dark:bg-indigo-950/50 border border-indigo-200 dark:border-indigo-800 text-[10px] font-bold text-indigo-700 dark:text-indigo-300">
@@ -187,64 +332,109 @@ export function GeminiVaultModal() {
                 </span>
               </div>
 
-              <button
-                type="button"
-                data-testid="toggle-all-key-slots-btn"
-                onClick={() => setKeysExpanded((v) => !v)}
-                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-[11px] font-bold text-indigo-600 dark:text-indigo-400 hover:border-indigo-400 cursor-pointer shrink-0"
-              >
-                {keysExpanded ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
-                <span>{keysExpanded ? 'Show Active Key Only' : 'Show All 5 Key Slots'}</span>
-              </button>
+              <div className="flex items-center gap-1.5">
+                {keysExpanded && (
+                  <button
+                    type="button"
+                    onClick={handleResetKeyOrder}
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-[10px] font-bold text-slate-600 dark:text-slate-300 hover:border-indigo-400 cursor-pointer"
+                  >
+                    <RotateCcw className="w-3 h-3" /> Reset Key Order
+                  </button>
+                )}
+                <button
+                  type="button"
+                  data-testid="toggle-all-key-slots-btn"
+                  onClick={() => setKeysExpanded((v) => !v)}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-[11px] font-bold text-indigo-600 dark:text-indigo-400 hover:border-indigo-400 cursor-pointer shrink-0"
+                >
+                  {keysExpanded ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+                  <span>{keysExpanded ? 'Show Active Key Only' : 'Show All 5 Keys & Order'}</span>
+                </button>
+              </div>
             </div>
 
             <div className="space-y-2.5">
-              {visibleSlotIndices.map((idx) => {
-                const val = keys[idx] || '';
-                const isActive = activeKeyIndex === idx;
-                const isRevealed = Boolean(revealedSlots[idx]);
-                const testState = slotTests[idx] || { status: 'idle' };
+              {visibleSlotIndices.map((slotIdx, orderPos) => {
+                const val = keys[slotIdx] || '';
+                const isActive = activeKeyIndex === slotIdx;
+                const isRevealed = Boolean(revealedSlots[slotIdx]);
+                const testState = slotTests[slotIdx] || { status: 'idle' };
                 const hasValue = Boolean(val.trim());
+                const customSlotModels = perKeyModelSequences[slotIdx];
+                const slotModels = getModelsForSlot(slotIdx);
+                const isModelsOpen = expandedKeyModelsSlot === slotIdx;
+                const availableForSlot = GEMINI_MODEL_CATALOG.filter((m) => !slotModels.includes(m.id));
+                const slotPickVal = perKeyModelToAdd[slotIdx] || availableForSlot[0]?.id || '';
 
                 return (
                   <div
-                    key={idx}
-                    data-testid={`gemini-key-slot-${idx + 1}`}
-                    className={`rounded-xl border p-3 transition-all space-y-2 ${
+                    key={slotIdx}
+                    data-testid={`gemini-key-slot-${slotIdx + 1}`}
+                    data-priority-position={orderPos + 1}
+                    className={`rounded-xl border p-3 transition-all space-y-2.5 ${
                       isActive
                         ? 'border-indigo-500 bg-indigo-50/50 dark:bg-indigo-950/25 ring-1 ring-indigo-500/30'
                         : 'border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-950/40'
                     }`}
                   >
                     <div className="flex flex-wrap items-center gap-2">
+                      {keysExpanded && (
+                        <div className="flex items-center gap-0.5 shrink-0">
+                          <span className="w-5 h-5 rounded-md bg-slate-200/80 dark:bg-slate-800 text-[10px] font-mono font-bold text-slate-700 dark:text-slate-200 flex items-center justify-center mr-0.5" title="Fallback Priority">
+                            {orderPos + 1}
+                          </span>
+                          <button
+                            type="button"
+                            aria-label={`Move Key ${slotIdx + 1} up in key fallback sequence`}
+                            data-testid={`move-key-${slotIdx + 1}-up`}
+                            disabled={orderPos === 0}
+                            onClick={() => handleMoveKeyInFallbackOrder(orderPos, -1)}
+                            className="p-1 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-500 hover:text-indigo-600 disabled:opacity-30 cursor-pointer"
+                          >
+                            <ArrowUp className="w-3 h-3" />
+                          </button>
+                          <button
+                            type="button"
+                            aria-label={`Move Key ${slotIdx + 1} down in key fallback sequence`}
+                            data-testid={`move-key-${slotIdx + 1}-down`}
+                            disabled={orderPos === keyFallbackOrder.length - 1}
+                            onClick={() => handleMoveKeyInFallbackOrder(orderPos, 1)}
+                            className="p-1 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-500 hover:text-indigo-600 disabled:opacity-30 cursor-pointer"
+                          >
+                            <ArrowDown className="w-3 h-3" />
+                          </button>
+                        </div>
+                      )}
+
                       <button
                         type="button"
-                        onClick={() => handleSelectActiveSlot(idx)}
+                        onClick={() => handleSelectActiveSlot(slotIdx)}
                         className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-extrabold cursor-pointer shrink-0 transition-all ${
                           isActive
                             ? 'bg-indigo-600 text-white shadow-xs'
                             : 'bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:border-indigo-400'
                         }`}
-                        title={`Set Key #${idx + 1} as Primary Active Key`}
+                        title={`Set Key #${slotIdx + 1} as Primary Active Key`}
                       >
                         {isActive && <Check className="w-3 h-3" />}
-                        <span>Key #{idx + 1}</span>
+                        <span>Key #{slotIdx + 1}</span>
                       </button>
 
-                      <div className="relative flex-1 min-w-[180px]">
+                      <div className="relative flex-1 min-w-[160px]">
                         <input
                           type={isRevealed ? 'text' : 'password'}
-                          aria-label={`Gemini API Key Slot ${idx + 1}`}
+                          aria-label={`Gemini API Key Slot ${slotIdx + 1}`}
                           value={val}
-                          onChange={(e) => handleKeyChange(idx, e.target.value)}
-                          placeholder={`Paste Gemini API key for Slot #${idx + 1} (AIza...)`}
+                          onChange={(e) => handleKeyChange(slotIdx, e.target.value)}
+                          placeholder={`Paste Gemini API key for Slot #${slotIdx + 1} (AIza...)`}
                           className="w-full pl-3 pr-9 py-1.5 rounded-lg border text-xs font-mono"
                           autoComplete="off"
                         />
                         <button
                           type="button"
-                          aria-label={isRevealed ? `Hide Key ${idx + 1}` : `Reveal Key ${idx + 1}`}
-                          onClick={() => setRevealedSlots((p) => ({ ...p, [idx]: !p[idx] }))}
+                          aria-label={isRevealed ? `Hide Key ${slotIdx + 1}` : `Reveal Key ${slotIdx + 1}`}
+                          onClick={() => setRevealedSlots((p) => ({ ...p, [slotIdx]: !p[slotIdx] }))}
                           className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
                         >
                           {isRevealed ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
@@ -254,8 +444,23 @@ export function GeminiVaultModal() {
                       <div className="flex items-center gap-1.5 shrink-0">
                         <button
                           type="button"
+                          data-testid={`configure-key-${slotIdx + 1}-models-btn`}
+                          onClick={() => setExpandedKeyModelsSlot(isModelsOpen ? null : slotIdx)}
+                          className={`inline-flex items-center gap-1 px-2 py-1.5 rounded-lg border text-[11px] font-bold cursor-pointer transition-colors ${
+                            customSlotModels
+                              ? 'border-violet-400 bg-violet-50 dark:bg-violet-950/50 text-violet-700 dark:text-violet-300'
+                              : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:border-indigo-400'
+                          }`}
+                          title="Choose custom models and sequence for this API key"
+                        >
+                          <Layers className="w-3 h-3" />
+                          <span>Models ({slotModels.length})</span>
+                        </button>
+
+                        <button
+                          type="button"
                           disabled={!hasValue || testState.status === 'testing'}
-                          onClick={() => void handleTestSlot(idx)}
+                          onClick={() => void handleTestSlot(slotIdx)}
                           className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-[11px] font-bold text-slate-700 dark:text-slate-200 hover:border-emerald-500 disabled:opacity-40 cursor-pointer"
                         >
                           {testState.status === 'testing' ? (
@@ -268,10 +473,10 @@ export function GeminiVaultModal() {
                         {hasValue && (
                           <button
                             type="button"
-                            aria-label={`Clear Key ${idx + 1}`}
-                            onClick={() => handleKeyChange(idx, '')}
+                            aria-label={`Clear Key ${slotIdx + 1}`}
+                            onClick={() => handleKeyChange(slotIdx, '')}
                             className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-400 hover:text-rose-500 cursor-pointer"
-                            title={`Clear Key #${idx + 1}`}
+                            title={`Clear Key #${slotIdx + 1}`}
                           >
                             <Trash2 className="w-3.5 h-3.5" />
                           </button>
@@ -281,7 +486,12 @@ export function GeminiVaultModal() {
 
                     <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] px-0.5">
                       <span className="font-mono text-slate-500 dark:text-slate-400">
-                        {hasValue ? `Saved: ${maskApiKey(val)}` : 'Empty slot'}
+                        {hasValue ? `Saved: ${maskApiKey(val)}` : 'Empty slot'} ·{' '}
+                        <span className={customSlotModels ? 'text-violet-600 dark:text-violet-400 font-bold' : ''}>
+                          {customSlotModels
+                            ? `Custom chain: ${slotModels.slice(0, 3).join(' → ')}${slotModels.length > 3 ? ` +${slotModels.length - 3}` : ''}`
+                            : 'Using Global Model Sequence'}
+                        </span>
                       </span>
                       {testState.status === 'ok' && (
                         <span className="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400 font-bold">
@@ -294,6 +504,107 @@ export function GeminiVaultModal() {
                         </span>
                       )}
                     </div>
+
+                    {/* Per-Key Model Sequence Configurator */}
+                    {isModelsOpen && (
+                      <div
+                        data-testid={`key-${slotIdx + 1}-model-sequence-editor`}
+                        className="rounded-lg border border-violet-200 dark:border-violet-800/70 bg-white dark:bg-slate-900 p-2.5 space-y-2"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-[11px] font-bold text-violet-700 dark:text-violet-300">
+                            Key #{slotIdx + 1} Model Sequence ({customSlotModels ? 'Custom Override' : 'Inherited from Global'})
+                          </span>
+                          {customSlotModels && (
+                            <button
+                              type="button"
+                              onClick={() => handleResetSlotModelsToGlobal(slotIdx)}
+                              className="text-[10px] font-semibold text-slate-500 hover:text-indigo-600 underline cursor-pointer"
+                            >
+                              Use Global Sequence
+                            </button>
+                          )}
+                        </div>
+
+                        <div className="space-y-1">
+                          {slotModels.map((mId, mIdx) => {
+                            const meta = modelCatalogMap.get(mId);
+                            return (
+                              <div
+                                key={mId}
+                                className="flex items-center justify-between gap-2 px-2 py-1 rounded border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 text-[11px]"
+                              >
+                                <div className="flex items-center gap-1.5 min-w-0">
+                                  <span className="w-4 h-4 rounded bg-violet-100 dark:bg-violet-950 text-violet-700 dark:text-violet-300 text-[9px] font-mono font-bold flex items-center justify-center shrink-0">
+                                    {mIdx + 1}
+                                  </span>
+                                  <span className="font-mono font-semibold truncate text-slate-800 dark:text-slate-100">
+                                    {meta ? meta.name : mId}
+                                  </span>
+                                </div>
+                                <div className="flex items-center gap-1 shrink-0">
+                                  <button
+                                    type="button"
+                                    aria-label={`Move ${mId} up in Key ${slotIdx + 1}`}
+                                    disabled={mIdx === 0}
+                                    onClick={() => handleMoveSlotModel(slotIdx, mIdx, -1)}
+                                    className="p-0.5 rounded border border-slate-200 dark:border-slate-700 text-slate-500 hover:text-indigo-600 disabled:opacity-30 cursor-pointer"
+                                  >
+                                    <ArrowUp className="w-3 h-3" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    aria-label={`Move ${mId} down in Key ${slotIdx + 1}`}
+                                    disabled={mIdx === slotModels.length - 1}
+                                    onClick={() => handleMoveSlotModel(slotIdx, mIdx, 1)}
+                                    className="p-0.5 rounded border border-slate-200 dark:border-slate-700 text-slate-500 hover:text-indigo-600 disabled:opacity-30 cursor-pointer"
+                                  >
+                                    <ArrowDown className="w-3 h-3" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    aria-label={`Remove ${mId} from Key ${slotIdx + 1}`}
+                                    disabled={slotModels.length <= 1}
+                                    onClick={() => handleRemoveSlotModel(slotIdx, mId)}
+                                    className="p-0.5 rounded border border-slate-200 dark:border-slate-700 text-slate-400 hover:text-rose-500 disabled:opacity-30 cursor-pointer"
+                                  >
+                                    <X className="w-3 h-3" />
+                                  </button>
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+
+                        {availableForSlot.length > 0 && (
+                          <div className="flex items-center gap-1.5 pt-0.5 min-w-0">
+                            <select
+                              aria-label={`Select model to add to Key ${slotIdx + 1}`}
+                              data-testid={`key-${slotIdx + 1}-model-select`}
+                              value={slotPickVal}
+                              onChange={(e) =>
+                                setPerKeyModelToAdd((prev) => ({ ...prev, [slotIdx]: e.target.value }))
+                              }
+                              className="flex-1 min-w-0 px-2 py-1 rounded-lg border text-[11px] bg-white dark:bg-slate-900"
+                            >
+                              {availableForSlot.map((m) => (
+                                <option key={m.id} value={m.id}>
+                                  {m.name} ({m.tier === 'free' ? 'Free' : 'Paid'})
+                                </option>
+                              ))}
+                            </select>
+                            <button
+                              type="button"
+                              data-testid={`key-${slotIdx + 1}-add-model-btn`}
+                              onClick={() => handleAddSlotModel(slotIdx, slotPickVal)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-violet-600 text-white text-[11px] font-bold hover:bg-violet-700 cursor-pointer shrink-0"
+                            >
+                              <Plus className="w-3 h-3" /> Add Model
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    )}
                   </div>
                 );
               })}
@@ -305,7 +616,7 @@ export function GeminiVaultModal() {
             <div className="flex items-center justify-between gap-2">
               <h4 className="font-display font-bold text-xs uppercase tracking-wider text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
                 <Cpu className="w-3.5 h-3.5 text-violet-500" />
-                <span>Gemini Model Catalog (Latest 4.0 + Imported 3.x Series)</span>
+                <span>Primary Gemini Model Selector</span>
               </h4>
               <span className="text-[11px] font-mono text-violet-600 dark:text-violet-400 font-bold">
                 {effectiveModelId}
@@ -390,20 +701,23 @@ export function GeminiVaultModal() {
                     updatePreferences({ geminiModel: 'custom', geminiCustomModel: e.target.value })
                   }
                   placeholder="e.g. gemini-4-hydrogen"
-                  className="w-full px-2.5 py-1 rounded-lg border text-[11px] font-mono"
+                  className="w-full px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 text-[11px] font-mono"
                 />
               </div>
             </div>
 
-            {/* Section 3: Custom Auto-Fallback Model Sequence Configurator */}
-            <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 p-3.5 space-y-2.5">
+            {/* Section 3: Freely Selectable & Reorderable Global Auto-Fallback Model Sequence */}
+            <div
+              data-testid="global-fallback-sequence-builder"
+              className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 p-3.5 space-y-3"
+            >
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <div className="text-xs font-bold text-slate-800 dark:text-slate-100">
-                    Custom Auto-Fallback Sequence
+                    Global Model Selector &amp; Auto-Fallback Sequence
                   </div>
                   <div className="text-[10px] text-slate-500 dark:text-slate-400">
-                    Arrange the exact order BELIVER switches models if your primary model fails or hits quota limits.
+                    Freely add, remove, or reorder the exact Gemini models used when stepping through fallback.
                   </div>
                 </div>
                 <button
@@ -415,6 +729,63 @@ export function GeminiVaultModal() {
                 </button>
               </div>
 
+              {/* Add Model Selector Controls */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                {availableToAddGlobally.length > 0 && (
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <select
+                      aria-label="Select Gemini model to add to fallback sequence"
+                      data-testid="global-fallback-model-selector"
+                      value={globalModelToAdd || availableToAddGlobally[0]?.id || ''}
+                      onChange={(e) => setGlobalModelToAdd(e.target.value)}
+                      className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg border text-xs bg-white dark:bg-slate-900"
+                    >
+                      {availableToAddGlobally.map((m) => (
+                        <option key={m.id} value={m.id}>
+                          {m.name} ({m.tier === 'free' ? 'Free' : 'Paid'})
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      data-testid="global-fallback-add-btn"
+                      onClick={() =>
+                        handleAddGlobalFallbackModel(globalModelToAdd || availableToAddGlobally[0]?.id || '')
+                      }
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-indigo-600 text-white text-xs font-bold hover:bg-indigo-700 cursor-pointer shrink-0"
+                    >
+                      <Plus className="w-3.5 h-3.5" /> Add
+                    </button>
+                  </div>
+                )}
+
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <input
+                    type="text"
+                    aria-label="Add custom model ID to fallback sequence"
+                    data-testid="global-fallback-custom-input"
+                    value={globalCustomAdd}
+                    onChange={(e) => setGlobalCustomAdd(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        handleAddGlobalFallbackModel(globalCustomAdd);
+                      }
+                    }}
+                    placeholder="Add custom model ID..."
+                    className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg border text-xs font-mono bg-white dark:bg-slate-900"
+                  />
+                  <button
+                    type="button"
+                    disabled={!globalCustomAdd.trim()}
+                    onClick={() => handleAddGlobalFallbackModel(globalCustomAdd)}
+                    className="px-2.5 py-1.5 rounded-lg border border-indigo-300 dark:border-indigo-700 text-indigo-600 dark:text-indigo-400 text-xs font-bold disabled:opacity-40 cursor-pointer shrink-0"
+                  >
+                    + Custom
+                  </button>
+                </div>
+              </div>
+
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
                 {fallbackOrder.map((id, idx) => {
                   const meta = modelCatalogMap.get(id);
@@ -422,6 +793,8 @@ export function GeminiVaultModal() {
                   return (
                     <div
                       key={id}
+                      data-testid={`global-fallback-item-${idx}`}
+                      data-model-id={id}
                       className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-[11px]"
                     >
                       <div className="flex items-center gap-2 min-w-0">
@@ -462,31 +835,54 @@ export function GeminiVaultModal() {
                         >
                           <ArrowDown className="w-3 h-3" />
                         </button>
+                        <button
+                          type="button"
+                          aria-label={`Remove ${id} from fallback chain`}
+                          disabled={fallbackOrder.length <= 1}
+                          onClick={() => handleRemoveGlobalFallbackModel(id)}
+                          className="p-1 rounded border border-slate-200 dark:border-slate-700 text-slate-400 hover:text-rose-500 disabled:opacity-30 cursor-pointer"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
                       </div>
                     </div>
                   );
                 })}
               </div>
 
-              {/* Effective Live Chain Preview */}
-              <div className="pt-1 text-[11px] text-slate-600 dark:text-slate-300 flex flex-wrap items-center gap-1.5">
-                <span className="font-bold text-slate-500">Live Chain:</span>
-                {fallbackChain.slice(0, 6).map((m, idx) => (
-                  <React.Fragment key={m}>
-                    <span
-                      className={`px-1.5 py-0.5 rounded font-mono text-[10px] ${
-                        idx === 0
-                          ? 'bg-indigo-600 text-white font-bold'
-                          : 'bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700'
-                      }`}
-                    >
-                      {m}
+              {/* Effective Live Key + Model Execution Plan */}
+              <div className="pt-2 border-t border-slate-200 dark:border-slate-800 space-y-1.5">
+                <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                  Live Execution Fallback Plan (Key Sequence + Models Inside)
+                </div>
+                <div
+                  data-testid="live-key-model-plan"
+                  className="flex flex-wrap items-center gap-1.5 text-[10px]"
+                >
+                  {livePlan.filter((p) => p.hasKey).length > 0 ? (
+                    livePlan
+                      .filter((p) => p.hasKey)
+                      .map((entry, idx, arr) => (
+                        <React.Fragment key={entry.slotIndex}>
+                          <span className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-white dark:bg-slate-900 border border-indigo-200 dark:border-indigo-800 font-mono">
+                            <strong className="text-indigo-600 dark:text-indigo-400">
+                              Key #{entry.slotNumber}
+                            </strong>
+                            <span className="text-slate-500">
+                              [{entry.models.slice(0, 3).join(' → ')}
+                              {entry.models.length > 3 ? ` +${entry.models.length - 3}` : ''}]
+                            </span>
+                          </span>
+                          {idx < arr.length - 1 && <span className="text-slate-400 font-bold">➔</span>}
+                        </React.Fragment>
+                      ))
+                  ) : (
+                    <span className="text-slate-500 dark:text-slate-400 font-mono">
+                      Server Key [{fallbackChain.slice(0, 4).join(' → ')}
+                      {fallbackChain.length > 4 ? ` +${fallbackChain.length - 4}` : ''}]
                     </span>
-                    {idx < Math.min(fallbackChain.length, 6) - 1 && (
-                      <span className="text-slate-400">→</span>
-                    )}
-                  </React.Fragment>
-                ))}
+                  )}
+                </div>
               </div>
             </div>
           </section>
@@ -495,7 +891,7 @@ export function GeminiVaultModal() {
         {/* Footer */}
         <div className="px-5 py-3 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2 shrink-0 bg-slate-50/60 dark:bg-slate-950/40">
           <span className="text-[11px] text-slate-500">
-            Keys are stored locally in your browser IndexedDB vault and never hardcoded.
+            Keys &amp; sequences are stored locally in your browser IndexedDB vault and never hardcoded.
           </span>
           <button
             type="button"

@@ -13,6 +13,7 @@ export interface NativeBrowserStateEvent {
   isSecure: boolean;
   desktopMode: boolean;
   adBlockEnabled?: boolean;
+  privateDnsProvider?: string;
   blockedCount?: number;
   error?: string;
 }
@@ -94,6 +95,38 @@ interface BeliverBrowserPluginInterface {
   stopLoading(options: { tabId: string }): Promise<void>;
   setDesktopMode(options: { tabId: string; enabled: boolean }): Promise<void>;
   setAdBlockEnabled(options: { enabled: boolean }): Promise<void>;
+  setShieldConfig(options: {
+    enabled: boolean;
+    mode: string;
+    categories: {
+      ads: boolean;
+      trackers: boolean;
+      popups: boolean;
+      cookieBanners: boolean;
+      distractions: boolean;
+    };
+    allowlistedHosts: string[];
+    customBlockedHosts: string[];
+  }): Promise<void>;
+  setPrivateDnsConfig(options: {
+    provider: string;
+    dohUrl: string;
+    hostname: string;
+  }): Promise<{ provider: string; dohUrl: string; hostname: string }>;
+  testPrivateDnsConnection(options: {
+    provider: string;
+    dohUrl: string;
+    hostname: string;
+  }): Promise<{
+    ok: boolean;
+    provider?: string;
+    hostname?: string;
+    dohUrl?: string;
+    latencyMs?: number;
+    resolvedIp?: string;
+    adTestBlocked?: boolean;
+    error?: string;
+  }>;
   extractPageContent(options: { tabId: string }): Promise<ExtractedWebPagePayload>;
   clearAllHistory(): Promise<void>;
   clearCookiesAndData(): Promise<void>;
@@ -132,6 +165,10 @@ interface BeliverBrowserPluginInterface {
   addListener(
     eventName: 'memoryPressure',
     listenerFunc: (event: NativeMemoryPressureEvent) => void
+  ): Promise<PluginListenerHandle>;
+  addListener(
+    eventName: 'browserResumed',
+    listenerFunc: () => void
   ): Promise<PluginListenerHandle>;
 }
 
@@ -229,6 +266,66 @@ export function nativeBrowserSetDesktopMode(tabId: string, enabled: boolean): vo
 export function nativeBrowserSetAdBlock(enabled: boolean): void {
   if (!isNativeBrowserAvailable()) return;
   void BeliverBrowser.setAdBlockEnabled({ enabled }).catch(() => {});
+}
+
+export function nativeBrowserSetShieldConfig(options: {
+  enabled: boolean;
+  mode: string;
+  categories: {
+    ads: boolean;
+    trackers: boolean;
+    popups: boolean;
+    cookieBanners: boolean;
+    distractions: boolean;
+  };
+  allowlistedHosts: string[];
+  customBlockedHosts: string[];
+}): void {
+  if (!isNativeBrowserAvailable()) return;
+  void BeliverBrowser.setShieldConfig(options).catch(() => {
+    void BeliverBrowser.setAdBlockEnabled({ enabled: options.enabled }).catch(() => {});
+  });
+}
+
+export function nativeBrowserSetPrivateDns(options: {
+  provider: string;
+  dohUrl: string;
+  hostname: string;
+}): void {
+  if (!isNativeBrowserAvailable()) return;
+  void BeliverBrowser.setPrivateDnsConfig({
+    provider: options.provider || 'off',
+    dohUrl: options.dohUrl || '',
+    hostname: options.hostname || '',
+  }).catch(() => {});
+}
+
+export async function nativeBrowserTestPrivateDns(options: {
+  provider: string;
+  dohUrl: string;
+  hostname: string;
+}): Promise<{
+  ok: boolean;
+  latencyMs: number;
+  resolvedIp?: string;
+  adTestBlocked?: boolean;
+  error?: string;
+}> {
+  if (!isNativeBrowserAvailable()) {
+    return { ok: false, latencyMs: 0, error: 'Native Android bridge unavailable' };
+  }
+  try {
+    const res = await BeliverBrowser.testPrivateDnsConnection(options);
+    return {
+      ok: Boolean(res?.ok),
+      latencyMs: typeof res?.latencyMs === 'number' ? res.latencyMs : 0,
+      resolvedIp: typeof res?.resolvedIp === 'string' ? res.resolvedIp : undefined,
+      adTestBlocked: typeof res?.adTestBlocked === 'boolean' ? res.adTestBlocked : undefined,
+      error: typeof res?.error === 'string' ? res.error : undefined,
+    };
+  } catch {
+    return { ok: false, latencyMs: 0, error: 'Private DNS connection test failed' };
+  }
 }
 
 export async function nativeBrowserExtractPage(
@@ -468,6 +565,28 @@ export function subscribeNativeBrowserContextLink(
   let disposed = false;
 
   void BeliverBrowser.addListener('browserContextLink', listener).then((h) => {
+    if (disposed) {
+      void h.remove();
+    } else {
+      handle = h;
+    }
+  });
+
+  return () => {
+    disposed = true;
+    if (handle) {
+      void handle.remove();
+      handle = null;
+    }
+  };
+}
+
+export function subscribeNativeBrowserResumed(listener: () => void): () => void {
+  if (!isNativeBrowserAvailable()) return () => {};
+  let handle: PluginListenerHandle | null = null;
+  let disposed = false;
+
+  void BeliverBrowser.addListener('browserResumed', listener).then((h) => {
     if (disposed) {
       void h.remove();
     } else {

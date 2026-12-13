@@ -23,8 +23,14 @@ import {
   nativeBrowserHideAll,
   nativeBrowserHideTab,
   nativeBrowserTrimMemory,
+  subscribeNativeBrowserResumed,
   syncNativeBrowserSlot,
 } from '../../lib/canvasBrowserBridge';
+import {
+  resolveGlobalNativeWebViewHideState,
+  resolveNativeTabCleanupKeys,
+  resolveSlotNativeWebViewAction,
+} from '../../lib/nativeWebViewLifecycle';
 import {
   evaluateWindowLifecyclePlan,
   getWindowActivitySnapshot,
@@ -101,14 +107,20 @@ function SinglePersistentWebDriveHost({
   tab,
   lifecycleTier,
   occludedByModal,
+  aiDrawerOpen,
+  appBackgrounded,
   nativeOverlayLocked,
   layoutTransformActive,
+  nativeResumeTick,
 }: {
   tab: CanvasTab;
   lifecycleTier: WindowLifecycleTier;
   occludedByModal: boolean;
+  aiDrawerOpen: boolean;
+  appBackgrounded: boolean;
   nativeOverlayLocked: boolean;
   layoutTransformActive: boolean;
+  nativeResumeTick: number;
 }) {
   const { canvasWorkspace } = useStudy();
   const [slotReg, setSlotReg] = useState<WebDriveSlotRegistration | null>(() =>
@@ -137,6 +149,8 @@ function SinglePersistentWebDriveHost({
   const wasVisibleRef = useRef<boolean>(false);
   const activeNativeKeyRef = useRef<string | null>(null);
   const lastNativeSyncSigRef = useRef<string>('');
+  const prevForceHiddenRef = useRef<boolean>(false);
+  const prevResumeTickRef = useRef<number>(nativeResumeTick);
   const savedView = canvasWorkspace.tabViewStates?.[tab.id];
 
   const fallbackEmbedSrc = useMemo(() => {
@@ -388,65 +402,89 @@ function SinglePersistentWebDriveHost({
   useEffect(() => {
     if (!isNativeBrowserAvailable()) return;
 
-    const shouldShowNative =
-      useNativeWebView &&
-      isVisible &&
-      Boolean(slotRect) &&
-      !occludedByModal &&
-      !nativeOverlayLocked &&
-      !layoutTransformActive &&
-      interactive &&
-      Boolean(effectiveEmbedSrc);
+    const currentlyForceHidden =
+      occludedByModal ||
+      aiDrawerOpen ||
+      nativeOverlayLocked ||
+      layoutTransformActive ||
+      appBackgrounded;
 
-    if (!shouldShowNative || !slotRect) {
-      if (activeNativeKeyRef.current) {
-        nativeBrowserHideTab(activeNativeKeyRef.current);
-        activeNativeKeyRef.current = null;
-      }
+    // Reset cached sync signature when returning from global hide or Android onResume
+    // so identical viewport coordinates still re-apply visibility to native views.
+    if (
+      (prevForceHiddenRef.current && !currentlyForceHidden) ||
+      prevResumeTickRef.current !== nativeResumeTick
+    ) {
       lastNativeSyncSigRef.current = '';
-      nativeBrowserHideTab(tab.id);
-      return;
     }
+    prevForceHiddenRef.current = currentlyForceHidden;
+    prevResumeTickRef.current = nativeResumeTick;
 
-    const clipped = computeNativeWebViewRect({
-      slotLeft: slotRect.left,
-      slotTop: slotRect.top,
-      slotWidth: slotRect.width,
-      slotHeight: slotRect.height,
-      stageLeft: slotRect.stageLeft,
-      stageTop: slotRect.stageTop,
-      stageRight: slotRect.stageRight,
-      stageBottom: slotRect.stageBottom,
-      viewportWidth: window.innerWidth,
-      viewportHeight: window.innerHeight,
+    const clipped = slotRect
+      ? computeNativeWebViewRect({
+          slotLeft: slotRect.left,
+          slotTop: slotRect.top,
+          slotWidth: slotRect.width,
+          slotHeight: slotRect.height,
+          stageLeft: slotRect.stageLeft,
+          stageTop: slotRect.stageTop,
+          stageRight: slotRect.stageRight,
+          stageBottom: slotRect.stageBottom,
+          viewportWidth: window.innerWidth,
+          viewportHeight: window.innerHeight,
+        })
+      : { x: 0, y: 0, width: 0, height: 0, visible: false };
+
+    const textZoom = Math.round(effectiveZoom * 100);
+    const desktopMode = Boolean(slotReg?.desktopMode);
+    const cornerRadius = slotRect?.isFloatingSlot ? 14 : 0;
+    const nextSyncSig = slotRect
+      ? `${effectiveNativeKey}|${effectiveEmbedSrc}|${clipped.x},${clipped.y},${clipped.width},${clipped.height}|${window.innerWidth}x${window.innerHeight}|${slotRect.zIndex}|${textZoom}|${desktopMode ? 1 : 0}|${cornerRadius}|${slotRect.occluderSig}`
+      : '';
+
+    const decision = resolveSlotNativeWebViewAction({
+      useNativeWebView,
+      isVisible,
+      hasSlotRect: Boolean(slotRect),
+      occludedByModal,
+      aiDrawerOpen,
+      nativeOverlayLocked,
+      layoutTransformActive,
+      appBackgrounded,
+      interactive,
+      embedSrc: effectiveEmbedSrc,
+      clippedVisible: clipped.visible,
+      activeNativeKey: activeNativeKeyRef.current,
+      targetNativeKey: effectiveNativeKey,
+      lastSyncSig: lastNativeSyncSigRef.current,
+      nextSyncSig,
     });
 
-    // If switching between inner tabs in the same browser pane, immediately hide the previous inner tab's native WebView
-    if (activeNativeKeyRef.current && activeNativeKeyRef.current !== effectiveNativeKey) {
-      nativeBrowserHideTab(activeNativeKeyRef.current);
-      lastNativeSyncSigRef.current = '';
-    }
-
-    if (!clipped.visible) {
-      nativeBrowserHideTab(effectiveNativeKey);
+    if (decision.kind === 'hide') {
+      for (const k of decision.keysToHide) {
+        nativeBrowserHideTab(k);
+      }
+      if (tab.id && !decision.keysToHide.includes(tab.id)) {
+        nativeBrowserHideTab(tab.id);
+      }
       activeNativeKeyRef.current = null;
       lastNativeSyncSigRef.current = '';
       return;
     }
 
-    activeNativeKeyRef.current = effectiveNativeKey;
-
-    const textZoom = Math.round(effectiveZoom * 100);
-    const desktopMode = Boolean(slotReg?.desktopMode);
-    const cornerRadius = slotRect.isFloatingSlot ? 14 : 0;
-    const syncSig = `${effectiveNativeKey}|${effectiveEmbedSrc}|${clipped.x},${clipped.y},${clipped.width},${clipped.height}|${window.innerWidth}x${window.innerHeight}|${slotRect.zIndex}|${textZoom}|${desktopMode ? 1 : 0}|${cornerRadius}|${slotRect.occluderSig}`;
-    if (lastNativeSyncSigRef.current === syncSig) {
+    if (decision.kind === 'skip' || !slotRect) {
       return;
     }
-    lastNativeSyncSigRef.current = syncSig;
+
+    if (decision.hidePreviousKey) {
+      nativeBrowserHideTab(decision.hidePreviousKey);
+    }
+
+    activeNativeKeyRef.current = decision.syncKey;
+    lastNativeSyncSigRef.current = decision.syncSig;
 
     syncNativeBrowserSlot({
-      tabId: effectiveNativeKey,
+      tabId: decision.syncKey,
       url: effectiveEmbedSrc,
       x: clipped.x,
       y: clipped.y,
@@ -469,33 +507,40 @@ function SinglePersistentWebDriveHost({
     isVisible,
     slotRect,
     occludedByModal,
+    aiDrawerOpen,
     nativeOverlayLocked,
     layoutTransformActive,
+    appBackgrounded,
     interactive,
     effectiveZoom,
     slotReg?.desktopMode,
+    nativeResumeTick,
   ]);
 
   // Release native Android Chromium WebView memory immediately when this host sleeps or closes,
   // while PRESERVING persisted inner tabs in localStorage so waking up resumes the exact last task!
   // (Genuine permanent tab closes clean up localStorage in the parent PersistentWebDriveLayer.)
   useEffect(() => {
+    const isWebKind = tab.kind === 'web';
     return () => {
       if (isNativeBrowserAvailable()) {
-        const persisted = readBrowserPaneTabs(tab.id);
-        for (const inner of persisted.tabs) {
-          if (!consumeInnerTabTransferredFlag(inner.id)) {
-            nativeBrowserCloseTab(inner.id);
-          }
+        const persistedIds = isWebKind ? readBrowserPaneTabs(tab.id).tabs.map((inner) => inner.id) : [];
+        const plan = resolveNativeTabCleanupKeys({
+          tabId: tab.id,
+          persistedInnerIds: persistedIds,
+          activeNativeKey: activeNativeKeyRef.current,
+          prefix: makeNativeBrowserTabPrefix(tab.id),
+          isTransferred: consumeInnerTabTransferredFlag,
+        });
+        for (const key of plan.individualKeysToClose) {
+          nativeBrowserCloseTab(key);
         }
-        if (activeNativeKeyRef.current && !consumeInnerTabTransferredFlag(activeNativeKeyRef.current)) {
-          nativeBrowserCloseTab(activeNativeKeyRef.current);
+        if (plan.closePrefix) {
+          nativeBrowserCloseByPrefix(makeNativeBrowserTabPrefix(tab.id));
         }
-        nativeBrowserCloseByPrefix(makeNativeBrowserTabPrefix(tab.id));
-        nativeBrowserCloseTab(tab.id);
       }
     };
-  }, [tab.id]);
+  }, [tab.id, tab.kind]);
 
   // Restore scroll position on initial load AND whenever returning from hidden/off-screen state
   useEffect(() => {
@@ -630,19 +675,31 @@ export function PersistentWebDriveLayer() {
     hasActiveNativeWebViewOverlayLock()
   );
 
+  const [appBackgrounded, setAppBackgrounded] = useState<boolean>(
+    () => typeof document !== 'undefined' && document.visibilityState === 'hidden'
+  );
+  const [nativeResumeTick, setNativeResumeTick] = useState<number>(0);
+
   const layoutTransformActive = dividerDragActive || windowTransformActive;
 
-  const occluded =
-    activeSection !== 'canvas' ||
-    aiDrawerOpen ||
-    settingsModalOpen ||
-    backupModalOpen ||
-    geminiVaultOpen ||
-    pomodoroOverlayOpen ||
-    windowNavigatorOpen ||
-    canvasOverlayOpen ||
-    externalOverlayOpen ||
-    launchpadMode !== 'closed';
+  // Item #18: Do NOT hide live background Drive/Web panes when AI Assist opens so the blurred
+  // AI Assist glass backdrop softly displays the real workspace content on Web; however, native
+  // Android WebViews live in an Activity overlay above HTML so they MUST hide during AI Assist.
+  const { occludedByModal: occluded, shouldHideAllNative } = resolveGlobalNativeWebViewHideState({
+    activeSection,
+    settingsModalOpen,
+    backupModalOpen,
+    geminiVaultOpen,
+    pomodoroOverlayOpen,
+    launchpadMode,
+    windowNavigatorOpen,
+    canvasOverlayOpen,
+    externalOverlayOpen,
+    aiDrawerOpen,
+    nativeMenuOverlayLocked,
+    layoutTransformActive,
+    appBackgrounded,
+  });
 
   useEffect(() => {
     const syncLocks = () => {
@@ -681,14 +738,11 @@ export function PersistentWebDriveLayer() {
 
   // Immediately hide all native Android WebViews whenever any BELIVER overlay/modal/drawer/menu/transform opens or section switches
   useEffect(() => {
-    if ((occluded || nativeMenuOverlayLocked || layoutTransformActive) && isNativeBrowserAvailable()) {
+    if (shouldHideAllNative && isNativeBrowserAvailable()) {
       nativeBrowserHideAll();
     }
-  }, [occluded, nativeMenuOverlayLocked, layoutTransformActive]);
+  }, [shouldHideAllNative]);
 
-  const [appBackgrounded, setAppBackgrounded] = useState<boolean>(
-    () => typeof document !== 'undefined' && document.visibilityState === 'hidden'
-  );
   const [deviceMemory, setDeviceMemory] = useState<DeviceMemorySnapshot>(() =>
     getDeviceMemorySnapshot()
   );
@@ -709,12 +763,17 @@ export function PersistentWebDriveLayer() {
     const unsubInnerActivity = subscribeInnerBrowserActivity(() => {
       setInnerActivityVersion((v) => v + 1);
     });
+    const unsubNativeResumed = subscribeNativeBrowserResumed(() => {
+      setNativeResumeTick((v) => v + 1);
+    });
     const onVisChange = () => {
       const hidden = document.visibilityState === 'hidden';
       setAppBackgrounded(hidden);
       setLifecycleClockMs(Date.now());
       if (hidden && isNativeBrowserAvailable()) {
         nativeBrowserHideAll();
+      } else if (!hidden) {
+        setNativeResumeTick((v) => v + 1);
       }
     };
     document.addEventListener('visibilitychange', onVisChange);
@@ -722,6 +781,7 @@ export function PersistentWebDriveLayer() {
       unsubTelemetry();
       unsubActivity();
       unsubInnerActivity();
+      unsubNativeResumed();
       document.removeEventListener('visibilitychange', onVisChange);
     };
   }, []);
@@ -881,8 +941,11 @@ export function PersistentWebDriveLayer() {
           tab={tab}
           lifecycleTier={lifecyclePlan.tierByTabId[tab.id] || 'foreground'}
           occludedByModal={occluded}
+          aiDrawerOpen={aiDrawerOpen}
+          appBackgrounded={appBackgrounded}
           nativeOverlayLocked={nativeMenuOverlayLocked}
           layoutTransformActive={layoutTransformActive}
+          nativeResumeTick={nativeResumeTick}
         />
       ))}
     </div>

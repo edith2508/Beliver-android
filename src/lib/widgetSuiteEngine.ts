@@ -136,13 +136,47 @@ export interface StreakPulseSummary {
   minutesToProtect: number;
 }
 
+export type AndroidChecklistSection = 'fresh' | 'revision' | 'dues';
+
+export type AndroidChecklistItemKind =
+  | 'fresh_topic'
+  | 'today_revision'
+  | 'overdue_topic'
+  | 'overdue_revision'
+  | 'custom';
+
+export interface AndroidChecklistWidgetItem {
+  id: string;
+  section: AndroidChecklistSection;
+  kind: AndroidChecklistItemKind;
+  topicId?: string;
+  customId?: string;
+  title: string;
+  meta: string;
+  done: boolean;
+}
+
+export interface AndroidWidgetChecklistAction {
+  actionId: string;
+  itemId: string;
+  kind: AndroidChecklistItemKind;
+  topicId?: string;
+  customId?: string;
+  targetDone: boolean;
+  timestamp: number;
+}
+
 export interface AndroidScheduledTopicLite {
+  id: string;
   chapter: string;
   subjectCode: string;
   completed: boolean;
   assignedDate: string;
+  completionDate: string;
+  hours: number;
   revisionDates: string[];
   revisionLevel: number;
+  revisedToday: boolean;
 }
 
 export interface AndroidBackgroundBriefSnapshot {
@@ -153,10 +187,16 @@ export interface AndroidBackgroundBriefSnapshot {
   requiredDailyPace: number;
   dueRevisions: number;
   dueTopics: number;
+  freshTodayCount: number;
+  revisionsTodayCount: number;
+  overdueCount: number;
+  totalTopicsCount: number;
+  completedTopicsCount: number;
   flashcardsDue: number;
   streakDays: number;
   focusMinutes: number;
   updatedDateISO: string;
+  checklistItems: AndroidChecklistWidgetItem[];
   checklistLines: string[];
   revisionQueueLines: string[];
   pinnedStickyText: string;
@@ -564,6 +604,171 @@ export function writeWidgetLayoutConfig(cfg: WidgetLayoutConfig): void {
   }
 }
 
+// ─── Ordered 3-Section Today's Study Checklist (Fresh -> Revisions -> Dues) ───
+
+/**
+ * Pure builder for the upgraded Today's Study Checklist widget:
+ * 1. Today's Fresh Topics (top) — all topics scheduled for today + completed today
+ * 2. Today's Revisions (middle) — all revisions due today + revised today
+ * 3. Dues (bottom) — all overdue fresh topics + all overdue revisions
+ * Returns ALL items (no 4-line truncation) with real topicIds for two-way checkmark sync.
+ */
+export function buildOrderedTodayWidgetChecklist(
+  topics: SyllabusTopic[],
+  subjects: Subject[],
+  customItems: CustomChecklistItem[],
+  todayISO: string
+): {
+  fresh: AndroidChecklistWidgetItem[];
+  revisions: AndroidChecklistWidgetItem[];
+  dues: AndroidChecklistWidgetItem[];
+  allItems: AndroidChecklistWidgetItem[];
+  total: number;
+  completed: number;
+  remaining: number;
+} {
+  const subMap = new Map(subjects.map((s) => [s.id, s.code || s.name]));
+  const fresh: AndroidChecklistWidgetItem[] = [];
+  const revisions: AndroidChecklistWidgetItem[] = [];
+  const dues: AndroidChecklistWidgetItem[] = [];
+
+  for (const t of topics) {
+    const subCode = (subMap.get(t.subjectId) || 'SUB').slice(0, 12);
+    const hoursTag = t.hours > 0 ? `${t.hours}h` : '';
+
+    if (!t.completed) {
+      if (t.assignedDate === todayISO) {
+        fresh.push({
+          id: `fresh:${t.id}`,
+          section: 'fresh',
+          kind: 'fresh_topic',
+          topicId: t.id,
+          title: t.chapter,
+          meta: hoursTag ? `${subCode} · ${hoursTag}` : subCode,
+          done: false,
+        });
+      } else if (t.assignedDate && t.assignedDate < todayISO) {
+        const daysLate = Math.max(1, diffDaysISO(t.assignedDate, todayISO));
+        dues.push({
+          id: `due-topic:${t.id}`,
+          section: 'dues',
+          kind: 'overdue_topic',
+          topicId: t.id,
+          title: t.chapter,
+          meta: `${subCode} · Overdue ${daysLate}d`,
+          done: false,
+        });
+      }
+      continue;
+    }
+
+    // Completed topic: if freshly completed today, show checked in Section 1 (Fresh Topics)
+    if (t.completionDate === todayISO) {
+      fresh.push({
+        id: `fresh:${t.id}`,
+        section: 'fresh',
+        kind: 'fresh_topic',
+        topicId: t.id,
+        title: t.chapter,
+        meta: hoursTag ? `${subCode} · ${hoursTag} · Done` : `${subCode} · Done`,
+        done: true,
+      });
+    }
+
+    // Check revision schedule for Section 2 (Today's Revisions) vs Section 3 (Dues)
+    const dueRevDates = (t.revisionDates || []).filter((d) => d <= todayISO).sort();
+    const revisedToday = (t.revisionHistory || []).some((h) => h.date === todayISO);
+
+    if (dueRevDates.length > 0) {
+      const earliest = dueRevDates[0];
+      const nextCycle = `R${(t.revisionLevel || 0) + 1}`;
+      if (earliest < todayISO) {
+        const daysLate = Math.max(1, diffDaysISO(earliest, todayISO));
+        dues.push({
+          id: `due-rev:${t.id}`,
+          section: 'dues',
+          kind: 'overdue_revision',
+          topicId: t.id,
+          title: t.chapter,
+          meta: `${subCode} · ${nextCycle} · Overdue ${daysLate}d`,
+          done: false,
+        });
+      } else {
+        revisions.push({
+          id: `rev:${t.id}`,
+          section: 'revision',
+          kind: 'today_revision',
+          topicId: t.id,
+          title: t.chapter,
+          meta: `${subCode} · ${nextCycle}`,
+          done: false,
+        });
+      }
+    } else if (revisedToday) {
+      revisions.push({
+        id: `rev:${t.id}`,
+        section: 'revision',
+        kind: 'today_revision',
+        topicId: t.id,
+        title: t.chapter,
+        meta: `${subCode} · R${Math.max(1, t.revisionLevel || 1)} · Revised`,
+        done: true,
+      });
+    }
+  }
+
+  // Include user's custom checklist tasks (today under Fresh, carry-over under Dues)
+  for (const c of pruneOldChecklistItems(customItems, todayISO)) {
+    if (c.dateISO < todayISO && !c.done) {
+      dues.push({
+        id: `custom:${c.id}`,
+        section: 'dues',
+        kind: 'custom',
+        customId: c.id,
+        title: c.text,
+        meta: `Task · Overdue (${c.dateISO.slice(5)})`,
+        done: false,
+      });
+    } else {
+      fresh.push({
+        id: `custom:${c.id}`,
+        section: 'fresh',
+        kind: 'custom',
+        customId: c.id,
+        title: c.text,
+        meta: c.done ? 'Quick task · Done' : 'Quick task',
+        done: c.done,
+      });
+    }
+  }
+
+  // Within each section, show unchecked items first, then checked items
+  const sortInSection = (list: AndroidChecklistWidgetItem[]) =>
+    list.sort((a, b) => Number(a.done) - Number(b.done) || a.title.localeCompare(b.title));
+
+  sortInSection(fresh);
+  sortInSection(revisions);
+  // In Dues: overdue topics then overdue revisions
+  dues.sort((a, b) => {
+    const rank = (k: AndroidChecklistItemKind) =>
+      k === 'overdue_topic' ? 0 : k === 'overdue_revision' ? 1 : 2;
+    return Number(a.done) - Number(b.done) || rank(a.kind) - rank(b.kind) || a.title.localeCompare(b.title);
+  });
+
+  const allItems = [...fresh, ...revisions, ...dues];
+  const total = allItems.length;
+  const completed = allItems.filter((i) => i.done).length;
+  return {
+    fresh,
+    revisions,
+    dues,
+    allItems,
+    total,
+    completed,
+    remaining: total - completed,
+  };
+}
+
 // ─── Native Android Multi-Day Background Brief & Multi-Widget Snapshot ────────
 
 export function buildAndroidBackgroundBriefSnapshot(input: {
@@ -582,7 +787,7 @@ export function buildAndroidBackgroundBriefSnapshot(input: {
   customChecklist: CustomChecklistItem[];
 }): AndroidBackgroundBriefSnapshot {
   const subMap = new Map(input.subjects.map((s) => [s.id, s.code || s.name]));
-  const checklist = buildTodayChecklistItems(
+  const orderedChecklist = buildOrderedTodayWidgetChecklist(
     input.topics,
     input.subjects,
     input.customChecklist,
@@ -596,11 +801,15 @@ export function buildAndroidBackgroundBriefSnapshot(input: {
     (t) => !t.completed && Boolean(t.assignedDate) && t.assignedDate <= input.todayISO
   ).length;
 
-  const checklistLines = checklist.entries
-    .slice(0, 5)
-    .map((e) => `${e.done ? '✓' : '☐'} ${e.title} (${e.meta})`);
+  const freshTodayCount = orderedChecklist.fresh.filter((i) => !i.done).length;
+  const revisionsTodayCount = orderedChecklist.revisions.filter((i) => !i.done).length;
+  const overdueCount = orderedChecklist.dues.filter((i) => !i.done).length;
 
-  const revisionQueue = buildDailyRevisionQueue(input.topics, input.subjects, input.todayISO, 4);
+  const checklistLines = orderedChecklist.allItems.map(
+    (item) => `${item.done ? '✓' : '☐'} ${item.title} (${item.meta})`
+  );
+
+  const revisionQueue = buildDailyRevisionQueue(input.topics, input.subjects, input.todayISO, 12);
   const revisionQueueLines = revisionQueue.map((item) => {
     const tag =
       item.status === 'overdue'
@@ -614,19 +823,24 @@ export function buildAndroidBackgroundBriefSnapshot(input: {
   const sortedStickies = sortStickyNotes(input.stickyNotes);
   const topSticky = sortedStickies[0];
 
-  // Compact list of active topics so native Android BroadcastReceiver can recompute
-  // fresh due/overdue counts on future mornings even when the app hasn't been opened for days.
+  // Full untruncated active topic list (up to 400 topics) so native Android widgets
+  // always compute 100% real, accurate counts and 3-section checklists even after midnight.
   const scheduledTopics: AndroidScheduledTopicLite[] = input.topics
-    .filter((t) => (t.completed && (t.revisionDates || []).length > 0) || (!t.completed && Boolean(t.assignedDate)))
-    .slice(0, 60)
+    .slice(0, 400)
     .map((t) => ({
-      chapter: t.chapter.slice(0, 48),
-      subjectCode: (subMap.get(t.subjectId) || 'SUB').slice(0, 10),
+      id: t.id,
+      chapter: t.chapter.slice(0, 80),
+      subjectCode: (subMap.get(t.subjectId) || 'SUB').slice(0, 12),
       completed: t.completed,
       assignedDate: t.assignedDate || '',
-      revisionDates: (t.revisionDates || []).slice(0, 6),
+      completionDate: t.completionDate || '',
+      hours: Number.isFinite(t.hours) ? t.hours : 0,
+      revisionDates: (t.revisionDates || []).slice(0, 12),
       revisionLevel: t.revisionLevel || 0,
+      revisedToday: (t.revisionHistory || []).some((h) => h.date === input.todayISO),
     }));
+
+  const completedTopicsCount = input.topics.filter((t) => t.completed).length;
 
   return {
     examTitle: input.examTitle || 'BELIVER Study Brief',
@@ -636,10 +850,16 @@ export function buildAndroidBackgroundBriefSnapshot(input: {
     requiredDailyPace: Number((input.requiredDailyPace || 0).toFixed(1)),
     dueRevisions,
     dueTopics,
+    freshTodayCount,
+    revisionsTodayCount,
+    overdueCount,
+    totalTopicsCount: input.topics.length,
+    completedTopicsCount,
     flashcardsDue: Math.max(0, input.flashcardsDue || 0),
     streakDays: Math.max(0, input.streakDays || 0),
     focusMinutes: Math.max(0, input.focusMinutes || 0),
     updatedDateISO: input.todayISO,
+    checklistItems: orderedChecklist.allItems,
     checklistLines,
     revisionQueueLines,
     pinnedStickyText: topSticky ? topSticky.text.slice(0, 220) : '',

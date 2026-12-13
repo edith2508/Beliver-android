@@ -11,6 +11,7 @@ import {
   X,
 } from 'lucide-react';
 import { useStudy } from '../../context/StudyContext';
+import { NumericDraftInput } from '../common/NumericDraftInput';
 import {
   computeQuestStats,
   QUEST_STEP_KIND_META,
@@ -669,18 +670,18 @@ export function CanvasQuestStudioModal({ open, onClose }: CanvasQuestStudioModal
                             </div>
 
                             <div className="sm:col-span-1">
-                              <input
-                                type="number"
+                              <NumericDraftInput
                                 min={1}
                                 max={240}
+                                fallback={10}
                                 value={step.estimatedMins}
-                                onChange={(e) =>
+                                onValueChange={(next) =>
                                   updateQuestStep(activeQuest.id, step.id, {
-                                    estimatedMins: Math.max(1, Number(e.target.value) || 10),
+                                    estimatedMins: next,
                                   })
                                 }
                                 aria-label={`Step ${idx + 1} minutes`}
-                                className="w-full px-1.5 py-1 rounded-md border border-[var(--theme-border)] bg-[var(--theme-bg-app)] text-[11px] tabular-nums text-center"
+                                className="w-full px-1.5 py-1 rounded-md border border-[var(--theme-border)] bg-[var(--theme-bg-app)] text-[11px] text-center"
                               />
                             </div>
                           </div>
@@ -757,12 +758,12 @@ export function CanvasQuestStudioModal({ open, onClose }: CanvasQuestStudioModal
                       />
                     </div>
                     <div className="sm:col-span-1 flex items-center gap-1">
-                      <input
-                        type="number"
+                      <NumericDraftInput
                         min={1}
                         max={240}
-                        value={draftMins}
-                        onChange={(e) => setDraftMins(e.target.value)}
+                        fallback={20}
+                        value={Number(draftMins) || 20}
+                        onValueChange={(v) => setDraftMins(String(v))}
                         aria-label="Step duration minutes"
                         className="w-full px-1.5 py-1.5 rounded-lg border border-[var(--theme-border)] bg-[var(--theme-bg-app)] text-xs tabular-nums text-center"
                       />

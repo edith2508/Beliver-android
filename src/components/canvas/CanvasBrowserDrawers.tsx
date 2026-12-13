@@ -14,6 +14,7 @@ import {
   FolderInput,
   FolderOpen,
   FolderPlus,
+  Globe,
   HardDriveDownload,
   History,
   Home,
@@ -22,6 +23,7 @@ import {
   Layers,
   Library,
   Loader2,
+  Lock,
   Monitor,
   MoreVertical,
   Pencil,
@@ -55,7 +57,10 @@ import {
   classifyBrowserDownload,
   extractDomainHost,
   isHostAllowlisted,
+  PRIVATE_DNS_PRESETS,
+  resolveEffectivePrivateDns,
   SHIELD_MODE_PRESETS,
+  validatePrivateDnsCustomUrl,
   type AccountAuthMethod,
   type AccountProviderId,
   type AccountStatus,
@@ -67,6 +72,9 @@ import {
   type BrowserShieldConfig,
   type BrowserShieldMode,
   type PasswordEntryCategory,
+  type PrivateDnsConfig,
+  type PrivateDnsConnectionTestResult,
+  type PrivateDnsProviderId,
 } from '../../lib/browserVaultEngine';
 import { AccountManagerPanel, PasswordManagerPanel } from './CanvasBrowserVaults';
 import type { BrowserContextTarget } from './CanvasBrowserContextMenu';
@@ -112,6 +120,10 @@ interface CanvasBrowserDrawersProps {
   onToggleShieldAllowlistHost: (hostOrUrl: string) => void;
   onAddShieldCustomBlockHost: (hostOrUrl: string) => void;
   onRemoveShieldCustomBlockHost: (host: string) => void;
+  onChangePrivateDns: (next: PrivateDnsConfig) => void;
+  dnsTestLoading?: boolean;
+  dnsTestResult?: PrivateDnsConnectionTestResult | null;
+  onTestPrivateDns?: (next: PrivateDnsConfig) => void;
   // Zoom & Search
   zoomPercent: number;
   canZoomOut: boolean;
@@ -128,6 +140,7 @@ interface CanvasBrowserDrawersProps {
   // Bookmarks + Groups + Batch Actions
   bookmarks: BrowserBookmark[];
   bookmarkGroups: BrowserBookmarkGroup[];
+  defaultBookmarkGroupId: string;
   onNavigateUrl: (url: string) => void;
   onOpenNewTab: (url: string, title?: string) => void;
   onRemoveBookmark: (url: string) => void;
@@ -256,6 +269,10 @@ export function CanvasBrowserDrawers({
   onToggleShieldAllowlistHost,
   onAddShieldCustomBlockHost,
   onRemoveShieldCustomBlockHost,
+  onChangePrivateDns,
+  dnsTestLoading = false,
+  dnsTestResult = null,
+  onTestPrivateDns,
   zoomPercent,
   canZoomOut,
   canZoomIn,
@@ -270,6 +287,7 @@ export function CanvasBrowserDrawers({
   onClearCookiesAndData,
   bookmarks,
   bookmarkGroups,
+  defaultBookmarkGroupId,
   onNavigateUrl,
   onOpenNewTab,
   onRemoveBookmark,
@@ -361,9 +379,11 @@ export function CanvasBrowserDrawers({
     notes: string;
   } | null>(null);
 
-  // Shield custom domain inputs
+  // Shield custom domain & Private DNS inputs
   const [customBlockDraft, setCustomBlockDraft] = useState('');
   const [customAllowDraft, setCustomAllowDraft] = useState('');
+  const [customDnsDraft, setCustomDnsDraft] = useState(() => shieldConfig.privateDns?.customUrl || '');
+  const [customDnsError, setCustomDnsError] = useState<string | null>(null);
 
   const filteredOffline = useMemo(() => {
     const q = offlineQuery.trim().toLowerCase();
@@ -567,6 +587,182 @@ export function CanvasBrowserDrawers({
               })}
             </div>
           </div>
+
+          {/* Private DNS (Encrypted DoH — AdGuard, Cloudflare, Quad9 + Custom) (#23) */}
+          {(() => {
+            const dnsCfg = shieldConfig.privateDns || { provider: 'off' as PrivateDnsProviderId, customUrl: '' };
+            const effectiveDns = resolveEffectivePrivateDns(dnsCfg);
+            return (
+              <div
+                data-testid={`shield-private-dns-card-${tabId}`}
+                className="p-3.5 rounded-xl border border-[var(--theme-border)] bg-[var(--theme-bg-elevated)] space-y-2.5"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="inline-flex items-center gap-1.5">
+                    <Lock className="w-3.5 h-3.5 text-sky-500" />
+                    <span className="text-[11px] font-bold uppercase tracking-wider text-[var(--theme-text-muted)]">
+                      Private DNS (Encrypted DoH)
+                    </span>
+                  </div>
+                  <div className="inline-flex items-center gap-1.5">
+                    {onTestPrivateDns && (
+                      <button
+                        type="button"
+                        data-testid={`shield-dns-test-btn-${tabId}`}
+                        disabled={!effectiveDns.enabled || dnsTestLoading}
+                        onClick={() => onTestPrivateDns(dnsCfg)}
+                        className="px-2.5 py-0.5 rounded-md border border-sky-500/40 bg-sky-500/10 hover:bg-sky-500/20 disabled:opacity-45 disabled:cursor-not-allowed text-[10.5px] font-semibold text-sky-700 dark:text-sky-300 inline-flex items-center gap-1 cursor-pointer transition-colors"
+                      >
+                        {dnsTestLoading && <Loader2 className="w-3 h-3 animate-spin" />}
+                        <span>{dnsTestLoading ? 'Testing...' : 'Test DNS'}</span>
+                      </button>
+                    )}
+                    <span
+                      data-testid={`shield-dns-status-${tabId}`}
+                      className={`px-2 py-0.5 rounded-md text-[10.5px] font-bold border ${
+                        effectiveDns.enabled
+                          ? 'border-sky-500/40 bg-sky-500/12 text-sky-600 dark:text-sky-300'
+                          : 'border-[var(--theme-border)] bg-[var(--theme-bg-surface)] text-[var(--theme-text-muted)]'
+                      }`}
+                    >
+                      {effectiveDns.enabled ? effectiveDns.label : 'System Default'}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 sm:grid-cols-5 gap-1.5">
+                  {(['off', 'adguard', 'cloudflare', 'quad9', 'custom'] as PrivateDnsProviderId[]).map(
+                    (dnsId) => {
+                      const preset = PRIVATE_DNS_PRESETS[dnsId];
+                      const active = dnsCfg.provider === dnsId;
+                      return (
+                        <button
+                          key={dnsId}
+                          type="button"
+                          data-testid={`shield-dns-${dnsId}-${tabId}`}
+                          onClick={() => {
+                            setCustomDnsError(null);
+                            if (dnsId === 'custom') {
+                              const currentDraft = customDnsDraft.trim() || dnsCfg.customUrl || '';
+                              setCustomDnsDraft(currentDraft);
+                              onChangePrivateDns({ provider: 'custom', customUrl: currentDraft });
+                            } else {
+                              onChangePrivateDns({ provider: dnsId, customUrl: dnsCfg.customUrl });
+                            }
+                          }}
+                          className={`px-2 py-2 rounded-lg border text-center cursor-pointer transition-colors ${
+                            active
+                              ? 'border-sky-500 bg-sky-500/12 text-[var(--theme-text-primary)] font-bold'
+                              : 'border-[var(--theme-border)] bg-[var(--theme-bg-surface)] text-[var(--theme-text-secondary)] hover:border-sky-500/40 font-semibold'
+                          } text-[11px]`}
+                        >
+                          {preset.shortLabel}
+                        </button>
+                      );
+                    }
+                  )}
+                </div>
+
+                <div className="text-[10.5px] text-[var(--theme-text-muted)] flex items-center justify-between gap-2">
+                  <span>{PRIVATE_DNS_PRESETS[dnsCfg.provider].description}</span>
+                </div>
+
+                {effectiveDns.enabled && effectiveDns.dohUrl && dnsCfg.provider !== 'custom' && (
+                  <div className="px-2.5 py-1.5 rounded-lg border border-sky-500/25 bg-[var(--theme-bg-surface)] flex items-center gap-1.5 text-[10.5px] font-mono text-sky-600 dark:text-sky-300 truncate">
+                    <Globe className="w-3 h-3 shrink-0" />
+                    <span className="truncate" data-testid={`shield-dns-endpoint-${tabId}`}>
+                      {effectiveDns.dohUrl}
+                    </span>
+                  </div>
+                )}
+
+                {dnsCfg.provider === 'custom' && (
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      const check = validatePrivateDnsCustomUrl(customDnsDraft);
+                      if (!check.valid) {
+                        setCustomDnsError(check.error || 'Invalid Private DNS URL.');
+                        return;
+                      }
+                      setCustomDnsError(null);
+                      setCustomDnsDraft(check.normalized);
+                      onChangePrivateDns({ provider: 'custom', customUrl: check.normalized });
+                    }}
+                    className="space-y-1.5"
+                  >
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        type="text"
+                        data-testid={`shield-dns-custom-input-${tabId}`}
+                        value={customDnsDraft}
+                        onChange={(e) => {
+                          setCustomDnsDraft(e.target.value);
+                          if (customDnsError) setCustomDnsError(null);
+                        }}
+                        placeholder="https://dns.nextdns.io/your-id"
+                        className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg border border-[var(--theme-border)] bg-[var(--theme-bg-surface)] text-xs font-mono focus:outline-none focus:border-sky-500"
+                      />
+                      <button
+                        type="submit"
+                        data-testid={`shield-dns-custom-apply-${tabId}`}
+                        className="px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-700 text-white text-[11px] font-semibold cursor-pointer shrink-0"
+                      >
+                        Apply
+                      </button>
+                    </div>
+                    {customDnsError && (
+                      <div
+                        data-testid={`shield-dns-custom-error-${tabId}`}
+                        className="text-[10.5px] text-rose-500 font-medium"
+                      >
+                        {customDnsError}
+                      </div>
+                    )}
+                    {effectiveDns.enabled && effectiveDns.dohUrl && !customDnsError && (
+                      <div
+                        data-testid={`shield-dns-endpoint-${tabId}`}
+                        className="text-[10.5px] font-mono text-sky-600 dark:text-sky-300 truncate"
+                      >
+                        Active: {effectiveDns.dohUrl}
+                      </div>
+                    )}
+                  </form>
+                )}
+
+                {dnsTestResult && dnsTestResult.provider === dnsCfg.provider && (
+                  <div
+                    data-testid={`shield-dns-test-result-${tabId}`}
+                    className={`px-2.5 py-2 rounded-lg border text-[11px] flex items-center gap-2 ${
+                      dnsTestResult.ok
+                        ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                        : 'border-rose-500/35 bg-rose-500/10 text-rose-700 dark:text-rose-300'
+                    }`}
+                  >
+                    {dnsTestResult.ok ? (
+                      <Check className="w-3.5 h-3.5 shrink-0" />
+                    ) : (
+                      <ShieldAlert className="w-3.5 h-3.5 shrink-0" />
+                    )}
+                    <div className="min-w-0 flex-1">
+                      {dnsTestResult.ok ? (
+                        <span className="font-medium">
+                          {dnsTestResult.latencyMs}ms · example.com → {dnsTestResult.resolvedIp || 'Resolved'}
+                          {dnsTestResult.adTestBlocked
+                            ? ' · Ad domain sinkholed cleanly'
+                            : ' · Encrypted DoH active'}
+                        </span>
+                      ) : (
+                        <span className="font-medium">
+                          {dnsTestResult.error || 'Private DNS connection test failed.'}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+            );
+          })()}
 
           {/* Granular Category Filters */}
           <div className="p-3.5 rounded-xl border border-[var(--theme-border)] bg-[var(--theme-bg-elevated)] space-y-2">
@@ -1094,10 +1290,8 @@ export function CanvasBrowserDrawers({
                   setBmEditingItem({
                     title: !isHomePage && effectiveUrl ? currentTitle : '',
                     url: !isHomePage && effectiveUrl ? effectiveUrl : '',
-                    groupId:
-                      bmFilterGroup !== 'all' && bmFilterGroup !== 'ungrouped'
-                        ? bmFilterGroup
-                        : '',
+                    // Default to the last group where a bookmark was actually stored (#22)
+                    groupId: defaultBookmarkGroupId,
                     notes: '',
                   })
                 }
@@ -1144,8 +1338,10 @@ export function CanvasBrowserDrawers({
                 e.preventDefault();
                 if (!bmNewGroupName.trim()) return;
                 const created = onCreateBookmarkGroup(bmNewGroupName.trim(), bmNewGroupColor);
-                if (created) setBmFilterGroup(created.id);
-                setBmNewGroupName('');
+                // Do not auto-switch default bookmark storage target when simply creating a group (#22)
+                if (created) {
+                  setBmNewGroupName('');
+                }
                 setBmNewGroupOpen(false);
               }}
               data-testid={`bm-new-group-form-${tabId}`}

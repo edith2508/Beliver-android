@@ -11,6 +11,7 @@ import {
   FolderArchive,
   KeyRound,
   Layers,
+  LayoutGrid,
   Maximize,
   Minimize,
   Palette,
@@ -30,8 +31,10 @@ import {
 } from 'lucide-react';
 import { usePomodoroSecondsLeft, useStudy, type PomodoroMode } from '../../context/StudyContext';
 import {
+  acknowledgeAndroidWidgetAction,
   consumePendingAndroidDeepLink,
   consumePendingAndroidShare,
+  consumePendingWidgetChecklistActions,
   exitAndroidApp,
   fireNativeStudyNotification,
   hideNativeSplashScreen,
@@ -45,6 +48,7 @@ import {
   subscribeAndroidSharedContent,
   subscribeAndroidShortcutDeepLink,
   subscribeNativeNotificationTap,
+  subscribeWidgetChecklistAction,
   syncAndroidStatusBar,
   triggerNativeHaptic,
   updateAndroidStudyWidget,
@@ -54,6 +58,9 @@ import {
   acknowledgeAutoBackupNotice,
   buildActionableStudyNotifications,
   classifySharedContent,
+  computeLastStudiedDateISOPure,
+  deduplicateWidgetActionsPure,
+  findDueWebCustomReminders,
   formatAutoBackupCountsSummary,
   getOrCreateAppSessionId,
   parseDeepLinkIntent,
@@ -63,8 +70,11 @@ import {
   recordAutoBackupRun,
   shouldRunDailyAutoBackup,
   shouldShowAutoBackupNoticeOnOpen,
+  snoozeCustomReminderPure,
   writeAutoBackupConfig,
   writeLocalAutoBackupSnapshot,
+  writeReminderConfig,
+  type CustomStudyReminder,
   type PendingAutoBackupNotice,
   type PrivacyLockConfig,
   type RevisionReminderConfig,
@@ -74,23 +84,31 @@ import { handleNativeBrowserHardwareBack } from '../../lib/canvasBrowserBridge';
 import { resolveVideoProgressKey } from '../../lib/canvasHelpers';
 import { flushPendingDbWrites } from '../../lib/db';
 import { clampGeminiKeyIndex, normalizeGeminiKeys } from '../../lib/geminiEngine';
-import { computeSyllabusTelemetry } from '../../lib/dashboardHelpers';
-import { buildDailyBrief, formatLocalDateISO } from '../../lib/scheduler';
+import { buildConsistencyHeatmap, computeSyllabusTelemetry } from '../../lib/dashboardHelpers';
+import { buildDailyBrief, diffDaysISO, formatLocalDateISO } from '../../lib/scheduler';
 import { THEME_CATALOG } from '../../lib/themeCatalog';
 import {
   buildAndroidBackgroundBriefSnapshot,
   readCustomChecklistItems,
   readStickyNotes,
+  toggleCustomChecklistItem,
+  writeCustomChecklistItems,
+  type AndroidChecklistWidgetItem,
+  type AndroidWidgetChecklistAction,
 } from '../../lib/widgetSuiteEngine';
 import type { WorkspaceSection } from '../../types/study';
 import { ContextualAiDrawer } from '../ai/ContextualAiDrawer';
 import { PersistentYouTubeLayer } from '../canvas/PersistentYouTubeLayer';
 import { PersistentWebDriveLayer } from '../canvas/PersistentWebDriveLayer';
+import { setNativeWebViewOverlayLock } from '../canvas/webDriveSessionRegistry';
 import { getVideoCommandController, registerVideoSlot } from '../canvas/youtubeSessionRegistry';
 import { AppPrivacyLockGate } from './AppPrivacyLockGate';
 import { BackupVaultModal } from './BackupVaultModal';
 import { GeminiVaultModal } from './GeminiVaultModal';
 import { SettingsPowerSection } from './SettingsPowerSection';
+import { SettingsRecycleBinWindow } from './SettingsRecycleBinWindow';
+import { SettingsWidgetsWindow, ANDROID_HOME_WIDGETS } from './SettingsWidgetsWindow';
+import { NumericDraftInput } from '../common/NumericDraftInput';
 import { OfflineIndicator } from '../common/OfflineIndicator';
 import { PWAInstallButton } from '../common/PWAInstallButton';
 import { CardLaunchMenuHost } from '../common/useCardCanvasLaunch';
@@ -617,37 +635,46 @@ function FocusModeStudioModal({ activeFocusTopicTitle }: { activeFocusTopicTitle
         <div className="grid grid-cols-3 gap-2 pt-2 border-t border-slate-200 dark:border-slate-800">
           <label className="text-[11px] font-semibold">
             Work (m)
-            <input
-              type="number"
+            <NumericDraftInput
               min={0.5}
               max={180}
               step={0.5}
+              allowDecimal
+              fallback={25}
+              data-testid="pomodoro-work-mins-input"
+              aria-label="Pomodoro work duration minutes"
               value={workMinsDraft}
-              onChange={(e) => setWorkMinsDraft(Number(e.target.value))}
+              onValueChange={(next) => setWorkMinsDraft(next)}
               className="mt-1 w-full px-2 py-1.5 rounded-lg border text-xs"
             />
           </label>
           <label className="text-[11px] font-semibold">
             Short (m)
-            <input
-              type="number"
+            <NumericDraftInput
               min={0.5}
               max={60}
               step={0.5}
+              allowDecimal
+              fallback={5}
+              data-testid="pomodoro-short-mins-input"
+              aria-label="Pomodoro short break minutes"
               value={shortMinsDraft}
-              onChange={(e) => setShortMinsDraft(Number(e.target.value))}
+              onValueChange={(next) => setShortMinsDraft(next)}
               className="mt-1 w-full px-2 py-1.5 rounded-lg border text-xs"
             />
           </label>
           <label className="text-[11px] font-semibold">
             Long (m)
-            <input
-              type="number"
+            <NumericDraftInput
               min={0.5}
               max={90}
               step={0.5}
+              allowDecimal
+              fallback={15}
+              data-testid="pomodoro-long-mins-input"
+              aria-label="Pomodoro long break minutes"
               value={longMinsDraft}
-              onChange={(e) => setLongMinsDraft(Number(e.target.value))}
+              onValueChange={(next) => setLongMinsDraft(next)}
               className="mt-1 w-full px-2 py-1.5 rounded-lg border text-xs"
             />
           </label>
@@ -714,6 +741,8 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     topics,
     notes,
     flashcards,
+    toggleTopicComplete,
+    logTopicRevision,
     openInCanvas,
     createNote,
     exportBackupArchive,
@@ -728,6 +757,9 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     recycleBinItems,
     restoreFromRecycleBin,
     deletePermanentlyFromRecycleBin,
+    restoreManyFromRecycleBin,
+    deleteManyFromRecycleBin,
+    purgeExpiredRecycleBin,
     emptyRecycleBin,
     toast,
     showToast,
@@ -737,10 +769,13 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const [themePopoverOpen, setThemePopoverOpen] = useState(false);
   const [confirmResetProgress, setConfirmResetProgress] = useState(false);
   const [cutoffRecalcPrompt, setCutoffRecalcPrompt] = useState(false);
+  const [widgetsWindowOpen, setWidgetsWindowOpen] = useState(false);
+  const [recycleBinWindowOpen, setRecycleBinWindowOpen] = useState(false);
   const [tabletRailExpanded, setTabletRailExpanded] = useState(false);
   const [reminderConfig, setReminderConfig] = useState<RevisionReminderConfig>(() =>
     readReminderConfig()
   );
+  const [activeReminderAlerts, setActiveReminderAlerts] = useState<CustomStudyReminder[]>([]);
   const [privacyConfig, setPrivacyConfig] = useState<PrivacyLockConfig>(() =>
     readPrivacyLockConfig()
   );
@@ -774,55 +809,120 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   }, [activeSection]);
 
   const [widgetSyncTick, setWidgetSyncTick] = useState(0);
+  const [liveDateISO, setLiveDateISO] = useState(() => formatLocalDateISO());
   useEffect(() => {
     const onWidgetUpdate = () => setWidgetSyncTick((v) => v + 1);
+    const onVisibility = () => {
+      const currentISO = formatLocalDateISO();
+      setLiveDateISO((prev) => (prev === currentISO ? prev : currentISO));
+      setWidgetSyncTick((v) => v + 1);
+    };
+    const dateCheckId = window.setInterval(() => {
+      const currentISO = formatLocalDateISO();
+      setLiveDateISO((prev) => (prev === currentISO ? prev : currentISO));
+    }, 60_000);
     window.addEventListener('beliver-widgets-updated', onWidgetUpdate);
-    return () => window.removeEventListener('beliver-widgets-updated', onWidgetUpdate);
+    window.addEventListener('beliver-widget-data-changed', onWidgetUpdate);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.clearInterval(dateCheckId);
+      window.removeEventListener('beliver-widgets-updated', onWidgetUpdate);
+      window.removeEventListener('beliver-widget-data-changed', onWidgetUpdate);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
   }, []);
 
-  // Compute live study metrics + actionable Android notifications + 4-widget native snapshot
-  const { widgetSummary, notificationPlan } = useMemo(() => {
-    const todayISO = formatLocalDateISO();
+  // Active-session custom reminder checker (fires interactive foreground banner + toast + notification once per slot)
+  const reminderConfigRef = useRef(reminderConfig);
+  reminderConfigRef.current = reminderConfig;
+  useEffect(() => {
+    const checkDueReminders = () => {
+      const cfg = reminderConfigRef.current;
+      const due = findDueWebCustomReminders(cfg, new Date());
+      if (due.length === 0) return;
+      const firedMap = new Map(due.map((d) => [d.reminder.id, d.fireKey]));
+      const nextCfg: RevisionReminderConfig = {
+        ...cfg,
+        customReminders: (cfg.customReminders || []).map((r) => {
+          const fk = firedMap.get(r.id);
+          if (!fk) return r;
+          return {
+            ...r,
+            lastFiredKey: fk,
+            snoozedUntilMs: undefined,
+            enabled: r.recurrence === 'once' ? false : r.enabled,
+          };
+        }),
+      };
+      setReminderConfig(nextCfg);
+      writeReminderConfig(nextCfg);
+      setActiveReminderAlerts((prev) => {
+        const existingIds = new Set(prev.map((a) => a.id));
+        const incoming = due.map((d) => d.reminder).filter((r) => !existingIds.has(r.id));
+        return incoming.length > 0 ? [...incoming, ...prev].slice(0, 3) : prev;
+      });
+      for (const { reminder } of due) {
+        const msg = reminder.message ? `${reminder.title} — ${reminder.message}` : reminder.title;
+        showToast(`Reminder: ${msg}`, 'info');
+        if (!isNativeAndroid() && typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+          try {
+            new Notification(reminder.title, {
+              body: reminder.message || 'Scheduled BELIVER study reminder',
+            });
+          } catch {
+            // ignore notification restrictions inside iframe
+          }
+        }
+      }
+    };
+    checkDueReminders();
+    const intervalId = window.setInterval(checkDueReminders, 30000);
+    return () => window.clearInterval(intervalId);
+  }, [showToast]);
+
+  // Compute live study metrics + actionable Android notifications + 6-widget native snapshot
+  const { widgetSummary, widgetSnapshot, notificationPlan } = useMemo(() => {
+    const todayISO = liveDateISO;
     const brief = buildDailyBrief(topics, subjects, flashcards, scheduleConfig, todayISO);
     const telemetry = computeSyllabusTelemetry(topics, subjects, scheduleConfig, todayISO, preferences.targetEndDate);
     const subjectCodeMap = new Map(subjects.map((s) => [s.id, s.code || s.name]));
     const dueRevisions = brief.revisionsDueToday.length + brief.revisionsOverdue.length;
     const dueTopics = brief.studyDueToday.length + brief.studyOverdue.length;
-    const countdownLabel =
-      brief.nearestExamDays !== null
-        ? `${brief.nearestExamDays}d left`
-        : 'Set exam date';
+
     const todayLog = preferences.studyLogDates?.[todayISO];
-    const focusMinutes = todayLog?.focusMinutes || 0;
-    // Count consecutive active study days up to today
-    let streakDays = 0;
-    const logs = preferences.studyLogDates || {};
-    const cursor = new Date();
-    for (let i = 0; i < 365; i += 1) {
-      const iso = formatLocalDateISO(cursor);
-      const entry = logs[iso];
-      if (entry && (entry.focusMinutes > 0 || entry.checkins > 0)) {
-        streakDays += 1;
-        cursor.setDate(cursor.getDate() - 1);
-      } else if (i === 0) {
-        cursor.setDate(cursor.getDate() - 1);
-      } else {
-        break;
-      }
-    }
+    const pomoTodayMinutes =
+      preferences.pomodoroToday?.date === todayISO ? preferences.pomodoroToday.minutes || 0 : 0;
+    const focusMinutes = Math.max(todayLog?.focusMinutes || 0, pomoTodayMinutes);
+
+    // Use the exact same heatmap engine as Dashboard so Streak matches 100% across App & Android Widgets
+    const heatmap = buildConsistencyHeatmap(14, todayISO, preferences.studyLogDates || {}, topics);
+    const streakDays = heatmap.currentStreak;
+    const lastStudiedDateISO = computeLastStudiedDateISOPure(preferences.studyLogDates || {}, topics);
+
     const examName = preferences.targetExam || brief.nearestExamLabel || 'BELIVER Study';
     const upcomingExamDates = [
       ...subjects.map((s) => s.examDate).filter((d): d is string => Boolean(d && d >= todayISO)),
       ...(scheduleConfig.examCutoffDate && scheduleConfig.examCutoffDate >= todayISO
         ? [scheduleConfig.examCutoffDate]
         : []),
+      ...(preferences.targetEndDate && preferences.targetEndDate >= todayISO
+        ? [preferences.targetEndDate]
+        : []),
     ].sort();
     const nearestExamDateISO = upcomingExamDates[0] || '';
+    const effectiveCountdownDays =
+      brief.nearestExamDays !== null
+        ? brief.nearestExamDays
+        : nearestExamDateISO
+          ? Math.max(0, diffDaysISO(todayISO, nearestExamDateISO))
+          : null;
+    const countdownLabel =
+      effectiveCountdownDays !== null ? `${effectiveCountdownDays}d left` : 'Set exam date';
 
     const snap = buildAndroidBackgroundBriefSnapshot({
       examTitle: examName,
       examDateISO: nearestExamDateISO,
-      countdownDays: brief.nearestExamDays,
+      countdownDays: effectiveCountdownDays,
       completionPct: telemetry.overallCompletionPct,
       requiredDailyPace: telemetry.requiredDailyPace,
       topics,
@@ -847,7 +947,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
     const plan = buildActionableStudyNotifications({
       examName,
-      nearestExamDays: brief.nearestExamDays,
+      nearestExamDays: effectiveCountdownDays,
       overdueRevisions: brief.revisionsOverdue.map((t) => ({
         title: t.chapter,
         subjectCode: subjectCodeMap.get(t.subjectId),
@@ -870,19 +970,28 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       focusMinutesToday: focusMinutes,
     });
     return {
+      widgetSnapshot: snap,
       widgetSummary: {
         examName,
         examTitle: examName,
         examDateISO: snap.examDateISO,
+        updatedDateISO: snap.updatedDateISO,
+        lastStudiedDateISO,
         countdownLabel,
         countdownDays: snap.countdownDays,
         completionPct: snap.completionPct,
         requiredDailyPace: snap.requiredDailyPace,
         dueRevisions,
         dueTopics,
+        freshTodayCount: snap.freshTodayCount,
+        revisionsTodayCount: snap.revisionsTodayCount,
+        overdueCount: snap.overdueCount,
+        totalTopicsCount: snap.totalTopicsCount,
+        completedTopicsCount: snap.completedTopicsCount,
         flashcardsDue: snap.flashcardsDue,
         streakDays,
         focusMinutes,
+        checklistItemsJson: JSON.stringify(snap.checklistItems),
         checklistLinesJson: JSON.stringify(snap.checklistLines),
         revisionQueueLinesJson: JSON.stringify(snap.revisionQueueLines),
         pinnedStickyText: snap.pinnedStickyText,
@@ -894,11 +1003,14 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         morningMin: mTime.m,
         eveningHour: eTime.h,
         eveningMin: eTime.m,
+        customRemindersJson: JSON.stringify(reminderConfig.customReminders || []),
       },
       notificationPlan: plan,
     };
   }, [
     flashcards,
+    liveDateISO,
+    preferences.pomodoroToday,
     preferences.studyLogDates,
     preferences.targetEndDate,
     preferences.targetExam,
@@ -909,7 +1021,85 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     widgetSyncTick,
   ]);
 
+  const widgetSummaryRef = useRef(widgetSummary);
+  widgetSummaryRef.current = widgetSummary;
+  const topicsRef = useRef(topics);
+  topicsRef.current = topics;
   const lastSyncedWidgetHashRef = useRef<string>('');
+
+  const processedWidgetActionIdsRef = useRef<Set<string>>(new Set());
+
+  // Apply interactive Today's Checklist checkmarks from either Android Home-Screen Widget or Live Preview
+  // Idempotent across live events + cold-start queue drain, acknowledging each action back to Android SharedPreferences
+  const applyWidgetChecklistActionRef = useRef<(action: AndroidWidgetChecklistAction) => void>(() => {});
+  applyWidgetChecklistActionRef.current = (action: AndroidWidgetChecklistAction) => {
+    const fresh = deduplicateWidgetActionsPure([action], processedWidgetActionIdsRef.current);
+    if (fresh.length === 0) {
+      if (action.actionId) acknowledgeAndroidWidgetAction(action.actionId);
+      return;
+    }
+
+    const todayISO = formatLocalDateISO();
+    try {
+      if (action.kind === 'custom' && action.customId) {
+        const current = readCustomChecklistItems(todayISO);
+        const next = toggleCustomChecklistItem(current, action.customId);
+        writeCustomChecklistItems(next);
+        window.dispatchEvent(new CustomEvent('beliver-widget-data-changed'));
+        return;
+      }
+      if (!action.topicId) return;
+      const topic = topicsRef.current.find((t) => t.id === action.topicId);
+      if (!topic) return;
+
+      if (action.kind === 'fresh_topic' || action.kind === 'overdue_topic') {
+        if (topic.completed !== action.targetDone) {
+          toggleTopicComplete(topic.id);
+        }
+        return;
+      }
+
+      if (action.kind === 'today_revision' || action.kind === 'overdue_revision') {
+        if (action.targetDone) {
+          const hasDue = (topic.revisionDates || []).some((d) => d <= todayISO);
+          if (topic.completed && hasDue) {
+            logTopicRevision(topic.id, 'good');
+          }
+        }
+      }
+    } finally {
+      if (action.actionId) {
+        acknowledgeAndroidWidgetAction(action.actionId);
+      }
+    }
+  };
+
+  const handleSnoozeActiveReminder = (reminder: CustomStudyReminder, minutes = 15) => {
+    const nextCfg = snoozeCustomReminderPure(reminderConfigRef.current, reminder.id, minutes, Date.now());
+    setReminderConfig(nextCfg);
+    writeReminderConfig(nextCfg);
+    if (isNativeAndroid()) {
+      void scheduleDailyRevisionReminders(nextCfg, notificationPlan);
+    }
+    setActiveReminderAlerts((prev) => prev.filter((a) => a.id !== reminder.id));
+    showToast(`Snoozed "${reminder.title}" for ${minutes} min`, 'info');
+  };
+
+  const handleDismissActiveReminder = (reminderId: string) => {
+    setActiveReminderAlerts((prev) => prev.filter((a) => a.id !== reminderId));
+  };
+
+  const handleToggleWidgetChecklistItem = (item: AndroidChecklistWidgetItem) => {
+    applyWidgetChecklistActionRef.current({
+      actionId: `ui-${item.id}-${Date.now()}`,
+      itemId: item.id,
+      kind: item.kind,
+      topicId: item.topicId,
+      customId: item.customId,
+      targetDone: !item.done,
+      timestamp: Date.now(),
+    });
+  };
 
   // Keep native Android 6-Widget Suite & Dynamic Multi-Day Daily Reminders synchronized (debounced & deduplicated)
   useEffect(() => {
@@ -921,7 +1111,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       if (isNativeAndroid()) {
         void scheduleDailyRevisionReminders(reminderConfig, notificationPlan);
       }
-    }, 450);
+    }, 350);
     return () => window.clearTimeout(timer);
   }, [notificationPlan, reminderConfig, widgetSummary]);
 
@@ -1054,7 +1244,17 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     document.documentElement.classList.add('android-native');
     void hideNativeSplashScreen();
 
-    // Consume any cold-start Share-to-BELIVER or Quick Shortcut deep link
+    // Consume any cold-start Share-to-BELIVER, Quick Shortcut deep link, or Home-Screen Widget checkmarks
+    const drainWidgetActions = () => {
+      void consumePendingWidgetChecklistActions().then((actions) => {
+        if (actions.length === 0) return;
+        for (const act of actions) {
+          applyWidgetChecklistActionRef.current(act);
+        }
+      });
+    };
+    drainWidgetActions();
+
     void consumePendingAndroidShare().then((pending) => {
       if (pending) handleIncomingShareRef.current(pending);
     });
@@ -1071,13 +1271,20 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     const unsubNotifTap = subscribeNativeNotificationTap((url) => {
       handleShortcutDeepLinkRef.current(url);
     });
+    const unsubWidgetAction = subscribeWidgetChecklistAction((action) => {
+      applyWidgetChecklistActionRef.current(action);
+    });
 
     const unsubKeyboardRestore = subscribeAndroidKeyboardRestore();
     const unsubLifecycle = subscribeAndroidAppLifecycle({
       onPause: () => {
+        updateAndroidStudyWidget(widgetSummaryRef.current);
         void flushPendingDbWrites();
       },
       onResume: () => {
+        drainWidgetActions();
+        const currentISO = formatLocalDateISO();
+        setLiveDateISO((prev) => (prev === currentISO ? prev : currentISO));
         void syncAndroidStatusBar(preferences.themeId);
         const backupCfg = readAutoBackupConfig();
         if (backupCfg.pendingNotice && backupCfg.pendingNotice.savedAt > (backupCfg.acknowledgedBackupAt || 0)) {
@@ -1096,6 +1303,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       unsubShare();
       unsubShortcut();
       unsubNotifTap();
+      unsubWidgetAction();
       unsubKeyboardRestore();
       unsubLifecycle();
     };
@@ -1108,11 +1316,17 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
   // Hide native Android browser overlays cleanly whenever AppShell popovers/drawers or Privacy Lock are open
   useEffect(() => {
+    setNativeWebViewOverlayLock('theme-studio-popover', themePopoverOpen);
+    setNativeWebViewOverlayLock('app-privacy-lock', appLocked);
     window.dispatchEvent(
       new CustomEvent<boolean>('canvas:overlay-change', {
         detail: Boolean(themePopoverOpen || tabletRailExpanded || appLocked),
       })
     );
+    return () => {
+      setNativeWebViewOverlayLock('theme-studio-popover', false);
+      setNativeWebViewOverlayLock('app-privacy-lock', false);
+    };
   }, [themePopoverOpen, tabletRailExpanded, appLocked]);
 
   // Deterministic Android hardware Back button handling
@@ -1120,6 +1334,8 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     geminiVaultOpen,
     backupModalOpen,
     settingsModalOpen,
+    widgetsWindowOpen,
+    recycleBinWindowOpen,
     pomodoroOverlayOpen,
     themePopoverOpen,
     aiDrawerOpen,
@@ -1130,6 +1346,8 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     geminiVaultOpen,
     backupModalOpen,
     settingsModalOpen,
+    widgetsWindowOpen,
+    recycleBinWindowOpen,
     pomodoroOverlayOpen,
     themePopoverOpen,
     aiDrawerOpen,
@@ -1166,7 +1384,13 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             setBackupModalOpen(false);
             break;
           case 'close-settings-modal':
-            setSettingsModalOpen(false);
+            if (s.widgetsWindowOpen) {
+              setWidgetsWindowOpen(false);
+            } else if (s.recycleBinWindowOpen) {
+              setRecycleBinWindowOpen(false);
+            } else {
+              setSettingsModalOpen(false);
+            }
             break;
           case 'close-pomodoro-overlay':
             setPomodoroOverlayOpen(false);
@@ -1217,6 +1441,18 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, [themePopoverOpen]);
+
+  useEffect(() => {
+    if (!settingsModalOpen || widgetsWindowOpen || recycleBinWindowOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setConfirmResetProgress(false);
+        setSettingsModalOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [settingsModalOpen, widgetsWindowOpen, recycleBinWindowOpen, setSettingsModalOpen]);
 
   useEffect(() => {
     const onFsChange = () => {
@@ -1893,9 +2129,17 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           role="dialog"
           aria-modal="true"
           aria-label="Study and Schedule Settings"
-          className="fixed inset-0 z-[80] bg-slate-950/75 flex items-center justify-center p-4 no-print"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) {
+              setConfirmResetProgress(false);
+              setWidgetsWindowOpen(false);
+              setRecycleBinWindowOpen(false);
+              setSettingsModalOpen(false);
+            }
+          }}
+          className="fixed inset-0 z-[80] bg-slate-900/30 dark:bg-slate-950/45 backdrop-blur-[6px] flex items-center justify-center p-4 no-print"
         >
-          <div className="w-full max-w-lg rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 space-y-4 shadow-2xl max-h-[90vh] overflow-y-auto">
+          <div className="w-full max-w-lg rounded-2xl bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border border-slate-200 dark:border-slate-700 p-5 space-y-4 shadow-2xl max-h-[90vh] overflow-y-auto">
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2">
                 <SlidersHorizontal className="w-4 h-4 text-indigo-500" />
@@ -1906,6 +2150,8 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 aria-label="Close Settings"
                 onClick={() => {
                   setConfirmResetProgress(false);
+                  setWidgetsWindowOpen(false);
+                  setRecycleBinWindowOpen(false);
                   setSettingsModalOpen(false);
                 }}
                 className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
@@ -1921,20 +2167,23 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                   type="text"
                   value={preferences.targetExam}
                   onChange={(e) => updatePreferences({ targetExam: e.target.value })}
-                  className="w-full px-3 py-2 rounded-lg border text-xs"
+                  className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 text-xs"
                   placeholder="e.g. CA Inter / UPSC / NEET"
                 />
               </label>
               <label className="font-semibold space-y-1">
                 <span>Daily Study Capacity (hrs/day)</span>
-                <input
-                  type="number"
+                <NumericDraftInput
                   min={1}
                   max={16}
                   step={0.5}
+                  allowDecimal
+                  fallback={6}
+                  data-testid="settings-daily-hours-input"
+                  aria-label="Daily Study Capacity hours per day"
                   value={scheduleConfig.dailyStudyHours}
-                  onChange={(e) => updateScheduleConfig({ dailyStudyHours: Math.max(1, Number(e.target.value) || 6) })}
-                  className="w-full px-3 py-2 rounded-lg border text-xs"
+                  onValueChange={(next) => updateScheduleConfig({ dailyStudyHours: next })}
+                  className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 text-xs"
                 />
               </label>
               <label className="font-semibold space-y-1">
@@ -1943,7 +2192,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                   type="date"
                   value={preferences.planStartDate}
                   onChange={(e) => updatePreferences({ planStartDate: e.target.value })}
-                  className="w-full px-3 py-2 rounded-lg border text-xs"
+                  className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 text-xs"
                 />
               </label>
               <label className="font-semibold space-y-1">
@@ -1952,7 +2201,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                   type="date"
                   value={preferences.targetEndDate}
                   onChange={(e) => updatePreferences({ targetEndDate: e.target.value })}
-                  className="w-full px-3 py-2 rounded-lg border text-xs"
+                  className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 text-xs"
                 />
               </label>
               <label className="font-semibold space-y-1">
@@ -1967,18 +2216,20 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                       setCutoffRecalcPrompt(true);
                     }
                   }}
-                  className="w-full px-3 py-2 rounded-lg border text-xs"
+                  className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 text-xs"
                 />
               </label>
               <label className="font-semibold space-y-1">
                 <span>Daily Revision Cap</span>
-                <input
-                  type="number"
+                <NumericDraftInput
                   min={1}
                   max={25}
+                  fallback={6}
+                  data-testid="settings-daily-revision-cap-input"
+                  aria-label="Daily Revision Cap"
                   value={scheduleConfig.dailyRevisionCap}
-                  onChange={(e) => updateScheduleConfig({ dailyRevisionCap: Math.max(1, Number(e.target.value) || 6) })}
-                  className="w-full px-3 py-2 rounded-lg border text-xs"
+                  onValueChange={(next) => updateScheduleConfig({ dailyRevisionCap: next })}
+                  className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 text-xs"
                 />
               </label>
             </div>
@@ -2056,87 +2307,53 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               showToast={showToast}
             />
 
-            {/* Recycle Bin (Bin) — Soft-Deleted Resources, Notes & Study Outputs */}
-            <div
-              data-testid="global-settings-recycle-bin"
-              className="pt-3 border-t border-slate-200 dark:border-slate-800 space-y-2.5"
-            >
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-1.5">
-                  <Trash2 className="w-4 h-4 text-rose-500" />
-                  <div>
-                    <div className="text-xs font-bold text-slate-900 dark:text-slate-100">
-                      Recycle Bin ({recycleBinItems.length})
+            {/* Dedicated Sub-Windows — Home-Screen Widgets & Recycle Bin */}
+            <div className="pt-3 border-t border-slate-200 dark:border-slate-800 space-y-2">
+              <div className="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                Dedicated Windows
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <button
+                  type="button"
+                  data-testid="settings-open-widgets-window-btn"
+                  onClick={() => setWidgetsWindowOpen(true)}
+                  className="rounded-xl border border-emerald-200/80 dark:border-emerald-900/60 bg-emerald-50/40 dark:bg-emerald-950/20 hover:border-emerald-400 p-3 text-left flex items-center justify-between gap-2.5 cursor-pointer transition-colors"
+                >
+                  <div className="min-w-0">
+                    <div className="text-xs font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
+                      <LayoutGrid className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                      <span className="truncate">Home-Screen Widgets</span>
                     </div>
-                    <div className="text-[11px] text-slate-500">
-                      Deleted resources, notes, flashcards &amp; Study Studio outputs are stored here before permanent deletion.
+                    <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 truncate">
+                      {ANDROID_HOME_WIDGETS.length} Android widgets &amp; sticky note
                     </div>
                   </div>
-                </div>
-                {recycleBinItems.length > 0 && (
-                  <button
-                    type="button"
-                    data-testid="global-settings-empty-bin-btn"
-                    onClick={emptyRecycleBin}
-                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-rose-500/40 text-rose-500 hover:bg-rose-500/10 text-[11px] font-bold cursor-pointer shrink-0"
-                  >
-                    <Trash2 className="w-3 h-3" /> Empty Bin
-                  </button>
-                )}
-              </div>
+                  <ArrowUpRight className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                </button>
 
-              {recycleBinItems.length === 0 ? (
-                <div
-                  data-testid="global-settings-bin-empty"
-                  className="rounded-xl border border-dashed border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-900/40 px-3 py-4 text-center text-xs text-slate-500"
+                <button
+                  type="button"
+                  data-testid="settings-open-recycle-bin-window-btn"
+                  onClick={() => setRecycleBinWindowOpen(true)}
+                  className="rounded-xl border border-rose-200/80 dark:border-rose-900/60 bg-rose-50/40 dark:bg-rose-950/20 hover:border-rose-400 p-3 text-left flex items-center justify-between gap-2.5 cursor-pointer transition-colors"
                 >
-                  Recycle Bin is empty. Items deleted from Launchpad, Resource Library, Smart Notes, or Study Studio appear here.
-                </div>
-              ) : (
-                <div className="space-y-1.5 max-h-48 overflow-y-auto pr-1">
-                  {recycleBinItems.map((item) => (
-                    <div
-                      key={`${item.entityKind}-${item.id}`}
-                      data-testid={`global-settings-bin-item-${item.entityKind}-${item.id}`}
-                      className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/60 px-3 py-2 flex items-center justify-between gap-2"
-                    >
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-1.5">
-                          <span className="px-1.5 py-0.5 rounded bg-slate-200 dark:bg-slate-800 text-[10px] font-bold uppercase text-slate-600 dark:text-slate-300">
-                            {item.subKind}
-                          </span>
-                          <span className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
-                            {item.title}
-                          </span>
-                        </div>
-                        <div className="text-[11px] text-slate-500 truncate mt-0.5">
-                          {item.subjectCode} · {item.subtitle}
-                        </div>
-                      </div>
-                      <div className="flex items-center gap-1 shrink-0">
-                        <button
-                          type="button"
-                          data-testid={`global-settings-bin-restore-${item.entityKind}-${item.id}`}
-                          onClick={() => restoreFromRecycleBin(item.entityKind, item.id)}
-                          className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-semibold cursor-pointer"
-                          title="Restore item"
-                        >
-                          <RotateCcw className="w-3 h-3" /> Restore
-                        </button>
-                        <button
-                          type="button"
-                          data-testid={`global-settings-bin-delete-perm-${item.entityKind}-${item.id}`}
-                          onClick={() => deletePermanentlyFromRecycleBin(item.entityKind, item.id)}
-                          className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-rose-500/40 text-rose-500 hover:bg-rose-500/10 text-[11px] font-semibold cursor-pointer"
-                          title="Delete permanently"
-                        >
-                          <Trash2 className="w-3 h-3" /> Delete
-                        </button>
-                      </div>
+                  <div className="min-w-0">
+                    <div className="text-xs font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
+                      <Trash2 className="w-3.5 h-3.5 text-rose-500 shrink-0" />
+                      <span className="truncate">Recycle Bin</span>
+                      <span className="px-1.5 py-0.5 rounded bg-rose-100 dark:bg-rose-900/50 text-rose-700 dark:text-rose-300 text-[10px] font-bold">
+                        {recycleBinItems.length}
+                      </span>
                     </div>
-                  ))}
-                </div>
-              )}
+                    <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 truncate">
+                      {recycleBinItems.length === 0
+                        ? 'No deleted items'
+                        : 'Restore or permanently clear items'}
+                    </div>
+                  </div>
+                  <ArrowUpRight className="w-4 h-4 text-rose-500 shrink-0" />
+                </button>
+              </div>
             </div>
 
             {/* Safe Progress Reset */}
@@ -2178,6 +2395,26 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           </div>
         </div>
       )}
+
+      {/* Dedicated Sub-Windows Opening ON TOP of Settings */}
+      <SettingsWidgetsWindow
+        open={settingsModalOpen && widgetsWindowOpen}
+        onClose={() => setWidgetsWindowOpen(false)}
+        showToast={showToast}
+        snapshot={widgetSnapshot}
+        onToggleChecklistItem={handleToggleWidgetChecklistItem}
+      />
+      <SettingsRecycleBinWindow
+        open={settingsModalOpen && recycleBinWindowOpen}
+        onClose={() => setRecycleBinWindowOpen(false)}
+        items={recycleBinItems}
+        onRestore={restoreFromRecycleBin}
+        onDeletePermanently={deletePermanentlyFromRecycleBin}
+        onRestoreMany={restoreManyFromRecycleBin}
+        onDeleteMany={deleteManyFromRecycleBin}
+        onPurgeExpired={purgeExpiredRecycleBin}
+        onEmptyBin={emptyRecycleBin}
+      />
 
       {/* Floating Theme Studio Popover (Detached from sidebar width so collapsing never clips it) */}
       {themePopoverOpen && (
@@ -2242,6 +2479,70 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
       {/* Gemini 5-Slot API Key Vault & Model Engine */}
       <GeminiVaultModal />
+
+      {/* Interactive Foreground Reminder Alert Banner (Snooze 15m / Mark Done) */}
+      {activeReminderAlerts.length > 0 && (
+        <div
+          data-testid="active-reminder-banner"
+          role="alertdialog"
+          aria-label="Study Reminder Alert"
+          className="fixed top-16 right-4 z-[92] w-[calc(100vw-2rem)] max-w-sm space-y-2 no-print"
+        >
+          {activeReminderAlerts.map((rem) => (
+            <div
+              key={rem.id}
+              className="rounded-2xl border border-indigo-400/60 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md shadow-2xl p-3.5 space-y-2.5"
+            >
+              <div className="flex items-start justify-between gap-2">
+                <div className="flex items-start gap-2.5 min-w-0">
+                  <div className="w-8 h-8 rounded-xl bg-indigo-600/15 text-indigo-600 dark:text-indigo-400 flex items-center justify-center shrink-0">
+                    <AlarmClock className="w-4 h-4" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="text-[10px] font-extrabold uppercase tracking-wider text-indigo-600 dark:text-indigo-400">
+                      Study Reminder · {rem.time}
+                    </div>
+                    <div className="text-xs font-bold text-slate-900 dark:text-white truncate">
+                      {rem.title}
+                    </div>
+                    {rem.message && (
+                      <div className="text-[11px] text-slate-600 dark:text-slate-300 leading-snug mt-0.5">
+                        {rem.message}
+                      </div>
+                    )}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  aria-label="Dismiss reminder"
+                  onClick={() => handleDismissActiveReminder(rem.id)}
+                  className="p-1 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+              <div className="flex items-center justify-end gap-1.5">
+                <button
+                  type="button"
+                  data-testid={`active-reminder-snooze-${rem.id}`}
+                  onClick={() => handleSnoozeActiveReminder(rem, 15)}
+                  className="px-2.5 py-1.5 rounded-lg border border-indigo-300 dark:border-indigo-700 text-indigo-700 dark:text-indigo-300 text-[11px] font-bold hover:bg-indigo-50 dark:hover:bg-indigo-950/50 cursor-pointer"
+                >
+                  Snooze 15m
+                </button>
+                <button
+                  type="button"
+                  data-testid={`active-reminder-done-${rem.id}`}
+                  onClick={() => handleDismissActiveReminder(rem.id)}
+                  className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] font-bold cursor-pointer"
+                >
+                  Mark Done
+                </button>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
 
       {/* Non-blocking Toast */}
       {toast && (

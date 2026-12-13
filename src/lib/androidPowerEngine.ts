@@ -101,15 +101,45 @@ export function classifySharedContent(
 // 3. Scheduled Daily Revision Reminders
 // ============================================================================
 
+export type ReminderRecurrence = 'once' | 'daily' | 'weekdays' | 'weekly';
+export type CustomReminderCategory = 'revision' | 'study' | 'exam' | 'custom';
+
+export interface CustomStudyReminder {
+  id: string;
+  title: string;
+  message: string;
+  time: string; // "HH:MM"
+  recurrence: ReminderRecurrence;
+  date?: string; // "YYYY-MM-DD" for 'once'
+  daysOfWeek?: number[]; // 0=Sun..6=Sat for 'weekly'
+  category: CustomReminderCategory;
+  enabled: boolean;
+  createdAt: number;
+  lastFiredKey?: string;
+  snoozedUntilMs?: number;
+}
+
+export interface ScheduledCustomReminderEvent {
+  notificationId: number;
+  reminderId: string;
+  title: string;
+  body: string;
+  at: Date;
+  category: CustomReminderCategory;
+  recurrence: ReminderRecurrence;
+}
+
 export interface RevisionReminderConfig {
   enabled: boolean;
   morningEnabled: boolean;
   morningTime: string; // "HH:MM"
   eveningEnabled: boolean;
   eveningTime: string; // "HH:MM"
+  customReminders: CustomStudyReminder[];
 }
 
 const REMINDER_STORAGE_KEY = 'beliver_revision_reminders_v1';
+const REMINDER_WEEKDAY_LABELS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'] as const;
 
 export const DEFAULT_REMINDER_CONFIG: RevisionReminderConfig = {
   enabled: true,
@@ -117,6 +147,7 @@ export const DEFAULT_REMINDER_CONFIG: RevisionReminderConfig = {
   morningTime: '08:30',
   eveningEnabled: true,
   eveningTime: '20:00',
+  customReminders: [],
 };
 
 export function parseHourMinute(raw: string, fallbackHour: number, fallbackMinute: number): {
@@ -133,11 +164,539 @@ export function parseHourMinute(raw: string, fallbackHour: number, fallbackMinut
   return { hour, minute };
 }
 
+function formatLocalISODate(d: Date): string {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+export function sanitizeCustomStudyReminder(raw: unknown): CustomStudyReminder | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const r = raw as Partial<CustomStudyReminder>;
+  const id = typeof r.id === 'string' && r.id.trim() ? r.id.trim() : '';
+  const title = typeof r.title === 'string' && r.title.trim() ? r.title.trim().slice(0, 80) : '';
+  if (!id || !title) return null;
+  const validRecurrence: ReminderRecurrence =
+    r.recurrence === 'once' ||
+    r.recurrence === 'daily' ||
+    r.recurrence === 'weekdays' ||
+    r.recurrence === 'weekly'
+      ? r.recurrence
+      : 'daily';
+  const validCategory: CustomReminderCategory =
+    r.category === 'revision' || r.category === 'study' || r.category === 'exam' || r.category === 'custom'
+      ? r.category
+      : 'study';
+  const time = typeof r.time === 'string' && /^\d{1,2}:\d{2}$/.test(r.time) ? r.time : '09:00';
+  const daysOfWeek = Array.isArray(r.daysOfWeek)
+    ? Array.from(
+        new Set(
+          r.daysOfWeek
+            .map((d) => Math.floor(Number(d)))
+            .filter((d) => Number.isFinite(d) && d >= 0 && d <= 6)
+        )
+      ).sort((a, b) => a - b)
+    : undefined;
+  return {
+    id,
+    title,
+    message: typeof r.message === 'string' ? r.message.trim().slice(0, 180) : '',
+    time,
+    recurrence: validRecurrence,
+    date: typeof r.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(r.date) ? r.date : undefined,
+    daysOfWeek: validRecurrence === 'weekly' ? (daysOfWeek && daysOfWeek.length > 0 ? daysOfWeek : [1, 3, 5]) : undefined,
+    category: validCategory,
+    enabled: typeof r.enabled === 'boolean' ? r.enabled : true,
+    createdAt: typeof r.createdAt === 'number' && Number.isFinite(r.createdAt) ? r.createdAt : Date.now(),
+    lastFiredKey: typeof r.lastFiredKey === 'string' ? r.lastFiredKey : undefined,
+    snoozedUntilMs:
+      typeof r.snoozedUntilMs === 'number' && Number.isFinite(r.snoozedUntilMs) && r.snoozedUntilMs > 0
+        ? Math.floor(r.snoozedUntilMs)
+        : undefined,
+  };
+}
+
+/**
+ * Pure computation of the next occurrence Date for a custom reminder given `now`.
+ * Respects an active future `snoozedUntilMs`, otherwise supports one-time dates,
+ * daily, weekdays (Mon-Fri), and custom weekly day sets.
+ */
+export function computeNextReminderOccurrence(
+  reminder: CustomStudyReminder,
+  now: Date = new Date()
+): Date | null {
+  if (
+    typeof reminder.snoozedUntilMs === 'number' &&
+    Number.isFinite(reminder.snoozedUntilMs) &&
+    reminder.snoozedUntilMs > now.getTime()
+  ) {
+    return new Date(reminder.snoozedUntilMs);
+  }
+
+  const { hour, minute } = parseHourMinute(reminder.time, 9, 0);
+
+  if (reminder.recurrence === 'once') {
+    if (!reminder.date || !/^\d{4}-\d{2}-\d{2}$/.test(reminder.date)) return null;
+    const [y, m, d] = reminder.date.split('-').map(Number);
+    const target = new Date(y, m - 1, d, hour, minute, 0, 0);
+    return target.getTime() > now.getTime() ? target : null;
+  }
+
+  const allowedDays =
+    reminder.recurrence === 'daily'
+      ? new Set([0, 1, 2, 3, 4, 5, 6])
+      : reminder.recurrence === 'weekdays'
+        ? new Set([1, 2, 3, 4, 5])
+        : new Set(
+            reminder.daysOfWeek && reminder.daysOfWeek.length > 0
+              ? reminder.daysOfWeek
+              : [now.getDay()]
+          );
+
+  for (let offset = 0; offset <= 7; offset += 1) {
+    const candidate = new Date(
+      now.getFullYear(),
+      now.getMonth(),
+      now.getDate() + offset,
+      hour,
+      minute,
+      0,
+      0
+    );
+    if (!allowedDays.has(candidate.getDay())) continue;
+    if (candidate.getTime() > now.getTime()) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+export function formatReminderRecurrenceLabel(reminder: CustomStudyReminder): string {
+  switch (reminder.recurrence) {
+    case 'daily':
+      return 'Daily';
+    case 'weekdays':
+      return 'Weekdays (Mon–Fri)';
+    case 'weekly': {
+      const days =
+        reminder.daysOfWeek && reminder.daysOfWeek.length > 0
+          ? reminder.daysOfWeek
+          : [1];
+      if (days.length === 7) return 'Daily';
+      if (days.length === 5 && days.join(',') === '1,2,3,4,5') return 'Weekdays (Mon–Fri)';
+      if (days.length === 2 && days.join(',') === '0,6') return 'Weekends (Sat–Sun)';
+      return `Weekly · ${days.map((d) => REMINDER_WEEKDAY_LABELS[d] || '').filter(Boolean).join(', ')}`;
+    }
+    case 'once':
+    default:
+      return reminder.date ? `Once · ${reminder.date}` : 'One-time';
+  }
+}
+
+export function formatNextReminderRunLabel(nextDate: Date | null, now: Date = new Date()): string {
+  if (!nextDate) return 'Completed / Past';
+  const hh = String(nextDate.getHours()).padStart(2, '0');
+  const mm = String(nextDate.getMinutes()).padStart(2, '0');
+  const todayISO = formatLocalISODate(now);
+  const tomorrow = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
+  const tomorrowISO = formatLocalISODate(tomorrow);
+  const targetISO = formatLocalISODate(nextDate);
+  if (targetISO === todayISO) return `Today at ${hh}:${mm}`;
+  if (targetISO === tomorrowISO) return `Tomorrow at ${hh}:${mm}`;
+  const dayLabel = REMINDER_WEEKDAY_LABELS[nextDate.getDay()];
+  const monthNames = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  return `${dayLabel}, ${monthNames[nextDate.getMonth()]} ${nextDate.getDate()} at ${hh}:${mm}`;
+}
+
+/**
+ * Expands enabled custom recurring & one-time reminders into concrete upcoming
+ * notification slots over `horizonDays` (default 30 days, capped at 128 slots)
+ * for previewing schedules and fallback scheduling.
+ */
+export function buildUpcomingCustomReminderEvents(
+  cfg: RevisionReminderConfig,
+  now: Date = new Date(),
+  horizonDays = 30,
+  maxSlots = 128
+): ScheduledCustomReminderEvent[] {
+  if (!cfg.enabled) return [];
+  const enabledList = (cfg.customReminders || []).filter((r) => r.enabled);
+  if (enabledList.length === 0) return [];
+
+  const horizonEnd = new Date(
+    now.getFullYear(),
+    now.getMonth(),
+    now.getDate() + Math.max(1, horizonDays),
+    23,
+    59,
+    59,
+    999
+  ).getTime();
+
+  const events: Array<Omit<ScheduledCustomReminderEvent, 'notificationId'>> = [];
+
+  for (const reminder of enabledList) {
+    const { hour, minute } = parseHourMinute(reminder.time, 9, 0);
+    const body =
+      reminder.message.trim() ||
+      `Scheduled ${formatReminderRecurrenceLabel(reminder).toLowerCase()} study reminder`;
+
+    // Include active future snooze occurrence first if inside horizon
+    if (
+      typeof reminder.snoozedUntilMs === 'number' &&
+      reminder.snoozedUntilMs > now.getTime() &&
+      reminder.snoozedUntilMs <= horizonEnd
+    ) {
+      events.push({
+        reminderId: reminder.id,
+        title: reminder.title,
+        body,
+        at: new Date(reminder.snoozedUntilMs),
+        category: reminder.category,
+        recurrence: reminder.recurrence,
+      });
+    }
+
+    if (reminder.recurrence === 'once') {
+      const next = computeNextReminderOccurrence({ ...reminder, snoozedUntilMs: undefined }, now);
+      if (next && next.getTime() <= horizonEnd) {
+        events.push({
+          reminderId: reminder.id,
+          title: reminder.title,
+          body,
+          at: next,
+          category: reminder.category,
+          recurrence: reminder.recurrence,
+        });
+      }
+      continue;
+    }
+
+    const allowedDays =
+      reminder.recurrence === 'daily'
+        ? new Set([0, 1, 2, 3, 4, 5, 6])
+        : reminder.recurrence === 'weekdays'
+          ? new Set([1, 2, 3, 4, 5])
+          : new Set(
+              reminder.daysOfWeek && reminder.daysOfWeek.length > 0
+                ? reminder.daysOfWeek
+                : [now.getDay()]
+            );
+
+    for (let offset = 0; offset <= horizonDays; offset += 1) {
+      const slot = new Date(
+        now.getFullYear(),
+        now.getMonth(),
+        now.getDate() + offset,
+        hour,
+        minute,
+        0,
+        0
+      );
+      if (!allowedDays.has(slot.getDay())) continue;
+      if (slot.getTime() <= now.getTime() || slot.getTime() > horizonEnd) continue;
+      events.push({
+        reminderId: reminder.id,
+        title: reminder.title,
+        body,
+        at: slot,
+        category: reminder.category,
+        recurrence: reminder.recurrence,
+      });
+    }
+  }
+
+  events.sort((a, b) => a.at.getTime() - b.at.getTime());
+  const limit = Math.max(1, Math.min(256, Math.floor(maxSlots)));
+  return events.slice(0, limit).map((ev, idx) => ({
+    ...ev,
+    notificationId: 7300 + idx,
+  }));
+}
+
+/**
+ * Pure active-session checker for web / foreground reminder triggers.
+ * Matches enabled custom reminders scheduled for the current minute (or within
+ * a 2-minute catch-up grace window) or whose snooze timer just elapsed,
+ * ensuring each slot fires once and never duplicates.
+ */
+export function findDueWebCustomReminders(
+  cfg: RevisionReminderConfig,
+  now: Date = new Date()
+): Array<{ reminder: CustomStudyReminder; fireKey: string }> {
+  if (!cfg.enabled) return [];
+  const todayISO = formatLocalISODate(now);
+  const todayDay = now.getDay();
+  const nowMs = now.getTime();
+  const nowMinutes = now.getHours() * 60 + now.getMinutes();
+  const due: Array<{ reminder: CustomStudyReminder; fireKey: string }> = [];
+
+  for (const reminder of cfg.customReminders || []) {
+    if (!reminder.enabled) continue;
+
+    // 1. Check active snooze deadline first (2-minute catch-up window)
+    if (
+      typeof reminder.snoozedUntilMs === 'number' &&
+      Number.isFinite(reminder.snoozedUntilMs) &&
+      reminder.snoozedUntilMs > 0
+    ) {
+      const snoozeElapsedMs = nowMs - reminder.snoozedUntilMs;
+      if (snoozeElapsedMs >= 0 && snoozeElapsedMs <= 2 * 60_000) {
+        const snoozeFireKey = `snooze@${reminder.snoozedUntilMs}`;
+        if (reminder.lastFiredKey !== snoozeFireKey) {
+          due.push({ reminder, fireKey: snoozeFireKey });
+        }
+        continue;
+      }
+      if (snoozeElapsedMs < 0) {
+        // Still actively snoozed into the future — wait for snooze target
+        continue;
+      }
+    }
+
+    const { hour, minute } = parseHourMinute(reminder.time, 9, 0);
+    const targetMinutes = hour * 60 + minute;
+    const diff = nowMinutes - targetMinutes;
+    if (diff < 0 || diff > 2) continue;
+
+    let matchesDay = false;
+    if (reminder.recurrence === 'once') {
+      matchesDay = reminder.date === todayISO;
+    } else if (reminder.recurrence === 'daily') {
+      matchesDay = true;
+    } else if (reminder.recurrence === 'weekdays') {
+      matchesDay = todayDay >= 1 && todayDay <= 5;
+    } else if (reminder.recurrence === 'weekly') {
+      matchesDay = (reminder.daysOfWeek || []).includes(todayDay);
+    }
+    if (!matchesDay) continue;
+
+    const fireKey = `${todayISO}@${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`;
+    if (reminder.lastFiredKey === fireKey) continue;
+    due.push({ reminder, fireKey });
+  }
+
+  return due;
+}
+
+/**
+ * Pure helper to snooze a custom reminder by N minutes (default 15m).
+ * Re-enables a one-time reminder if it was just auto-disabled upon firing.
+ */
+export function snoozeCustomReminderPure(
+  cfg: RevisionReminderConfig,
+  reminderId: string,
+  snoozeMinutes = 15,
+  nowMs: number = Date.now()
+): RevisionReminderConfig {
+  const safeMinutes = Math.max(1, Math.min(240, Math.round(snoozeMinutes)));
+  const snoozedUntilMs = nowMs + safeMinutes * 60_000;
+  return {
+    ...cfg,
+    customReminders: (cfg.customReminders || []).map((r) =>
+      r.id === reminderId
+        ? {
+            ...r,
+            enabled: true,
+            snoozedUntilMs,
+          }
+        : r
+    ),
+  };
+}
+
+/**
+ * Pure helper to clear an active snooze on a custom reminder.
+ */
+export function clearCustomReminderSnoozePure(
+  cfg: RevisionReminderConfig,
+  reminderId: string
+): RevisionReminderConfig {
+  return {
+    ...cfg,
+    customReminders: (cfg.customReminders || []).map((r) =>
+      r.id === reminderId ? { ...r, snoozedUntilMs: undefined } : r
+    ),
+  };
+}
+
+export interface ReminderEngineHealthSummary {
+  enabled: boolean;
+  activeCustomCount: number;
+  snoozedCount: number;
+  totalActiveSchedules: number;
+  nextEventTitle: string | null;
+  nextEventLabel: string;
+}
+
+/**
+ * Summarizes the next upcoming alert across Morning Brief, Evening Check-In,
+ * and all enabled custom reminders (including active snoozes).
+ */
+export function summarizeReminderEngineHealthPure(
+  cfg: RevisionReminderConfig,
+  now: Date = new Date()
+): ReminderEngineHealthSummary {
+  const enabledCustoms = (cfg.customReminders || []).filter((r) => r.enabled);
+  const snoozedCount = enabledCustoms.filter(
+    (r) => typeof r.snoozedUntilMs === 'number' && r.snoozedUntilMs > now.getTime()
+  ).length;
+  const dailySlots = (cfg.morningEnabled ? 1 : 0) + (cfg.eveningEnabled ? 1 : 0);
+
+  if (!cfg.enabled) {
+    return {
+      enabled: false,
+      activeCustomCount: enabledCustoms.length,
+      snoozedCount,
+      totalActiveSchedules: 0,
+      nextEventTitle: null,
+      nextEventLabel: 'Reminders paused',
+    };
+  }
+
+  const candidates: Array<{ title: string; at: Date }> = [];
+
+  if (cfg.morningEnabled) {
+    const mNext = computeNextReminderOccurrence(
+      {
+        id: '__morning__',
+        title: 'Morning Study Brief',
+        message: '',
+        time: cfg.morningTime,
+        recurrence: 'daily',
+        category: 'study',
+        enabled: true,
+        createdAt: 0,
+      },
+      now
+    );
+    if (mNext) candidates.push({ title: 'Morning Study Brief', at: mNext });
+  }
+
+  if (cfg.eveningEnabled) {
+    const eNext = computeNextReminderOccurrence(
+      {
+        id: '__evening__',
+        title: 'Evening Check-In',
+        message: '',
+        time: cfg.eveningTime,
+        recurrence: 'daily',
+        category: 'revision',
+        enabled: true,
+        createdAt: 0,
+      },
+      now
+    );
+    if (eNext) candidates.push({ title: 'Evening Check-In', at: eNext });
+  }
+
+  for (const rem of enabledCustoms) {
+    const next = computeNextReminderOccurrence(rem, now);
+    if (next) {
+      candidates.push({ title: rem.title, at: next });
+    }
+  }
+
+  candidates.sort((a, b) => a.at.getTime() - b.at.getTime());
+  const nearest = candidates[0] || null;
+
+  return {
+    enabled: true,
+    activeCustomCount: enabledCustoms.length,
+    snoozedCount,
+    totalActiveSchedules: dailySlots + enabledCustoms.length,
+    nextEventTitle: nearest ? nearest.title : null,
+    nextEventLabel: nearest ? formatNextReminderRunLabel(nearest.at, now) : 'No upcoming schedule',
+  };
+}
+
+/**
+ * Computes the exact latest local YYYY-MM-DD date on which real study activity
+ * occurred (focus minutes/checkins logged, topic completed, or revision logged).
+ * Matches buildConsistencyHeatmap strictly — never counts passive app opens.
+ */
+export function computeLastStudiedDateISOPure(
+  studyLogDates: Record<
+    string,
+    { focusMinutes?: number; checkins?: number }
+  > = {},
+  topics: Array<{
+    completed?: boolean;
+    completionDate?: string;
+    revisionHistory?: Array<{ date?: string }>;
+  }> = []
+): string {
+  let latest = '';
+
+  const considerDateISO = (iso?: string) => {
+    if (!iso || typeof iso !== 'string') return;
+    const trimmed = iso.trim();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return;
+    if (!latest || trimmed > latest) latest = trimmed;
+  };
+
+  for (const [dateISO, entry] of Object.entries(studyLogDates || {})) {
+    if (!entry) continue;
+    const hasActivity = (entry.focusMinutes || 0) > 0 || (entry.checkins || 0) > 0;
+    if (hasActivity) {
+      considerDateISO(dateISO);
+    }
+  }
+
+  for (const t of topics || []) {
+    if (t.completed && t.completionDate) {
+      considerDateISO(t.completionDate);
+    }
+    if (Array.isArray(t.revisionHistory)) {
+      for (const h of t.revisionHistory) {
+        if (h?.date) considerDateISO(h.date);
+      }
+    }
+  }
+
+  return latest;
+}
+
+/**
+ * Pure idempotent deduplicator for Android home-screen widget checklist actions.
+ * Prevents duplicate topic/revision toggles when a widget action arrives both via
+ * live BroadcastReceiver event and SharedPreferences pending queue drain.
+ */
+export function deduplicateWidgetActionsPure<T extends { actionId: string }>(
+  actions: T[],
+  seenIds: Set<string>,
+  maxHistory = 300
+): T[] {
+  const fresh: T[] = [];
+  for (const act of actions) {
+    if (!act || !act.actionId) continue;
+    if (seenIds.has(act.actionId)) continue;
+    seenIds.add(act.actionId);
+    fresh.push(act);
+  }
+  if (seenIds.size > maxHistory) {
+    const excess = seenIds.size - maxHistory;
+    let removed = 0;
+    for (const id of seenIds) {
+      seenIds.delete(id);
+      removed += 1;
+      if (removed >= excess) break;
+    }
+  }
+  return fresh;
+}
+
 export function readReminderConfig(): RevisionReminderConfig {
   try {
     const raw = window.localStorage.getItem(REMINDER_STORAGE_KEY);
     if (!raw) return DEFAULT_REMINDER_CONFIG;
     const parsed = JSON.parse(raw) as Partial<RevisionReminderConfig>;
+    const customReminders = Array.isArray(parsed.customReminders)
+      ? parsed.customReminders
+          .map((item) => sanitizeCustomStudyReminder(item))
+          .filter((item): item is CustomStudyReminder => item !== null)
+      : [];
     return {
       enabled: typeof parsed.enabled === 'boolean' ? parsed.enabled : DEFAULT_REMINDER_CONFIG.enabled,
       morningEnabled:
@@ -156,6 +715,7 @@ export function readReminderConfig(): RevisionReminderConfig {
         typeof parsed.eveningTime === 'string' && /^\d{1,2}:\d{2}$/.test(parsed.eveningTime)
           ? parsed.eveningTime
           : DEFAULT_REMINDER_CONFIG.eveningTime,
+      customReminders,
     };
   } catch {
     return DEFAULT_REMINDER_CONFIG;

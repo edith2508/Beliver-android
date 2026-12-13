@@ -368,13 +368,20 @@ export function CanvasOpenCanvasOverview({
                 <ArrowUpDown className="w-3.5 h-3.5 text-violet-500" /> Swap w/ Bottom
               </button>
             )}
-            {derived.splitTabIds.length >= 2 && (
+            {(derived.splitTabIds.length + derived.floatingWindows.length + derived.dockedTabIds.length >= 2 ||
+              derived.floatingWindows.length >= 1 ||
+              derived.dockedTabIds.length >= 1) && (
               <button
                 type="button"
                 data-testid="overview-save-group-toggle-btn"
                 onClick={() => {
+                  const allIds = [
+                    ...derived.splitTabIds,
+                    ...derived.floatingWindows.map((fw) => fw.tabId),
+                    ...derived.dockedTabIds,
+                  ];
                   setGroupTitle(
-                    `Study Group — ${derived.splitTabIds
+                    `Study Group — ${allIds
                       .slice(0, 2)
                       .map((id) => tabMap.get(id)?.title || '')
                       .filter(Boolean)

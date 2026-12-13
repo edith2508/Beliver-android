@@ -6,7 +6,6 @@ import android.appwidget.AppWidgetProvider;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
-import android.content.SharedPreferences;
 import android.net.Uri;
 import android.os.Build;
 import android.widget.RemoteViews;
@@ -34,30 +33,28 @@ public class BeliverWidgetProvider extends AppWidgetProvider {
     }
 
     private static void updateSingleWidget(Context context, AppWidgetManager manager, int appWidgetId) {
-        SharedPreferences prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
-        String examTitle = prefs.getString("examTitle", "BELIVER Study Brief");
-        int countdownDays = prefs.getInt("countdownDays", -1);
-        int dueRevisions = prefs.getInt("dueRevisions", 0);
-        int dueTopics = prefs.getInt("dueTopics", 0);
-        int streakDays = prefs.getInt("streakDays", 0);
-        int focusMinutes = prefs.getInt("focusMinutes", 0);
+        BeliverWidgetDataHelper.LiveWidgetState live = BeliverWidgetDataHelper.computeLiveState(context);
 
         RemoteViews views = new RemoteViews(context.getPackageName(), R.layout.widget_beliver_study);
-        views.setTextViewText(R.id.widget_title, examTitle != null && !examTitle.isEmpty() ? examTitle : "BELIVER Study Brief");
-        views.setTextViewText(
-                R.id.widget_subtitle,
-                dueRevisions > 0
-                        ? dueRevisions + " revision" + (dueRevisions == 1 ? "" : "s") + " waiting today"
-                        : "All revisions clear · Tap to study"
-        );
+        views.setTextViewText(R.id.widget_title, live.examTitle);
+
+        String subtitle;
+        if (live.freshTodayCount > 0 || live.revisionsTodayCount > 0 || live.overdueCount > 0) {
+            subtitle = live.freshTodayCount + " fresh · "
+                    + live.revisionsTodayCount + " rev · "
+                    + live.overdueCount + " dues";
+        } else {
+            subtitle = "All caught up for today · " + live.completionPct + "% syllabus done";
+        }
+        views.setTextViewText(R.id.widget_subtitle, subtitle);
         views.setTextViewText(
                 R.id.widget_countdown,
-                countdownDays >= 0 ? (countdownDays + "d left") : "Ready"
+                live.countdownDays >= 0 ? (live.countdownDays + "d left") : "Set date"
         );
-        views.setTextViewText(R.id.widget_due_revisions, String.valueOf(Math.max(0, dueRevisions)));
-        views.setTextViewText(R.id.widget_due_topics, String.valueOf(Math.max(0, dueTopics)));
-        views.setTextViewText(R.id.widget_streak, Math.max(0, streakDays) + "d");
-        views.setTextViewText(R.id.widget_focus, Math.max(0, focusMinutes) + "m");
+        views.setTextViewText(R.id.widget_due_revisions, String.valueOf(Math.max(0, live.dueRevisions)));
+        views.setTextViewText(R.id.widget_due_topics, String.valueOf(Math.max(0, live.dueTopics)));
+        views.setTextViewText(R.id.widget_streak, Math.max(0, live.streakDays) + "d");
+        views.setTextViewText(R.id.widget_focus, Math.max(0, live.focusMinutes) + "m");
 
         Intent launchIntent = new Intent(context, MainActivity.class);
         launchIntent.setAction(Intent.ACTION_VIEW);

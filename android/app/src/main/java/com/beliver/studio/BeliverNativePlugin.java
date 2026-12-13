@@ -1,5 +1,6 @@
 package com.beliver.studio;
 
+import android.app.Activity;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
@@ -8,19 +9,31 @@ import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.Rect;
 import android.net.Uri;
 import android.os.Build;
+import android.os.Handler;
+import android.os.HandlerThread;
 import android.print.PrintAttributes;
 import android.print.PrintDocumentAdapter;
 import android.print.PrintManager;
 import android.speech.tts.TextToSpeech;
 import android.speech.tts.UtteranceProgressListener;
+import android.util.Base64;
+import android.util.DisplayMetrics;
+import android.view.PixelCopy;
+import android.view.View;
+import android.view.Window;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 
 import androidx.core.app.NotificationCompat;
+
+import java.io.ByteArrayOutputStream;
 
 import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
@@ -62,6 +75,17 @@ public class BeliverNativePlugin extends Plugin {
             ev.put("url", url);
             inst.notifyListeners("shortcutDeepLink", ev);
         }
+    }
+
+    public static boolean dispatchWidgetChecklistAction(String actionJson) {
+        BeliverNativePlugin inst = activeInstance.get();
+        if (inst != null && actionJson != null && !actionJson.isEmpty()) {
+            JSObject ev = new JSObject();
+            ev.put("actionJson", actionJson);
+            inst.notifyListeners("widgetChecklistAction", ev);
+            return true;
+        }
+        return false;
     }
 
     private void initTtsIfNeeded() {
@@ -243,6 +267,50 @@ public class BeliverNativePlugin extends Plugin {
     }
 
     @PluginMethod
+    public void consumePendingWidgetChecklistActions(PluginCall call) {
+        Context context = getContext();
+        JSObject ret = new JSObject();
+        ret.put("actionsJson", context != null ? BeliverWidgetDataHelper.consumePendingActionsJson(context) : "[]");
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void acknowledgeWidgetChecklistAction(PluginCall call) {
+        Context context = getContext();
+        String actionId = call.getString("actionId", "");
+        boolean acknowledged = false;
+        if (context != null && actionId != null && !actionId.isEmpty()) {
+            BeliverWidgetDataHelper.acknowledgePendingAction(context, actionId);
+            acknowledged = true;
+        }
+        JSObject ret = new JSObject();
+        ret.put("acknowledged", acknowledged);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void syncCustomReminders(PluginCall call) {
+        Context context = getContext();
+        if (context == null) {
+            JSObject ret = new JSObject();
+            ret.put("synced", false);
+            call.resolve(ret);
+            return;
+        }
+        boolean enabled = call.getBoolean("remindersEnabled", true);
+        String customRemindersJson = call.getString("customRemindersJson", "[]");
+        SharedPreferences prefs = context.getSharedPreferences(BeliverWidgetProvider.PREFS_NAME, Context.MODE_PRIVATE);
+        prefs.edit()
+                .putBoolean("remindersEnabled", enabled)
+                .putString(BeliverDailyBriefReceiver.KEY_CUSTOM_REMINDERS_JSON, customRemindersJson != null ? customRemindersJson : "[]")
+                .commit();
+        BeliverDailyBriefReceiver.rescheduleFromPrefs(context);
+        JSObject ret = new JSObject();
+        ret.put("synced", true);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
     public void updateWidgetData(PluginCall call) {
         Context context = getContext();
         if (context == null) {
@@ -269,30 +337,51 @@ public class BeliverNativePlugin extends Plugin {
         }
         int dueRevisions = call.getInt("dueRevisions", 0);
         int dueTopics = call.getInt("dueTopics", 0);
+        int freshTodayCount = call.getInt("freshTodayCount", 0);
+        int revisionsTodayCount = call.getInt("revisionsTodayCount", 0);
+        int overdueCount = call.getInt("overdueCount", 0);
+        int totalTopicsCount = call.getInt("totalTopicsCount", 0);
+        int completedTopicsCount = call.getInt("completedTopicsCount", 0);
         int streakDays = call.getInt("streakDays", 0);
         int focusMinutes = call.getInt("focusMinutes", 0);
         String examDateISO = call.getString("examDateISO", "");
+        String updatedDateISO = call.getString("updatedDateISO", BeliverWidgetDataHelper.todayISO());
+        String lastStudiedDateISO = call.getString("lastStudiedDateISO", null);
         int completionPct = call.getInt("completionPct", 0);
         float requiredDailyPace = call.getFloat("requiredDailyPace", 0f);
         int flashcardsDue = call.getInt("flashcardsDue", 0);
+        String checklistItemsJson = call.getString("checklistItemsJson", null);
         String checklistLinesJson = call.getString("checklistLinesJson", null);
         String revisionQueueLinesJson = call.getString("revisionQueueLinesJson", null);
         String pinnedStickyText = call.getString("pinnedStickyText", null);
         String scheduledTopicsJson = call.getString("scheduledTopicsJson", null);
+        String customRemindersJson = call.getString("customRemindersJson", null);
 
         SharedPreferences prefs = context.getSharedPreferences(BeliverWidgetProvider.PREFS_NAME, Context.MODE_PRIVATE);
         SharedPreferences.Editor ed = prefs.edit()
                 .putString("examTitle", examTitle)
                 .putString("examDateISO", examDateISO != null ? examDateISO : "")
+                .putString("updatedDateISO", updatedDateISO != null && !updatedDateISO.isEmpty() ? updatedDateISO : BeliverWidgetDataHelper.todayISO())
                 .putInt("countdownDays", countdownDays)
-                .putInt("dueRevisions", dueRevisions)
-                .putInt("dueTopics", dueTopics)
-                .putInt("streakDays", streakDays)
-                .putInt("focusMinutes", focusMinutes)
+                .putInt("dueRevisions", Math.max(0, dueRevisions))
+                .putInt("dueTopics", Math.max(0, dueTopics))
+                .putInt("freshTodayCount", Math.max(0, freshTodayCount))
+                .putInt("revisionsTodayCount", Math.max(0, revisionsTodayCount))
+                .putInt("overdueCount", Math.max(0, overdueCount))
+                .putInt("totalTopicsCount", Math.max(0, totalTopicsCount))
+                .putInt("completedTopicsCount", Math.max(0, completedTopicsCount))
+                .putInt("streakDays", Math.max(0, streakDays))
+                .putInt("focusMinutes", Math.max(0, focusMinutes))
                 .putInt("completionPct", Math.max(0, Math.min(100, completionPct)))
                 .putFloat("requiredDailyPace", Math.max(0f, requiredDailyPace))
                 .putInt("flashcardsDue", Math.max(0, flashcardsDue));
 
+        if (lastStudiedDateISO != null) {
+            ed.putString("lastStudiedDateISO", lastStudiedDateISO);
+        }
+        if (checklistItemsJson != null) {
+            ed.putString("checklistItemsJson", checklistItemsJson);
+        }
         if (checklistLinesJson != null) {
             ed.putString("checklistLinesJson", checklistLinesJson);
         }
@@ -304,6 +393,9 @@ public class BeliverNativePlugin extends Plugin {
         }
         if (scheduledTopicsJson != null) {
             ed.putString("scheduledTopicsJson", scheduledTopicsJson);
+        }
+        if (customRemindersJson != null) {
+            ed.putString(BeliverDailyBriefReceiver.KEY_CUSTOM_REMINDERS_JSON, customRemindersJson);
         }
 
         Boolean remindersEnabled = call.getBoolean("remindersEnabled", null);
@@ -317,16 +409,11 @@ public class BeliverNativePlugin extends Plugin {
             ed.putInt("eveningMin", call.getInt("eveningMin", 0));
         }
 
-        ed.apply();
+        ed.commit();
 
-        BeliverWidgetProvider.refreshAllWidgets(context);
-        BeliverCountdownWidgetProvider.refreshAllWidgets(context);
-        BeliverChecklistWidgetProvider.refreshAllWidgets(context);
-        BeliverStickyNoteWidgetProvider.refreshAllWidgets(context);
-        BeliverRevisionQueueWidgetProvider.refreshAllWidgets(context);
-        BeliverStreakFocusWidgetProvider.refreshAllWidgets(context);
+        BeliverWidgetDataHelper.refreshAllWidgets(context);
 
-        if (remindersEnabled != null) {
+        if (remindersEnabled != null || customRemindersJson != null) {
             BeliverDailyBriefReceiver.rescheduleFromPrefs(context);
         }
 
@@ -505,6 +592,208 @@ public class BeliverNativePlugin extends Plugin {
             ret.put("reason", reason);
             call.resolve(ret);
         });
+    }
+
+    /**
+     * Captures the exact on-screen hardware-composited pixels inside a CSS slot rect
+     * (used by BELIVER's Built-in App YouTube Player to capture real live playing frames).
+     */
+    @PluginMethod
+    public void captureScreenRegion(PluginCall call) {
+        final double xCss = call.getDouble("x", 0.0);
+        final double yCss = call.getDouble("y", 0.0);
+        final double wCss = call.getDouble("width", 0.0);
+        final double hCss = call.getDouble("height", 0.0);
+        final double viewportW = call.getDouble("viewportWidth", 0.0);
+        final double viewportH = call.getDouble("viewportHeight", 0.0);
+        final int maxWidth = Math.max(240, Math.min(1280, call.getInt("maxWidth", 860)));
+        final int quality = Math.max(60, Math.min(95, call.getInt("quality", 88)));
+
+        Activity activity = getActivity();
+        if (activity == null || wCss < 16 || hCss < 16) {
+            JSObject ret = new JSObject();
+            ret.put("ok", false);
+            call.resolve(ret);
+            return;
+        }
+
+        activity.runOnUiThread(() -> {
+            try {
+                Window window = activity.getWindow();
+                View decorView = window != null ? window.getDecorView() : null;
+                if (window == null || decorView == null || decorView.getWidth() <= 0 || decorView.getHeight() <= 0) {
+                    JSObject ret = new JSObject();
+                    ret.put("ok", false);
+                    call.resolve(ret);
+                    return;
+                }
+
+                DisplayMetrics metrics = activity.getResources().getDisplayMetrics();
+                float density = metrics != null ? metrics.density : 1f;
+                int offsetX = 0;
+                int offsetY = 0;
+                float scaleX = density;
+                float scaleY = density;
+
+                WebView capWebView = this.bridge != null ? this.bridge.getWebView() : null;
+                if (capWebView != null && capWebView.getWidth() > 0 && capWebView.getHeight() > 0) {
+                    int[] webLoc = new int[2];
+                    capWebView.getLocationInWindow(webLoc);
+                    offsetX = webLoc[0];
+                    offsetY = webLoc[1];
+                    if (viewportW > 32 && viewportH > 32) {
+                        scaleX = (float) (capWebView.getWidth() / viewportW);
+                        scaleY = (float) (capWebView.getHeight() / viewportH);
+                    }
+                }
+
+                int winW = decorView.getWidth();
+                int winH = decorView.getHeight();
+                int left = Math.max(0, Math.min(winW - 16, offsetX + Math.round((float) (xCss * scaleX))));
+                int top = Math.max(0, Math.min(winH - 16, offsetY + Math.round((float) (yCss * scaleY))));
+                int right = Math.max(left + 16, Math.min(winW, offsetX + Math.round((float) ((xCss + wCss) * scaleX))));
+                int bottom = Math.max(top + 16, Math.min(winH, offsetY + Math.round((float) ((yCss + hCss) * scaleY))));
+                int srcW = right - left;
+                int srcH = bottom - top;
+
+                if (srcW < 16 || srcH < 16) {
+                    JSObject ret = new JSObject();
+                    ret.put("ok", false);
+                    call.resolve(ret);
+                    return;
+                }
+
+                int outW = Math.min(maxWidth, srcW);
+                int outH = Math.max(90, Math.round((outW * (float) srcH) / Math.max(1f, (float) srcW)));
+                final Bitmap destBitmap = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888);
+
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    Rect srcRect = new Rect(left, top, right, bottom);
+                    HandlerThread copyThread = new HandlerThread("BeliverPixelCopy");
+                    copyThread.start();
+                    Handler copyHandler = new Handler(copyThread.getLooper());
+                    try {
+                        PixelCopy.request(window, srcRect, destBitmap, copyResult -> {
+                            try {
+                                if (copyResult == PixelCopy.SUCCESS && !isBitmapLikelyBlank(destBitmap)) {
+                                    ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                                    destBitmap.compress(Bitmap.CompressFormat.JPEG, quality, baos);
+                                    String b64 = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP);
+                                    JSObject ret = new JSObject();
+                                    ret.put("ok", true);
+                                    ret.put("source", "native_pixelcopy");
+                                    ret.put("width", outW);
+                                    ret.put("height", outH);
+                                    ret.put("dataUrl", "data:image/jpeg;base64," + b64);
+                                    call.resolve(ret);
+                                } else {
+                                    JSObject ret = new JSObject();
+                                    ret.put("ok", false);
+                                    ret.put("reason", copyResult == PixelCopy.SUCCESS ? "blank_surface" : "pixelcopy_failed");
+                                    call.resolve(ret);
+                                }
+                            } catch (Exception ex) {
+                                JSObject ret = new JSObject();
+                                ret.put("ok", false);
+                                call.resolve(ret);
+                            } finally {
+                                destBitmap.recycle();
+                                copyThread.quitSafely();
+                            }
+                        }, copyHandler);
+                    } catch (IllegalArgumentException surfaceEx) {
+                        destBitmap.recycle();
+                        copyThread.quitSafely();
+                        JSObject ret = new JSObject();
+                        ret.put("ok", false);
+                        ret.put("reason", "window_unattached");
+                        call.resolve(ret);
+                    }
+                } else {
+                    Bitmap full = Bitmap.createBitmap(winW, winH, Bitmap.Config.ARGB_8888);
+                    Canvas fullCanvas = new Canvas(full);
+                    decorView.draw(fullCanvas);
+                    Canvas outCanvas = new Canvas(destBitmap);
+                    outCanvas.drawBitmap(full, new Rect(left, top, right, bottom), new Rect(0, 0, outW, outH), null);
+                    full.recycle();
+                    boolean blank = isBitmapLikelyBlank(destBitmap);
+                    if (blank) {
+                        destBitmap.recycle();
+                        JSObject ret = new JSObject();
+                        ret.put("ok", false);
+                        ret.put("reason", "blank_surface");
+                        call.resolve(ret);
+                        return;
+                    }
+                    ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                    destBitmap.compress(Bitmap.CompressFormat.JPEG, quality, baos);
+                    destBitmap.recycle();
+                    String b64 = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP);
+                    JSObject ret = new JSObject();
+                    ret.put("ok", true);
+                    ret.put("source", "native_viewcopy");
+                    ret.put("width", outW);
+                    ret.put("height", outH);
+                    ret.put("dataUrl", "data:image/jpeg;base64," + b64);
+                    call.resolve(ret);
+                }
+            } catch (Exception ex) {
+                JSObject ret = new JSObject();
+                ret.put("ok", false);
+                call.resolve(ret);
+            }
+        });
+    }
+
+    private static boolean isBitmapLikelyBlank(Bitmap bmp) {
+        if (bmp == null || bmp.isRecycled()) return true;
+        int w = bmp.getWidth();
+        int h = bmp.getHeight();
+        if (w < 8 || h < 8) return true;
+
+        int cols = Math.min(16, w);
+        int rows = Math.min(12, h);
+        int marginX = Math.max(2, (int) Math.floor(w * 0.04));
+        int marginY = Math.max(2, (int) Math.floor(h * 0.04));
+        int spanX = Math.max(1, w - marginX * 2 - 1);
+        int spanY = Math.max(1, h - marginY * 2 - 1);
+
+        int n = cols * rows;
+        double[] lumas = new double[n];
+        double minLum = 255.0;
+        double maxLum = 0.0;
+        double sumLum = 0.0;
+        int idx = 0;
+
+        for (int r = 0; r < rows; r++) {
+            int py = marginY + Math.round((r / (float) Math.max(1, rows - 1)) * spanY);
+            for (int c = 0; c < cols; c++) {
+                int px = marginX + Math.round((c / (float) Math.max(1, cols - 1)) * spanX);
+                int pixel = bmp.getPixel(px, py);
+                int red = (pixel >> 16) & 0xff;
+                int green = (pixel >> 8) & 0xff;
+                int blue = pixel & 0xff;
+                double luma = 0.2126 * red + 0.7152 * green + 0.0722 * blue;
+                lumas[idx++] = luma;
+                sumLum += luma;
+                if (luma < minLum) minLum = luma;
+                if (luma > maxLum) maxLum = luma;
+            }
+        }
+
+        double meanLum = sumLum / n;
+        double sqDiff = 0.0;
+        for (int i = 0; i < n; i++) {
+            double d = lumas[i] - meanLum;
+            sqDiff += d * d;
+        }
+        double stdDev = Math.sqrt(sqDiff / n);
+        double range = maxLum - minLum;
+
+        if (maxLum < 14.0 && stdDev < 4.5) return true;
+        if (range < 10.0 && stdDev < 3.2) return true;
+        if (range < 16.0 && stdDev < 2.2) return true;
+        return false;
     }
 
     @Override
