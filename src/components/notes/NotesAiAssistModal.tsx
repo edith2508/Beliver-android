@@ -171,7 +171,7 @@ export function NotesAiAssistModal({
       onClick={(e) => {
         if (e.target === e.currentTarget) handleCloseSafely();
       }}
-      className="no-print fixed inset-0 z-[82] bg-slate-900/28 dark:bg-slate-950/42 backdrop-blur-[6px] flex items-center justify-center p-3 sm:p-4"
+      className="no-print fixed inset-0 z-[212] bg-slate-900/28 dark:bg-slate-950/42 backdrop-blur-[6px] flex items-center justify-center p-3 sm:p-4"
     >
       <div className="w-full max-w-2xl max-h-[90vh] flex flex-col rounded-2xl bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border border-slate-200/90 dark:border-slate-700/80 shadow-2xl overflow-hidden">
         <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2 shrink-0">

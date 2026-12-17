@@ -372,11 +372,11 @@ export function CanvasStudyView() {
         syncModalOpen ||
         settingsDrawerOpen ||
         saveGroupModalOpen ||
-        canvasLauncherOpen
+        launchpadMode === 'modal'
     );
     return () => setCanvasOverlayOpen(false);
   }, [
-    canvasLauncherOpen,
+    launchpadMode,
     overviewOpen,
     questStudioOpen,
     saveGroupModalOpen,
@@ -670,8 +670,6 @@ export function CanvasStudyView() {
         slotZIndex?: number;
         slotOpacity?: number;
         compactMini?: boolean;
-        outlineOpen?: boolean;
-        onToggleOutline?: (next?: boolean) => void;
       }
     ): React.ReactNode => {
       if (!tab) {
@@ -724,20 +722,11 @@ export function CanvasStudyView() {
             </div>
           );
         }
-        return (
-          <RichNoteEditor
-            note={note}
-            compact
-            externalOutlineOpen={options.location === 'floating' ? options.outlineOpen : undefined}
-            onExternalOutlineChange={
-              options.location === 'floating' ? options.onToggleOutline : undefined
-            }
-          />
-        );
+        return <RichNoteEditor note={note} compact />;
       }
 
       if (tab.kind === 'a4') {
-        const noteId = tab.entityId || notes[0]?.id || 'quick-a4';
+        const noteId = tab.entityId || notes.find((n) => !n.trashed)?.id || 'quick-a4';
         return (
           <A4DraftingStudio
             noteId={noteId}
@@ -754,6 +743,11 @@ export function CanvasStudyView() {
         return <CanvasDocPane resource={res} tabId={tab.id} />;
       }
 
+      const isPortalMountedOnStage =
+        options.location === 'board' &&
+        (canvasWorkspace.paneTabIds.includes(tab.id) ||
+          (canvasWorkspace.floatingWindows || []).some((f) => f.tabId === tab.id && !f.minimized));
+
       if (tab.kind === 'youtube') {
         return (
           <CanvasYoutubePane
@@ -761,6 +755,10 @@ export function CanvasStudyView() {
             slotZIndex={options.slotZIndex ?? 15}
             slotOpacity={options.slotOpacity ?? 1}
             compactMini={Boolean(options.compactMini)}
+            disablePortalSlot={isPortalMountedOnStage}
+            onFocusInStage={
+              isPortalMountedOnStage ? () => moveTabBetweenSplitAndFloat(tab.id, 'focus') : undefined
+            }
           />
         );
       }
@@ -771,6 +769,10 @@ export function CanvasStudyView() {
             tab={tab}
             slotZIndex={options.slotZIndex ?? 15}
             slotOpacity={options.slotOpacity ?? 1}
+            disablePortalSlot={isPortalMountedOnStage}
+            onFocusInStage={
+              isPortalMountedOnStage ? () => moveTabBetweenSplitAndFloat(tab.id, 'focus') : undefined
+            }
           />
         );
       }
@@ -830,6 +832,8 @@ export function CanvasStudyView() {
     [
       activeBoard,
       boards,
+      canvasWorkspace.floatingWindows,
+      canvasWorkspace.paneTabIds,
       canvasWorkspace.tabViewStates,
       embedA4DataUrlsIntoCompanion,
       flashcards,
@@ -1725,8 +1729,6 @@ export function CanvasStudyView() {
                 slotZIndex: opts.slotZIndex,
                 slotOpacity: opts.slotOpacity,
                 compactMini: opts.compactMini,
-                outlineOpen: opts.outlineOpen,
-                onToggleOutline: opts.onToggleOutline,
               })
             }
             onDragTabStart={(tabId) => setDraggingTabId(tabId)}
@@ -1801,7 +1803,7 @@ export function CanvasStudyView() {
           aria-modal="true"
           data-testid="workspace-sync-modal"
           onClick={() => setSyncModalOpen(false)}
-          className="fixed inset-0 z-[85] bg-slate-950/75 flex items-center justify-center p-4"
+          className="fixed inset-0 z-[210] bg-slate-950/75 flex items-center justify-center p-4"
         >
           <div
             onClick={(e) => e.stopPropagation()}
@@ -2015,7 +2017,7 @@ export function CanvasStudyView() {
             setSaveGroupModalOpen(false);
             setEditingSavedGroupId(null);
           }}
-          className="fixed inset-0 z-[95] bg-slate-950/70 backdrop-blur-sm flex items-center justify-center p-4"
+          className="fixed inset-0 z-[215] bg-slate-950/70 backdrop-blur-sm flex items-center justify-center p-4"
         >
           <div
             onClick={(e) => e.stopPropagation()}

@@ -1681,7 +1681,7 @@ export function CanvasSpatialBoard({
                 height: zone.collapsed ? '42px' : `${zone.h}px`,
                 zIndex: 1,
               }}
-              className={`absolute rounded-2xl border-2 border-dashed ${palette.zoneBg} ${palette.zoneBorder} transition-[height,colors] overflow-hidden`}
+              className={`absolute rounded-2xl border-2 border-dashed ${palette.zoneBg} ${palette.zoneBorder} transition-[height,background-color,border-color] overflow-hidden`}
             >
               <div
                 onPointerDown={(e) => startDragZone(zone, e)}

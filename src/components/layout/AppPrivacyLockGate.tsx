@@ -94,7 +94,7 @@ export function AppPrivacyLockGate({ config, onUnlock }: AppPrivacyLockGateProps
       aria-modal="true"
       aria-label="BELIVER Privacy Lock"
       data-testid="app-privacy-lock-gate"
-      className="fixed inset-0 z-[120] bg-slate-950/95 backdrop-blur-md flex items-center justify-center p-5 text-white no-print"
+      className="fixed inset-0 z-[300] bg-slate-950/95 backdrop-blur-md flex items-center justify-center p-5 text-white no-print"
     >
       <div className="w-full max-w-sm rounded-3xl border border-slate-800 bg-slate-900/95 p-6 shadow-2xl space-y-5 text-center">
         <div className="flex flex-col items-center gap-3">

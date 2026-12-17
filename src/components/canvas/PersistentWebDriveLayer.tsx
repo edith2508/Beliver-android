@@ -15,6 +15,8 @@ import {
   type NativeWebViewOccluderCandidate,
   type NativeWebViewOccluderRect,
 } from '../../lib/canvasBrowserEngine';
+import { computeDriveContentGeometry, DRIVE_MAX_ZOOM } from '../../lib/driveViewerEngine';
+import { pruneDriveSessionMarkupToTabs } from '../../lib/driveSessionMarkupRegistry';
 import { consumeInnerTabTransferredFlag } from '../../lib/canvasBrowserWindowBus';
 import {
   isNativeBrowserAvailable,
@@ -81,19 +83,25 @@ function collectLiveNativeOccluders(
 
   // Bottom Dock tucked upper-arrow grab button & expanded tray (always above split & floating windows)
   const dockGrab = document.querySelector('[data-testid="canvas-bottom-dock-grab"]');
-  if (dockGrab) pushEl(dockGrab, 110, 14);
+  if (dockGrab) pushEl(dockGrab, 180, 14);
   const dockTray = document.querySelector('[data-testid="canvas-bottom-dock-tray"]');
-  if (dockTray) pushEl(dockTray, 110, 16);
+  if (dockTray) pushEl(dockTray, 180, 16);
 
-  // Floating edge rail, top split drop dock, and aero snap overlays
+  // Floating edge rail, top split drop dock, floating Launchpad, and aero snap overlays
+  const launchpadFloat = document.querySelector('[data-testid="launchpad-float-window"]');
+  if (launchpadFloat) pushEl(launchpadFloat, 175, 16);
   const edgeRail = document.querySelector('[data-testid="floating-edge-sidebar"]');
-  if (edgeRail) pushEl(edgeRail, 95, 14);
+  if (edgeRail) pushEl(edgeRail, 175, 14);
   const splitDockBar = document.querySelector('[data-testid="floating-split-dock-bar"]');
-  if (splitDockBar) pushEl(splitDockBar, 95, 16);
-  const aeroSnaps = document.querySelectorAll('[data-testid^="floating-aero-snap-"]');
+  if (splitDockBar) pushEl(splitDockBar, 175, 16);
+  const aeroSnaps = document.querySelectorAll(
+    '[data-testid^="floating-aero-snap-"], [data-testid^="floating-edge-dock-preview-"]'
+  );
   for (let i = 0; i < aeroSnaps.length; i += 1) {
-    pushEl(aeroSnaps[i], 85, 16);
+    pushEl(aeroSnaps[i], 190, 16);
   }
+  const hapticBanner = document.querySelector('[data-testid="floating-edge-haptic-banner"]');
+  if (hapticBanner) pushEl(hapticBanner, 193, 999);
 
   return computeNativeWebViewOccluders(slotRect, slotZIndex, candidates);
 }
@@ -145,6 +153,7 @@ function SinglePersistentWebDriveHost({
 
   const hostRef = useRef<HTMLDivElement | null>(null);
   const scrollWrapRef = useRef<HTMLDivElement | null>(null);
+  const stageTransformRef = useRef<HTMLDivElement | null>(null);
   const restoredForKeyRef = useRef<string>('');
   const wasVisibleRef = useRef<boolean>(false);
   const activeNativeKeyRef = useRef<string | null>(null);
@@ -163,7 +172,7 @@ function SinglePersistentWebDriveHost({
   // Note: use nullish coalescing so an explicit empty embedSrc (e.g. Browser Home tab) hides cleanly
   const effectiveEmbedSrc = slotReg ? slotReg.embedSrc : fallbackEmbedSrc;
   const effectiveTitle = slotReg?.title || tab.title || 'Web Browser';
-  const effectiveZoom = Math.max(0.4, Math.min(3.5, slotReg?.zoom ?? savedView?.docZoom ?? 1));
+  const effectiveZoom = Math.max(0.4, Math.min(DRIVE_MAX_ZOOM, slotReg?.zoom ?? savedView?.docZoom ?? 1));
   const reloadNonce = slotReg?.reloadNonce ?? 0;
   const showFallback = Boolean(slotReg?.showFallback) || !effectiveEmbedSrc;
   const interactive = slotReg?.interactive ?? true;
@@ -186,6 +195,18 @@ function SinglePersistentWebDriveHost({
         if (!el) return;
         el.scrollLeft = Math.max(0, left);
         el.scrollTop = Math.max(0, top);
+      },
+      setLiveTransform: (transform) => {
+        const el = stageTransformRef.current;
+        if (!el) return;
+        if (!transform) {
+          el.style.transform = '';
+          el.style.willChange = '';
+          return;
+        }
+        el.style.willChange = 'transform';
+        el.style.transformOrigin = '0 0';
+        el.style.transform = `translate3d(${transform.tx.toFixed(2)}px, ${transform.ty.toFixed(2)}px, 0) scale(${transform.relScale.toFixed(4)})`;
       },
     });
     return () => {
@@ -577,12 +598,21 @@ function SinglePersistentWebDriveHost({
 
   if (!effectiveEmbedSrc || useNativeWebView) return null;
 
+  const viewportW = Math.max(1, Math.round(slotRect?.width || 800));
+  const viewportH = Math.max(1, Math.round(slotRect?.height || 600));
+  const zoomGeom = computeDriveContentGeometry(effectiveZoom, viewportW, viewportH);
+  const isZoomedOut = zoomGeom.scale < 0.99;
+  const isScaled = Math.abs(zoomGeom.scale - 1) > 0.005;
+
   return (
     <div
       ref={hostRef}
       data-testid={`persistent-web-drive-host-${tab.id}`}
       data-lifecycle-tier={lifecycleTier}
       data-disable-browser-zoom="true"
+      data-drive-stage-scale={zoomGeom.scale.toFixed(2)}
+      data-drive-stage-width={zoomGeom.contentWidth}
+      data-drive-stage-height={zoomGeom.contentHeight}
       style={
         isVisible && slotRect
           ? {
@@ -622,32 +652,52 @@ function SinglePersistentWebDriveHost({
           if (!isVisible) return;
           slotReg?.onScrollPersist?.(e.currentTarget.scrollLeft, e.currentTarget.scrollTop);
         }}
-        className="w-full h-full overflow-auto relative"
+        className={`w-full h-full overflow-auto relative transition-colors ${
+          isZoomedOut ? 'bg-slate-900/12 dark:bg-black/40' : ''
+        }`}
       >
         <div
           style={{
-            width: `${Math.max(100, Math.round(effectiveZoom * 100))}%`,
-            height: `${Math.max(100, Math.round(effectiveZoom * 100))}%`,
+            width: `${Math.max(viewportW, zoomGeom.contentWidth)}px`,
+            height: `${Math.max(viewportH, zoomGeom.contentHeight)}px`,
           }}
           className="relative"
         >
-          <iframe
-            key={`${effectiveNativeKey}-${reloadNonce}-${effectiveEmbedSrc}`}
-            src={effectiveEmbedSrc}
-            title={effectiveTitle}
-            allow="autoplay; fullscreen"
-            allowFullScreen
-            referrerPolicy="no-referrer-when-downgrade"
-            onLoad={() => slotReg?.onLoad?.()}
-            onError={() => slotReg?.onError?.()}
+          <div
+            ref={stageTransformRef}
+            data-testid={`persistent-web-drive-stage-${tab.id}`}
             style={{
-              width: `${Math.round((1 / Math.max(0.4, effectiveZoom)) * 1000) / 10}%`,
-              height: `${Math.round((1 / Math.max(0.4, effectiveZoom)) * 1000) / 10}%`,
-              transform: `scale(${effectiveZoom})`,
-              transformOrigin: 'top left',
+              position: 'absolute',
+              left: `${zoomGeom.offsetX}px`,
+              top: `${zoomGeom.offsetY}px`,
+              width: `${zoomGeom.contentWidth}px`,
+              height: `${zoomGeom.contentHeight}px`,
+              overflow: 'hidden',
+              transformOrigin: '0 0',
             }}
-            className="border-0 block bg-white dark:bg-slate-950"
-          />
+            className={isZoomedOut ? 'rounded-md shadow-lg ring-1 ring-black/15 dark:ring-white/15' : ''}
+          >
+            <iframe
+              key={`${effectiveNativeKey}-${reloadNonce}-${effectiveEmbedSrc}`}
+              src={effectiveEmbedSrc}
+              title={effectiveTitle}
+              allow="autoplay; fullscreen"
+              allowFullScreen
+              referrerPolicy="no-referrer-when-downgrade"
+              onLoad={() => slotReg?.onLoad?.()}
+              onError={() => slotReg?.onError?.()}
+              style={{
+                width: `${viewportW}px`,
+                height: `${viewportH}px`,
+                transform: isScaled ? `scale(${zoomGeom.scale})` : 'none',
+                transformOrigin: 'top left',
+                willChange: isScaled ? 'transform' : undefined,
+                filter: slotReg?.filterCss || undefined,
+              }}
+              data-comfort-filter={slotReg?.filterCss ? 'active' : 'original'}
+              className="border-0 block bg-white dark:bg-slate-950 transition-[filter] duration-150"
+            />
+          </div>
         </div>
       </div>
     </div>
@@ -842,6 +892,12 @@ export function PersistentWebDriveLayer() {
       recordWindowTabsActive(fgIds);
     }
   }, [webTabs, lifecyclePlan.tierByTabId]);
+
+  // Automatically purge temporary per-page Drive markup for any Drive tab closed from Canvas Study
+  useEffect(() => {
+    const activeTabIds = new Set(canvasWorkspace.tabs.map((t) => t.id));
+    pruneDriveSessionMarkupToTabs(activeTabIds);
+  }, [canvasWorkspace.tabs]);
 
   // Sleep-sweep timer: ONLY runs when >=1 web tab is sitting in warm-cached with a finite sleep timeout
   const hasWarmWebTabs = useMemo(

@@ -686,7 +686,7 @@ public class BeliverBrowserPlugin extends Plugin {
             List<UserAgentMetadata.BrandVersion> brands = new ArrayList<>();
             if (!suppressBrands) {
                 brands.add(new UserAgentMetadata.BrandVersion.Builder()
-                        .setBrand("Not(A:Brand")
+                        .setBrand("Not)A;Brand")
                         .setMajorVersion("99")
                         .setFullVersion("99.0.0.0")
                         .build());
@@ -829,23 +829,17 @@ public class BeliverBrowserPlugin extends Plugin {
     }
 
     /**
-     * Protects YouTube Website playback, integrity/BotGuard handshakes, media streams,
-     * and watchtime/stats endpoints from crude HTTP 204 interception that triggers
-     * "Something went wrong, refresh the page or try again later" mid-video (#20),
-     * while still blocking pure display ad banners (/pagead/ads, /gampad/, adsbygoogle).
+     * Protects YouTube Website playback, integrity/BotGuard handshakes, mid-roll checks,
+     * media streams, and watchtime/stats endpoints from synthetic HTTP 204 interception
+     * that triggers "Something went wrong, refresh the page or try again later" mid-video (#20).
+     * Non-YouTube websites remain 100% protected by Ad & Tracker Shield and Private DNS.
      */
     private static boolean isProtectedYoutubePlaybackRequest(String requestUrl, String requestHost, String pageUrl) {
         if (requestHost == null || requestHost.isEmpty()) return false;
         if (hostMatchesSet(requestHost, YOUTUBE_ESSENTIAL_HOSTS)) return true;
-        if (isYoutubeWebsiteUrl(pageUrl) && hostMatchesSet(requestHost, YOUTUBE_PLAYBACK_HANDSHAKE_HOSTS)) {
-            String lowerUrl = requestUrl != null ? requestUrl.toLowerCase(Locale.US) : "";
-            if (lowerUrl.contains("/pagead/ads")
-                    || lowerUrl.contains("/gampad/")
-                    || lowerUrl.contains("adsbygoogle")
-                    || lowerUrl.contains("/pagead/js/")
-                    || lowerUrl.contains("/pcs/activeview")) {
-                return false;
-            }
+        // Exempt ALL subrequests while browsing YouTube so mid-roll / BotGuard / integrity
+        // requests never receive synthetic HTTP 204 responses that trip YouTube's error screen.
+        if (isYoutubeWebsiteUrl(pageUrl)) {
             return true;
         }
         return false;
@@ -1118,12 +1112,14 @@ public class BeliverBrowserPlugin extends Plugin {
 
     private void injectShieldCosmeticHiding(WebView view, String url) {
         if (view == null || !adBlockEnabled || "off".equals(shieldMode) || !isSafeHttpUrl(url)) return;
+        // Never inject cosmetic hiding stylesheets into YouTube Website pages (#20)
+        if (isYoutubeWebsiteUrl(url)) return;
         String pageHost = extractCleanHost(url);
         if (!pageHost.isEmpty() && hostMatchesSet(pageHost, shieldAllowlistedHosts)) return;
         if (!shieldCookieBannersEnabled && !shieldAdsEnabled) return;
 
         boolean hideCookies = shieldCookieBannersEnabled;
-        boolean hideAdSlots = shieldAdsEnabled && !isYoutubeWebsiteUrl(url);
+        boolean hideAdSlots = shieldAdsEnabled;
         if (!hideCookies && !hideAdSlots) return;
 
         StringBuilder css = new StringBuilder();
@@ -1199,12 +1195,34 @@ public class BeliverBrowserPlugin extends Plugin {
                 + "}"
                 + "var tmr=null;function sched(){if(tmr)return;tmr=setTimeout(function(){tmr=null;if(typeof requestAnimationFrame==='function'){requestAnimationFrame(ensureBtn);}else{ensureBtn();}},180);}"
                 + "ensureBtn();"
+                + "function checkPlaybackError(){"
+                + "try{"
+                + "if((location.pathname||'').indexOf('/watch')!==0)return;"
+                + "var v=document.querySelector('video.html5-main-video');"
+                + "var vid=(new URLSearchParams(location.search)).get('v')||'';"
+                + "if(!vid)return;"
+                + "if(v&&v.currentTime>3&&!v.error){try{sessionStorage.setItem('beliver_yt_t_'+vid,String(Math.floor(v.currentTime)));}catch(e){}}"
+                + "var errEl=document.querySelector('yt-playability-error-supported-renderers, .ytp-error-content-wrap-reason, .ytp-error');"
+                + "if(!errEl||errEl.offsetHeight<8)return;"
+                + "var txt=(errEl.textContent||'').toLowerCase();"
+                + "if(txt.indexOf('something went wrong')===-1&&txt.indexOf('refresh')===-1)return;"
+                + "var retryKey='beliver_yt_retry_'+vid;"
+                + "var retries=0;try{retries=parseInt(sessionStorage.getItem(retryKey)||'0',10)||0;}catch(e){}"
+                + "if(retries>=1)return;"
+                + "try{sessionStorage.setItem(retryKey,String(retries+1));}catch(e){}"
+                + "var savedSec=0;try{savedSec=parseInt(sessionStorage.getItem('beliver_yt_t_'+vid)||'0',10)||0;}catch(e){}"
+                + "var nextUrl=new URL(location.href);"
+                + "if(savedSec>2){nextUrl.searchParams.set('t',savedSec+'s');}"
+                + "location.replace(nextUrl.toString());"
+                + "}catch(e){}"
+                + "}"
                 + "if(!window.__beliverYtMiniplayerHooked){"
                 + "window.__beliverYtMiniplayerHooked=true;"
                 + "window.addEventListener('yt-navigate-finish',function(){setTimeout(ensureBtn,250);});"
                 + "window.addEventListener('popstate',function(){setTimeout(ensureBtn,250);});"
                 + "var root=document.querySelector('ytd-app')||document.body||document.documentElement;"
                 + "if(root){new MutationObserver(function(){sched();}).observe(root,{childList:true,subtree:true});}"
+                + "setInterval(checkPlaybackError,2500);"
                 + "}"
                 + "}catch(e){}"
                 + "})();";
@@ -1466,7 +1484,22 @@ public class BeliverBrowserPlugin extends Plugin {
             }
         });
 
+        webView.setFindListener((activeMatchOrdinal, numberOfMatches, isDoneCounting) -> {
+            JSObject ev = new JSObject();
+            ev.put("tabId", tabId);
+            ev.put("activeMatchOrdinal", activeMatchOrdinal);
+            ev.put("numberOfMatches", numberOfMatches);
+            ev.put("isDoneCounting", isDoneCounting);
+            notifyListeners("browserFindResult", ev);
+        });
+
         webView.setOnLongClickListener(v -> {
+            // Avoid interrupting YouTube watch/shorts touch interactions (e.g. 2x speed hold, scrubbing)
+            // with unexpected link context menus
+            String curUrl = session.currentUrl != null ? session.currentUrl.toLowerCase(Locale.US) : "";
+            if (isYoutubeWebsiteUrl(curUrl) && (curUrl.contains("/watch") || curUrl.contains("/shorts"))) {
+                return false;
+            }
             WebView.HitTestResult hit = webView.getHitTestResult();
             if (hit == null) return false;
             int type = hit.getType();
@@ -1794,8 +1827,10 @@ public class BeliverBrowserPlugin extends Plugin {
                     // Ignore OEM WebView quirks
                 }
             }
-            session.webView.onPause();
+            // Keep YouTube media timers & MSE buffers running during brief in-app occlusions/menus
+            // so video streams never expire mid-playback (Activity backgrounding still pauses cleanly).
             if (!isYtSession) {
+                session.webView.onPause();
                 try {
                     // Shed RAM bitmap cache for non-YouTube hidden tabs while preserving YouTube MSE media buffers (#20)
                     session.webView.clearCache(false);

@@ -11,6 +11,7 @@ export interface WebDriveSlotRegistration {
   useNativeWebView?: boolean;
   nativeTabKey?: string;
   desktopMode?: boolean;
+  filterCss?: string;
   onLoad?: () => void;
   onError?: () => void;
   onScrollPersist?: (scrollLeft: number, scrollTop: number) => void;
@@ -22,6 +23,7 @@ export interface WebDriveController {
   getScrollContainer: () => HTMLDivElement | null;
   stepScrollPage: (direction: 'prev' | 'next') => void;
   setScrollPosition: (left: number, top: number) => void;
+  setLiveTransform: (transform: { relScale: number; tx: number; ty: number } | null) => void;
 }
 
 type Listener = () => void;

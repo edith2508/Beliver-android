@@ -131,8 +131,10 @@ test('validatePrivateDnsCustomUrl blocks private/local SSRF targets and normaliz
   assert.equal(resolvedCustom.dohUrl, 'https://dns.nextdns.io/abc123');
 });
 
-test('YouTube playback handshake exemption blocks pure display banner units while protecting playback/stats', () => {
+test('YouTube playback exemption protects all YouTube page subrequests while keeping non-YouTube ad blocking active', () => {
   const ytPage = 'https://www.youtube.com/watch?v=dQw4w9WgXcQ';
+  const newsPage = 'https://news.example.com/article';
+
   assert.equal(
     isProtectedYoutubePlaybackRequest('https://googleads.g.doubleclick.net/pagead/id', ytPage),
     true
@@ -145,18 +147,31 @@ test('YouTube playback handshake exemption blocks pure display banner units whil
     isProtectedYoutubePlaybackRequest('https://rr1---sn.googlevideo.com/videoplayback', ytPage),
     true
   );
-
-  // Pure display banner units on doubleclick/googlesyndication remain blockable
+  // Mid-roll / integrity checks on YouTube pages must NOT receive synthetic HTTP 204 responses
   assert.equal(
     isProtectedYoutubePlaybackRequest('https://googleads.g.doubleclick.net/pagead/ads?client=ca-pub', ytPage),
-    false
+    true
   );
   assert.equal(
     isProtectedYoutubePlaybackRequest('https://securepubads.g.doubleclick.net/gampad/ads', ytPage),
-    false
+    true
   );
   assert.equal(
     isProtectedYoutubePlaybackRequest('https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js', ytPage),
+    true
+  );
+
+  // Non-YouTube websites remain strictly unexempted so Shield + Private DNS block ads normally
+  assert.equal(
+    isProtectedYoutubePlaybackRequest('https://googleads.g.doubleclick.net/pagead/ads?client=ca-pub', newsPage),
+    false
+  );
+  assert.equal(
+    isProtectedYoutubePlaybackRequest('https://securepubads.g.doubleclick.net/gampad/ads', newsPage),
+    false
+  );
+  assert.equal(
+    isProtectedYoutubePlaybackRequest('https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js', newsPage),
     false
   );
 });

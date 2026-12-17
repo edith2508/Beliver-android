@@ -1290,7 +1290,7 @@ For each question, also provide:
   });
 
   // Safe same-origin YouTube thumbnail proxy for screenshot embedding inside Notes
-  app.get('/api/yt/thumbnail', async (req: Request, res: Response) => {
+  app.get(['/api/yt/thumbnail', '/api/yt/thumb'], async (req: Request, res: Response) => {
     const rawId = typeof req.query.id === 'string' ? req.query.id.trim() : '';
     if (!/^[A-Za-z0-9_-]{11}$/.test(rawId)) {
       res.status(400).json({ error: 'Invalid YouTube video id.' });

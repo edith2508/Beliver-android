@@ -311,7 +311,7 @@ export function BackupVaultModal() {
       onClick={(e) => {
         if (e.target === e.currentTarget) setBackupModalOpen(false);
       }}
-      className="fixed inset-0 z-[80] bg-slate-900/30 dark:bg-slate-950/45 backdrop-blur-[6px] flex items-center justify-center p-4 no-print"
+      className="fixed inset-0 z-[212] bg-slate-900/30 dark:bg-slate-950/45 backdrop-blur-[6px] flex items-center justify-center p-4 no-print"
     >
       <div className="w-full max-w-2xl rounded-2xl bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border border-slate-200 dark:border-slate-700 shadow-2xl flex flex-col max-h-[90vh] overflow-hidden">
         {/* Header */}

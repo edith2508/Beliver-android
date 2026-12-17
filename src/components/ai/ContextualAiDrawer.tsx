@@ -781,12 +781,12 @@ export function ContextualAiDrawer() {
         data-testid="ai-assist-blurred-backdrop"
         aria-hidden="true"
         onClick={() => setAiDrawerOpen(false)}
-        className="fixed inset-0 z-[79] bg-slate-900/18 dark:bg-slate-950/28 backdrop-blur-[6px] transition-opacity no-print cursor-pointer"
+        className="fixed inset-0 z-[205] bg-slate-900/18 dark:bg-slate-950/28 backdrop-blur-[6px] transition-opacity no-print cursor-pointer"
       />
       <aside
         aria-label="Contextual AI Assist"
         data-testid="contextual-ai-drawer"
-        className={`fixed inset-y-0 right-0 z-[80] w-full ${
+        className={`fixed inset-y-0 right-0 z-[206] w-full ${
           wideMode ? 'max-w-[50vw] min-w-[380px]' : 'max-w-md'
         } bg-white/95 dark:bg-slate-900/95 backdrop-blur-xl border-l border-slate-200 dark:border-slate-800 shadow-2xl flex flex-col transition-all`}
       >

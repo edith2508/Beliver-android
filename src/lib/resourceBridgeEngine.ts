@@ -125,13 +125,14 @@ export function buildResourceBridgeCatalog(params: {
   const topicMap = new Map(topics.map((t) => [t.id, t]));
   const a4Map = new Map(a4Sheets.map((a) => [a.noteId, a]));
   const quests = canvasWorkspace?.customQuests || [];
+  const activeResources = resources.filter((r) => !r.trashed);
   const linkedEntityIds = new Set(
-    resources.map((r) => r.linkedEntityId).filter((id): id is string => Boolean(id))
+    activeResources.map((r) => r.linkedEntityId).filter((id): id is string => Boolean(id))
   );
 
   const items: BridgeArtifact[] = [];
 
-  for (const r of resources) {
+  for (const r of activeResources) {
     const target = resolveResourceToCanvasTarget(r);
     const sub = r.subjectId ? subjectMap.get(r.subjectId) : undefined;
     const top = r.topicId ? topicMap.get(r.topicId) : undefined;
@@ -219,7 +220,7 @@ export function buildResourceBridgeCatalog(params: {
   }
 
   for (const fc of flashcards) {
-    if (linkedEntityIds.has(fc.id)) continue;
+    if (fc.trashed || linkedEntityIds.has(fc.id)) continue;
     const sub = fc.subjectId ? subjectMap.get(fc.subjectId) : undefined;
     const top = fc.topicId ? topicMap.get(fc.topicId) : undefined;
     const { placement, tabId } = resolveTabPlacement(canvasWorkspace, 'flashcard', fc.id);
@@ -243,7 +244,7 @@ export function buildResourceBridgeCatalog(params: {
   }
 
   for (const mq of mcqs) {
-    if (linkedEntityIds.has(mq.id)) continue;
+    if (mq.trashed || linkedEntityIds.has(mq.id)) continue;
     const sub = mq.subjectId ? subjectMap.get(mq.subjectId) : undefined;
     const top = mq.topicId ? topicMap.get(mq.topicId) : undefined;
     const { placement, tabId } = resolveTabPlacement(canvasWorkspace, 'mcq', mq.id);

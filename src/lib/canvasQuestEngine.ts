@@ -273,7 +273,7 @@ export function autoBuildQuestFromTopicResources(params: {
   const topicNotes = notes.filter((n) => !n.trashed && n.topicId === topic.id);
   const primaryNote = topicNotes[0];
 
-  const topicResources = resources.filter((r) => r.topicId === topic.id);
+  const topicResources = resources.filter((r) => !r.trashed && r.topicId === topic.id);
   const linkedEntityIds = new Set(
     topicResources.map((r) => r.linkedEntityId).filter((id): id is string => Boolean(id))
   );
@@ -297,7 +297,7 @@ export function autoBuildQuestFromTopicResources(params: {
   }
 
   for (const deck of flashcards) {
-    if (deck.topicId === topic.id && !linkedEntityIds.has(deck.id)) {
+    if (!deck.trashed && deck.topicId === topic.id && !linkedEntityIds.has(deck.id)) {
       builtSteps.push(
         createQuestStep({
           title: deck.title,
@@ -311,7 +311,7 @@ export function autoBuildQuestFromTopicResources(params: {
   }
 
   for (const deck of mcqs) {
-    if (deck.topicId === topic.id && !linkedEntityIds.has(deck.id)) {
+    if (!deck.trashed && deck.topicId === topic.id && !linkedEntityIds.has(deck.id)) {
       builtSteps.push(
         createQuestStep({
           title: deck.title,
@@ -604,7 +604,7 @@ export function buildQuestLaunchPlan(params: {
       };
     }
   } else if (step.targetKind === 'flashcard') {
-    const deck = flashcards.find((d) => d.id === step.targetId);
+    const deck = flashcards.find((d) => !d.trashed && d.id === step.targetId);
     if (deck) {
       primary = {
         kind: 'flashcard',
@@ -615,7 +615,7 @@ export function buildQuestLaunchPlan(params: {
       };
     }
   } else if (step.targetKind === 'mcq') {
-    const deck = mcqs.find((d) => d.id === step.targetId);
+    const deck = mcqs.find((d) => !d.trashed && d.id === step.targetId);
     if (deck) {
       primary = {
         kind: 'mcq',
@@ -626,7 +626,7 @@ export function buildQuestLaunchPlan(params: {
       };
     }
   } else if (step.targetKind === 'resource' && step.targetId) {
-    const res = resources.find((r) => r.id === step.targetId);
+    const res = resources.find((r) => !r.trashed && r.id === step.targetId);
     if (res) {
       const target = resolveResourceToCanvasTarget(res);
       primary = {

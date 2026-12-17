@@ -20,6 +20,27 @@ import {
   resolveNativeTabCleanupKeys,
   resolveSlotNativeWebViewAction,
 } from './nativeWebViewLifecycle';
+import {
+  buildCrossResourceRelationships,
+  findExistingResourceMatch,
+} from './resourceEngine';
+import {
+  collectUnifiedAnnotations,
+  filterUnifiedAnnotationsForNote,
+} from './unifiedAnnotationEngine';
+import { buildResourceBridgeCatalog } from './resourceBridgeEngine';
+import {
+  autoBuildQuestFromTopicResources,
+  buildQuestLaunchPlan,
+} from './canvasQuestEngine';
+import { getResourceCountsSummary } from './dashboardHelpers';
+import type {
+  FlashcardDeck,
+  McqDeck,
+  StudyNote,
+  StudyResource,
+  SyllabusTopic,
+} from '../types/study';
 
 // ── Phase 5 Upgrade H: AI Routing, SSE Stream & Abort Resilience ──
 
@@ -277,4 +298,234 @@ test('resolveNativeTabCleanupKeys deduplicates keys and preserves popped-out tra
 
   assert.deepEqual(plan.individualKeysToClose, ['web-main::tab-2', 'web-main']);
   assert.equal(plan.closePrefix, true);
+});
+
+test('resolveGlobalNativeWebViewHideState keeps stage visible in non-modal Launchpad modes and hides only in modal mode', () => {
+  const base = {
+    activeSection: 'canvas',
+    settingsModalOpen: false,
+    backupModalOpen: false,
+    geminiVaultOpen: false,
+    pomodoroOverlayOpen: false,
+    launchpadMode: 'closed',
+    windowNavigatorOpen: false,
+    canvasOverlayOpen: false,
+    externalOverlayOpen: false,
+    themePopoverOpen: false,
+    appLocked: false,
+    aiDrawerOpen: false,
+    nativeMenuOverlayLocked: false,
+    layoutTransformActive: false,
+    appBackgrounded: false,
+  };
+
+  for (const mode of ['floating', 'split', 'docked']) {
+    assert.deepEqual(resolveGlobalNativeWebViewHideState({ ...base, launchpadMode: mode }), {
+      occludedByModal: false,
+      shouldHideAllNative: false,
+    });
+  }
+
+  assert.deepEqual(resolveGlobalNativeWebViewHideState({ ...base, launchpadMode: 'modal' }), {
+    occludedByModal: true,
+    shouldHideAllNative: true,
+  });
+});
+
+test('Pure study engines ignore soft-deleted (trashed) resources, notes, flashcards, and MCQs', () => {
+  const now = Date.now();
+  const topic: SyllabusTopic = {
+    id: 'top-1',
+    subjectId: 'sub-1',
+    unit: 'Unit 1',
+    chapter: 'Consolidation',
+    hours: 4,
+    weightage: 'A',
+    difficulty: 'medium',
+    assignedDate: '2026-12-14',
+    completed: false,
+    completionDate: '',
+    revisionLevel: 0,
+    revisionDates: [],
+    revisionHistory: [],
+  };
+
+  const activeRes: StudyResource = {
+    id: 'res-active',
+    kind: 'pdf',
+    title: 'Active PDF',
+    url: 'https://example.com/active.pdf',
+    subjectId: 'sub-1',
+    topicId: 'top-1',
+    pinned: false,
+    tags: [],
+    annotations: [
+      {
+        id: 'ann-1',
+        page: 1,
+        kind: 'highlight',
+        xPct: 10,
+        yPct: 10,
+        wPct: 20,
+        hPct: 5,
+        color: '#facc15',
+        excerptText: 'Active excerpt',
+        createdAt: now,
+      },
+    ],
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  const trashedRes: StudyResource = {
+    ...activeRes,
+    id: 'res-trashed',
+    title: 'Trashed PDF',
+    url: 'https://example.com/trashed.pdf',
+    trashed: true,
+    annotations: [
+      {
+        id: 'ann-trash',
+        page: 2,
+        kind: 'highlight',
+        xPct: 10,
+        yPct: 10,
+        wPct: 20,
+        hPct: 5,
+        color: '#facc15',
+        excerptText: 'Trashed excerpt',
+        createdAt: now,
+      },
+    ],
+  };
+
+  const activeNote: StudyNote = {
+    id: 'note-active',
+    title: 'Active Note',
+    contentHtml: '<p>Hello</p>',
+    plainText: 'Hello',
+    subjectId: 'sub-1',
+    topicId: 'top-1',
+    paperStyle: 'paper-mode-blank',
+    starred: false,
+    pinned: false,
+    archived: false,
+    trashed: false,
+    updatedAt: now,
+  };
+
+  const trashedFc: FlashcardDeck = {
+    id: 'fc-trashed',
+    title: 'Trashed Deck',
+    subjectId: 'sub-1',
+    topicId: 'top-1',
+    cards: [
+      {
+        id: 'c1',
+        question: 'Q',
+        answer: 'A',
+        intervalDays: 1,
+        easeFactor: 2.5,
+        repetitions: 0,
+        nextDueDate: '2026-12-15',
+      },
+    ],
+    trashed: true,
+    updatedAt: now,
+  };
+
+  const trashedMcq: McqDeck = {
+    id: 'mcq-trashed',
+    title: 'Trashed MCQ',
+    subjectId: 'sub-1',
+    topicId: 'top-1',
+    questions: [
+      {
+        id: 'q1',
+        caseScenario: '',
+        question: 'Q',
+        options: ['A', 'B', 'C', 'D'],
+        correctAnswer: 'A',
+        explanation: 'A is right',
+      },
+    ],
+    trashed: true,
+    updatedAt: now,
+  };
+
+  // findExistingResourceMatch skips trashed
+  assert.equal(findExistingResourceMatch([trashedRes, activeRes], { url: trashedRes.url }), null);
+  assert.equal(findExistingResourceMatch([trashedRes, activeRes], { url: activeRes.url })?.id, 'res-active');
+
+  // buildCrossResourceRelationships skips trashed items
+  const graph = buildCrossResourceRelationships({
+    resources: [activeRes, trashedRes],
+    notes: [activeNote],
+    flashcards: [trashedFc],
+    mcqs: [trashedMcq],
+  });
+  const noteRels = graph.byId.get('note-active') || [];
+  assert.equal(noteRels.some((r) => r.id === 'res-trashed' || r.id === 'fc-trashed' || r.id === 'mcq-trashed'), false);
+  assert.equal(noteRels.some((r) => r.id === 'res-active'), true);
+
+  // collectUnifiedAnnotations & filterUnifiedAnnotationsForNote skip trashed resources
+  const anns = collectUnifiedAnnotations({
+    resources: [activeRes, trashedRes],
+    notes: [activeNote],
+  });
+  assert.equal(anns.some((a) => a.sourceResourceId === 'res-trashed'), false);
+  const noteAnns = filterUnifiedAnnotationsForNote({
+    allAnnotations: anns,
+    note: activeNote,
+    resources: [activeRes, trashedRes],
+  });
+  assert.equal(noteAnns.length, 1);
+  assert.equal(noteAnns[0].sourceResourceId, 'res-active');
+
+  // buildResourceBridgeCatalog skips trashed resources, flashcards, MCQs
+  const catalog = buildResourceBridgeCatalog({
+    resources: [activeRes, trashedRes],
+    notes: [activeNote],
+    subjects: [],
+    topics: [topic],
+    a4Sheets: [],
+    flashcards: [trashedFc],
+    mcqs: [trashedMcq],
+  });
+  assert.equal(catalog.some((i) => i.entityId === 'res-trashed' || i.entityId === 'fc-trashed' || i.entityId === 'mcq-trashed'), false);
+  assert.equal(catalog.some((i) => i.entityId === 'res-active'), true);
+
+  // Quest builder & launcher skip trashed items
+  const quest = autoBuildQuestFromTopicResources({
+    topic,
+    resources: [activeRes, trashedRes],
+    notes: [activeNote],
+    flashcards: [trashedFc],
+    mcqs: [trashedMcq],
+  });
+  assert.equal(quest.steps.some((s) => s.targetId === 'res-trashed' || s.targetId === 'fc-trashed' || s.targetId === 'mcq-trashed'), false);
+
+  const launchTrashedRes = buildQuestLaunchPlan({
+    quest,
+    step: {
+      id: 'st-trash',
+      title: 'Trashed',
+      kind: 'read',
+      targetKind: 'resource',
+      targetId: 'res-trashed',
+      estimatedMins: 10,
+      completed: false,
+      order: 0,
+    },
+    resources: [activeRes, trashedRes],
+    notes: [activeNote],
+    flashcards: [trashedFc],
+    mcqs: [trashedMcq],
+  });
+  assert.equal(launchTrashedRes.primary, null);
+
+  // Dashboard counts summary excludes trashed resources
+  const counts = getResourceCountsSummary([activeNote], [activeRes, trashedRes], []);
+  assert.equal(counts.totalDocs, 1);
+  assert.equal(counts.totalLinks, 0);
 });

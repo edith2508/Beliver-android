@@ -140,8 +140,6 @@ import {
 interface RichNoteEditorProps {
   note: StudyNote;
   compact?: boolean;
-  externalOutlineOpen?: boolean;
-  onExternalOutlineChange?: (open: boolean) => void;
 }
 
 interface SlashCommandItem {
@@ -292,8 +290,6 @@ function ResponsiveScrollToolRow({
 export const RichNoteEditor = React.memo(function RichNoteEditorInner({
   note,
   compact = false,
-  externalOutlineOpen,
-  onExternalOutlineChange,
 }: RichNoteEditorProps) {
   const {
     subjects,
@@ -459,15 +455,9 @@ export const RichNoteEditor = React.memo(function RichNoteEditorInner({
   const [commandQuery, setCommandQuery] = useState('');
   const [linksOpen, setLinksOpen] = useState(false);
   const [outlineDrawerOpen, setOutlineDrawerOpen] = useState(Boolean(initialEditorMem.outlineDrawerOpen));
-  const isOutlineVisible =
-    externalOutlineOpen !== undefined ? externalOutlineOpen : outlineDrawerOpen;
+  const isOutlineVisible = outlineDrawerOpen;
   const setOutlineVisible = (next: boolean | ((prev: boolean) => boolean)) => {
-    const resolved = typeof next === 'function' ? next(isOutlineVisible) : next;
-    if (onExternalOutlineChange) {
-      onExternalOutlineChange(resolved);
-    } else {
-      setOutlineDrawerOpen(resolved);
-    }
+    setOutlineDrawerOpen(next);
   };
   const [activeOutlineIndex, setActiveOutlineIndex] = useState<number>(initialEditorMem.activeOutlineIndex || 0);
   const [sourcesOpen, setSourcesOpen] = useState(Boolean(initialEditorMem.sourcesOpen));
@@ -3363,7 +3353,7 @@ export const RichNoteEditor = React.memo(function RichNoteEditorInner({
           wrapped={wrapNoteToolbars}
           containerWidth={editorContainerWidth}
           testId="notes-editor-header"
-          rowClassName={`gap-1.5 ${wrapNoteToolbars ? 'justify-between' : ''}`}
+          rowClassName={`gap-1.5 pr-8 ${wrapNoteToolbars ? 'justify-between' : ''}`}
         >
         {!compact ? (
           <div className="flex items-center gap-1.5 shrink-0">
@@ -3480,23 +3470,25 @@ export const RichNoteEditor = React.memo(function RichNoteEditorInner({
             <span>Tools</span>
           </button>
 
+          <button
+            type="button"
+            data-testid="note-outline-drawer-btn"
+            aria-pressed={outlineDrawerOpen}
+            onClick={() => setOutlineDrawerOpen((v) => !v)}
+            aria-label="Toggle synchronized document outline"
+            className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-xs font-semibold cursor-pointer whitespace-nowrap shrink-0 ${
+              outlineDrawerOpen
+                ? 'bg-indigo-600 text-white border-indigo-600 shadow-xs'
+                : 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800'
+            }`}
+            title="Synchronized Document Outline (Left Panel)"
+          >
+            <PanelLeft className="w-3.5 h-3.5" />
+            <span>Outline</span>
+          </button>
+
           {!compact && (
             <>
-              <button
-                type="button"
-                data-testid="note-outline-drawer-btn"
-                onClick={() => setOutlineDrawerOpen((v) => !v)}
-                aria-label="Toggle synchronized document outline"
-                className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-xs font-semibold cursor-pointer whitespace-nowrap shrink-0 ${
-                  outlineDrawerOpen
-                    ? 'bg-indigo-600 text-white border-indigo-600'
-                    : 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800'
-                }`}
-                title="Synchronized Document Outline (Left Panel)"
-              >
-                <PanelLeft className="w-3.5 h-3.5" />
-                <span className="hidden xl:inline">Outline</span>
-              </button>
 
               <button
                 type="button"
@@ -4908,8 +4900,20 @@ export const RichNoteEditor = React.memo(function RichNoteEditorInner({
                   }
                   className="z-[70] overflow-y-auto rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-2xl p-2.5 space-y-1.5 text-xs"
                 >
-                  <div className="text-[10px] font-extrabold uppercase tracking-wider text-slate-500 px-1">
-                    Note Outline
+                  <div className="flex items-center justify-between gap-2 px-1">
+                    <span className="text-[10px] font-extrabold uppercase tracking-wider text-slate-500">
+                      Note Outline
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setOutlineDrawerOpen((v) => !v);
+                        setToolbarPopover(null);
+                      }}
+                      className="text-[10px] font-semibold text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
+                    >
+                      {outlineDrawerOpen ? 'Hide Side Panel' : 'Pin Side Panel'}
+                    </button>
                   </div>
                   {(() => {
                     const liveHtml = editorRef.current?.innerHTML || note.contentHtml || '';
@@ -5910,13 +5914,13 @@ export const RichNoteEditor = React.memo(function RichNoteEditorInner({
         )}
 
         <div className="flex-1 min-w-0 min-h-0 flex overflow-hidden relative">
-          {/* Synchronized Collapsible Document Outline Side Drawer (LEFT Side; overlay in compact/floating mode) */}
-          {isOutlineVisible && (!compact || externalOutlineOpen !== undefined) && (
+          {/* Synchronized Collapsible Document Outline Side Drawer (LEFT Side; overlay in compact split & floating modes) */}
+          {isOutlineVisible && (
             <aside
               data-testid="note-outline-drawer"
               className={`${
                 compact
-                  ? 'w-56 absolute inset-y-0 left-0 z-30 shadow-2xl'
+                  ? 'w-44 sm:w-52 absolute inset-y-0 left-0 z-30 shadow-2xl'
                   : 'w-60 max-sm:absolute max-sm:inset-y-0 max-sm:left-0 max-sm:z-30 max-sm:shadow-2xl'
               } border-r border-slate-200 dark:border-slate-800 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md flex flex-col shrink-0 overflow-hidden`}
             >

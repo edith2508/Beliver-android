@@ -780,7 +780,7 @@ export function PersistentYouTubeLayer() {
     canvasOverlayOpen,
   } = useStudy();
 
-  // Item #18: Keep live YouTube video visible behind the translucent blurred AI Assist backdrop
+  // Item #18: Keep live YouTube video visible behind the translucent blurred AI Assist backdrop and non-modal Launchpad
   const modalOccluded =
     settingsModalOpen ||
     backupModalOpen ||
@@ -788,7 +788,7 @@ export function PersistentYouTubeLayer() {
     pomodoroOverlayOpen ||
     windowNavigatorOpen ||
     canvasOverlayOpen ||
-    launchpadMode !== 'closed';
+    launchpadMode === 'modal';
 
   const [dividerDragActive, setDividerDragActive] = useState(false);
   const [windowTransformActive, setWindowTransformActive] = useState(false);

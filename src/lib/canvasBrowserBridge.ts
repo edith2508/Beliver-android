@@ -37,6 +37,13 @@ export interface NativeBrowserContextLinkEvent {
   url: string;
 }
 
+export interface NativeBrowserFindResultEvent {
+  tabId: string;
+  activeMatchOrdinal: number;
+  numberOfMatches: number;
+  isDoneCounting: boolean;
+}
+
 export interface ExtractedWebPagePayload {
   ok: boolean;
   title?: string;
@@ -593,6 +600,39 @@ export function subscribeNativeBrowserResumed(listener: () => void): () => void 
       handle = h;
     }
   });
+
+  return () => {
+    disposed = true;
+    if (handle) {
+      void handle.remove();
+      handle = null;
+    }
+  };
+}
+
+export function subscribeNativeBrowserFindResult(
+  listener: (event: NativeBrowserFindResultEvent) => void
+): () => void {
+  if (!isNativeBrowserAvailable()) return () => {};
+  let handle: PluginListenerHandle | null = null;
+  let disposed = false;
+
+  void (
+    BeliverBrowser as unknown as {
+      addListener: (
+        eventName: string,
+        cb: (ev: NativeBrowserFindResultEvent) => void
+      ) => Promise<PluginListenerHandle>;
+    }
+  )
+    .addListener('browserFindResult', listener)
+    .then((h) => {
+      if (disposed) {
+        void h.remove();
+      } else {
+        handle = h;
+      }
+    });
 
   return () => {
     disposed = true;

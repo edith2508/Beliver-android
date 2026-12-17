@@ -60,6 +60,7 @@ import {
   snoozeTopicNextRevision as snoozeTopicRevisionPure,
 } from '../lib/scheduler';
 import { setClientGeminiConfig, setClientGeminiFallbackHandler } from '../lib/aiClient';
+import { clearDriveTabAllMarkup } from '../lib/driveSessionMarkupRegistry';
 import {
   clampGeminiKeyIndex,
   DEFAULT_GEMINI_MODEL_ID,
@@ -169,6 +170,7 @@ import {
   toggleExpandSplitNodePure,
   undoFluidWorkspace,
   updateSplitBranchRatio,
+  MIN_CONTENT_DIMENSIONS,
   type BundleOpenItemInput,
 } from '../lib/canvasFluidEngine';
 import {
@@ -3251,7 +3253,7 @@ export function StudyProvider({ children }: { children: React.ReactNode }) {
   const openMultipleNotesInCanvas = useCallback(
     (noteIds: string[]) => {
       const selected = noteIds
-        .map((id) => notes.find((n) => n.id === id))
+        .map((id) => notes.find((n) => n.id === id && !n.trashed))
         .filter((n): n is StudyNote => Boolean(n));
       if (selected.length === 0) return;
       selected.forEach((n, idx) => {
@@ -3280,7 +3282,7 @@ export function StudyProvider({ children }: { children: React.ReactNode }) {
         showToast('Enter a valid http(s) URL, YouTube link, Google Drive link, or institutional portal', 'error');
         return false;
       }
-      const existingResource = findExistingResourceMatch(resources, { url: parsed.safeUrl });
+      const existingResource = findExistingResourceMatch(activeResources, { url: parsed.safeUrl });
       const kind: CanvasTabKind = parsed.kind === 'youtube' ? 'youtube' : 'web';
       const resolvedTitle =
         existingResource?.title ||
@@ -3303,7 +3305,7 @@ export function StudyProvider({ children }: { children: React.ReactNode }) {
       });
       return true;
     },
-    [openInCanvas, resources, showToast]
+    [activeResources, openInCanvas, showToast]
   );
 
   const createAndOpenNoteInCanvas = useCallback(
@@ -3329,6 +3331,7 @@ export function StudyProvider({ children }: { children: React.ReactNode }) {
 
   const closeCanvasTab = useCallback(
     (tabId: string) => {
+      clearDriveTabAllMarkup(tabId);
       commitCanvas((prev) => closeTabOpenCanvasPure(prev, tabId));
     },
     [commitCanvas]
@@ -3349,6 +3352,7 @@ export function StudyProvider({ children }: { children: React.ReactNode }) {
         const toClose = prev.tabs.filter((t) => !keepSet.has(t.id) && t.kind !== 'launchpad');
         let next = prev;
         for (const t of toClose) {
+          clearDriveTabAllMarkup(t.id);
           next = closeTabAndUpdateState(next, t.id).nextState;
         }
         return next;
@@ -3362,6 +3366,7 @@ export function StudyProvider({ children }: { children: React.ReactNode }) {
       const toClose = prev.tabs.filter((t) => !t.pinned && t.kind !== 'launchpad');
       let next = prev;
       for (const t of toClose) {
+        clearDriveTabAllMarkup(t.id);
         next = closeTabAndUpdateState(next, t.id).nextState;
       }
       return next;
@@ -3683,18 +3688,27 @@ export function StudyProvider({ children }: { children: React.ReactNode }) {
   const updateFloatingWindow = useCallback(
     (tabId: string, patch: Partial<CanvasFloatingWindow>) => {
       commitCanvas(
-        (prev) => ({
-          ...prev,
-          floatingWindows: (prev.floatingWindows || []).map((fw) => {
-            if (fw.tabId !== tabId) return fw;
-            const merged = { ...fw, ...patch };
-            if (!merged.maximized) {
-              const clamped = clampFloatingRect(merged, canvasStageBoundsRef.current);
-              return { ...merged, ...clamped };
-            }
-            return merged;
-          }),
-        }),
+        (prev) => {
+          const tab = prev.tabs.find((t) => t.id === tabId);
+          const mins = tab ? MIN_CONTENT_DIMENSIONS[tab.kind] : { minW: 260, minH: 180 };
+          return {
+            ...prev,
+            floatingWindows: (prev.floatingWindows || []).map((fw) => {
+              if (fw.tabId !== tabId) return fw;
+              const merged = { ...fw, ...patch };
+              if (!merged.maximized) {
+                const clamped = clampFloatingRect(
+                  merged,
+                  canvasStageBoundsRef.current,
+                  mins.minW,
+                  mins.minH
+                );
+                return { ...merged, ...clamped };
+              }
+              return merged;
+            }),
+          };
+        },
         false
       );
     },
@@ -4562,10 +4576,10 @@ export function StudyProvider({ children }: { children: React.ReactNode }) {
       const built = autoBuildQuestFromTopicResources({
         topic,
         subject,
-        resources,
-        notes,
-        flashcards,
-        mcqs,
+        resources: activeResources,
+        notes: notes.filter((n) => !n.trashed),
+        flashcards: activeFlashcards,
+        mcqs: activeMcqs,
       });
       commitCanvas((prev) => ({
         ...prev,
@@ -4576,7 +4590,7 @@ export function StudyProvider({ children }: { children: React.ReactNode }) {
       showToast(`Built "${built.title}" (${built.steps.length} steps)`, 'success');
       return built;
     },
-    [commitCanvas, flashcards, mcqs, notes, resources, showToast, subjects, topics]
+    [activeFlashcards, activeMcqs, activeResources, commitCanvas, notes, showToast, subjects, topics]
   );
 
   const updateCustomQuest = useCallback(
@@ -5154,8 +5168,8 @@ export function StudyProvider({ children }: { children: React.ReactNode }) {
       targetPane?: LegacyOrModernDestination;
     }) => {
       const targetRes =
-        (opts.resourceId ? resources.find((r) => r.id === opts.resourceId) : undefined) ||
-        (opts.url ? findExistingResourceMatch(resources, { url: opts.url }) : undefined);
+        (opts.resourceId ? activeResources.find((r) => r.id === opts.resourceId) : undefined) ||
+        (opts.url ? findExistingResourceMatch(activeResources, { url: opts.url }) : undefined);
 
       const resolvedUrl = targetRes?.url || opts.url;
       if (
@@ -5233,7 +5247,7 @@ export function StudyProvider({ children }: { children: React.ReactNode }) {
         openCustomUrlInCanvas(opts.url, opts.title, opts.targetPane || 'split');
       }
     },
-    [commitCanvas, openCustomUrlInCanvas, resources, seekYoutubeTimestamp, setActiveSection, showToast]
+    [activeResources, commitCanvas, openCustomUrlInCanvas, seekYoutubeTimestamp, setActiveSection, showToast]
   );
 
   const launchPipForTab = useCallback(
@@ -5262,15 +5276,15 @@ export function StudyProvider({ children }: { children: React.ReactNode }) {
         flashcards: 8,
         mcqs: 9,
       };
-      const topicResources = resources
+      const topicResources = activeResources
         .filter((r) => r.topicId === topicId)
         .sort((a, b) => (kindOrder[a.kind] ?? 9) - (kindOrder[b.kind] ?? 9));
       const linkedDeckIds = new Set(
         topicResources.map((r) => r.linkedEntityId).filter((id): id is string => Boolean(id))
       );
       const topicNotes = notes.filter((n) => !n.trashed && n.topicId === topicId);
-      const topicFlashcards = flashcards.filter((d) => d.topicId === topicId && !linkedDeckIds.has(d.id));
-      const topicMcqs = mcqs.filter((d) => d.topicId === topicId && !linkedDeckIds.has(d.id));
+      const topicFlashcards = activeFlashcards.filter((d) => d.topicId === topicId && !linkedDeckIds.has(d.id));
+      const topicMcqs = activeMcqs.filter((d) => d.topicId === topicId && !linkedDeckIds.has(d.id));
 
       const targets: Array<{
         kind: CanvasTabKind;
@@ -5389,7 +5403,7 @@ export function StudyProvider({ children }: { children: React.ReactNode }) {
         'success'
       );
     },
-    [commitCanvas, createNote, flashcards, mcqs, notes, resources, setActiveSection, showToast, topics]
+    [activeFlashcards, activeMcqs, activeResources, commitCanvas, createNote, notes, setActiveSection, showToast, topics]
   );
 
   // Unified Studio & Spatial Board Mode Switcher (non-destructive)

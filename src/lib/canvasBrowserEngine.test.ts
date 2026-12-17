@@ -668,4 +668,140 @@ test('evaluateInnerBrowserTabsLifecycle enforces cold-start dormant boot, warm-f
   assert.equal(pressurePlan.tierByInnerTabId[t3.id], 'deep-sleep');
 });
 
+test('buildBrowserCommandItems ranks open tabs, recently closed, groups, bookmarks, and history deterministically', async () => {
+  const {
+    addInnerBrowserTab,
+    buildBrowserCommandItems,
+    initInnerBrowserPaneState,
+    saveBrowserTabGroupList,
+    createInnerBrowserTab,
+  } = await import('./canvasBrowserEngine');
+
+  let pane = initInnerBrowserPaneState('https://en.wikipedia.org/wiki/Mitosis', 'Mitosis - Wikipedia');
+  pane = addInnerBrowserTab(pane, 'https://arxiv.org/abs/1706.03762', 'Attention Is All You Need');
+  const [t1, t2] = pane.tabs;
+
+  const groups = saveBrowserTabGroupList([], 'Biology Revision', [
+    createInnerBrowserTab('https://ncert.nic.in/bio', 'NCERT Biology'),
+  ]);
+
+  const allItems = buildBrowserCommandItems({
+    query: '',
+    tabs: pane.tabs,
+    activeTabId: t2.id,
+    sleepingTabIds: new Set([t1.id]),
+    recentlyClosedTabs: [{ title: 'Cell Cycle Notes', url: 'https://khanacademy.org/science/cell' }],
+    tabGroups: groups,
+    bookmarks: [
+      { id: 'bm-1', title: 'MIT OCW', url: 'https://ocw.mit.edu/', createdAt: 1 },
+    ],
+    history: [
+      { id: 'h-1', title: 'Old Visit', url: 'https://example.org', visitedAt: 1 },
+    ],
+  });
+
+  assert.equal(allItems[0].kind, 'open-tab');
+  assert.equal(allItems[0].tabId, t2.id);
+  assert.equal(allItems[0].isActive, true);
+  const mitosisItem = allItems.find((i) => i.tabId === t1.id);
+  assert.equal(mitosisItem?.isSleeping, true);
+  assert.equal(allItems.some((i) => i.kind === 'closed-tab'), true);
+  assert.equal(allItems.some((i) => i.kind === 'tab-group'), true);
+  assert.equal(allItems.some((i) => i.kind === 'bookmark'), true);
+  assert.equal(allItems.some((i) => i.kind === 'history'), false);
+
+  const queried = buildBrowserCommandItems({
+    query: 'mit',
+    tabs: pane.tabs,
+    activeTabId: t2.id,
+    bookmarks: [{ id: 'bm-1', title: 'MIT OCW', url: 'https://ocw.mit.edu/', createdAt: 1 }],
+    history: [{ id: 'h-2', title: 'Mitosis Practice', url: 'https://quizlet.com/mitosis', visitedAt: 2 }],
+  });
+  assert.ok(queried.some((i) => i.tabId === t1.id));
+  assert.ok(queried.some((i) => i.kind === 'bookmark' && i.title === 'MIT OCW'));
+  assert.ok(queried.some((i) => i.kind === 'history' && i.title === 'Mitosis Practice'));
+});
+
+test('Research Clips vault normalizes URLs, supports CRUD, and escapes HTML safely for Study Notes export', async () => {
+  const {
+    addBrowserResearchClip,
+    deleteBrowserResearchClip,
+    formatClipsForPlainText,
+    formatClipsForStudyNoteHtml,
+    getResearchClipsForUrl,
+    normalizeClipUrlKey,
+    updateBrowserResearchClip,
+  } = await import('./canvasBrowserEngine');
+
+  assert.equal(
+    normalizeClipUrlKey('https://www.en.wikipedia.org/wiki/Cell/#Structure'),
+    normalizeClipUrlKey('https://en.wikipedia.org/wiki/Cell')
+  );
+  assert.equal(normalizeClipUrlKey('javascript:alert(1)'), '');
+
+  const added1 = addBrowserResearchClip([], {
+    url: 'https://en.wikipedia.org/wiki/Cell#History',
+    pageTitle: 'Cell <Biology>',
+    content: 'ATP is the energy currency <script>alert(1)</script>',
+    tag: 'definition',
+  });
+  assert.ok(added1.added);
+  assert.equal(added1.clips.length, 1);
+
+  const pageClips = getResearchClipsForUrl(added1.clips, 'https://en.wikipedia.org/wiki/Cell/');
+  assert.equal(pageClips.length, 1);
+
+  const html = formatClipsForStudyNoteHtml(pageClips, 'Cell <Biology>', 'https://en.wikipedia.org/wiki/Cell');
+  assert.ok(html.includes('&lt;script&gt;alert(1)&lt;/script&gt;'));
+  assert.equal(html.includes('<script>'), false);
+  assert.ok(html.includes('[Definition]'));
+
+  const plain = formatClipsForPlainText(pageClips, 'Cell Biology', 'https://en.wikipedia.org/wiki/Cell');
+  assert.ok(plain.includes('[Definition] ATP'));
+
+  const edited = updateBrowserResearchClip(added1.clips, added1.added.id, {
+    content: 'ATP powers cellular reactions',
+    tag: 'key-point',
+  });
+  assert.equal(edited.updated, true);
+  assert.equal(edited.clips[0].tag, 'key-point');
+
+  const remaining = deleteBrowserResearchClip(edited.clips, added1.added.id);
+  assert.equal(remaining.length, 0);
+});
+
+test('Per-site Reading Comfort & Remembered Zoom normalizes hosts, clamps zoom, and cleans up default entries', async () => {
+  const {
+    getBrowserSitePref,
+    normalizeSitePrefHost,
+    resetBrowserSitePref,
+    upsertBrowserSitePref,
+  } = await import('./canvasBrowserEngine');
+
+  assert.equal(normalizeSitePrefHost('https://www.arxiv.org/abs/1234'), 'arxiv.org');
+  assert.equal(normalizeSitePrefHost('beliver://browser-home'), null);
+  assert.equal(normalizeSitePrefHost('javascript:void(0)'), null);
+
+  let prefs = upsertBrowserSitePref({}, 'https://www.arxiv.org/abs/1234', {
+    comfort: 'warm',
+    zoomPct: 125,
+  });
+  const pref = getBrowserSitePref(prefs, 'https://arxiv.org/pdf/9999');
+  assert.ok(pref);
+  assert.equal(pref.comfort, 'warm');
+  assert.equal(pref.zoomPct, 125);
+
+  prefs = upsertBrowserSitePref(prefs, 'https://arxiv.org/abs/1234', { zoomPct: 450 });
+  assert.equal(getBrowserSitePref(prefs, 'https://arxiv.org')?.zoomPct, 200);
+
+  prefs = upsertBrowserSitePref(prefs, 'https://arxiv.org', { comfort: 'original', zoomPct: 100 });
+  assert.equal(getBrowserSitePref(prefs, 'https://arxiv.org'), null);
+  assert.equal(Object.keys(prefs).length, 0);
+
+  prefs = upsertBrowserSitePref(prefs, 'https://ncert.nic.in', { comfort: 'night' });
+  assert.equal(getBrowserSitePref(prefs, 'https://ncert.nic.in')?.comfort, 'night');
+  prefs = resetBrowserSitePref(prefs, 'https://ncert.nic.in');
+  assert.equal(getBrowserSitePref(prefs, 'https://ncert.nic.in'), null);
+});
+
 

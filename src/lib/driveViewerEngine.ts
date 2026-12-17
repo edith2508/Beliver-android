@@ -6,8 +6,9 @@
  * - Clean Pen, Highlighter, Eraser (segment hit-test), and Note Pin coordinate transforms
  */
 
-export const DRIVE_MIN_ZOOM = 0.6;
-export const DRIVE_MAX_ZOOM = 3.0;
+export const DRIVE_MIN_ZOOM = 0.5;
+export const DRIVE_MAX_ZOOM = 4.0;
+export const DRIVE_ZOOM_PRESETS = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.5, 3, 4] as const;
 
 export type DriveMarkupTool = 'off' | 'pen' | 'highlight' | 'eraser' | 'pin';
 export type DriveMarkupSize = 'sm' | 'md' | 'lg';
@@ -40,6 +41,19 @@ export interface DriveMarkupStore {
   pins: DriveMarkupPin[];
 }
 
+export interface DriveContentGeometry {
+  scale: number;
+  viewportWidth: number;
+  viewportHeight: number;
+  contentWidth: number;
+  contentHeight: number;
+  offsetX: number;
+  offsetY: number;
+  maxScrollLeft: number;
+  maxScrollTop: number;
+  scrollable: boolean;
+}
+
 export function clampDriveZoom(raw: number): number {
   if (!Number.isFinite(raw)) return 1;
   const clamped = Math.max(DRIVE_MIN_ZOOM, Math.min(DRIVE_MAX_ZOOM, raw));
@@ -57,17 +71,97 @@ export function computeTwoFingerMidpoint(p1: DrivePoint, p2: DrivePoint): DriveP
   };
 }
 
+/**
+ * Computes exact pixel geometry for the Drive document stage at ANY zoom level (0.5x–4.0x).
+ * - For zoom < 1.0: the scaled document stage shrinks cleanly and centers inside the viewport mat.
+ * - For zoom >= 1.0: the scaled document stage expands to exact pixel dimensions with scroll bounds.
+ */
+export function computeDriveContentGeometry(
+  zoom: number,
+  viewportWidth: number,
+  viewportHeight: number
+): DriveContentGeometry {
+  const safeW = Math.max(1, Math.round(viewportWidth));
+  const safeH = Math.max(1, Math.round(viewportHeight));
+  const scale = clampDriveZoom(zoom);
+  const contentWidth = Math.max(1, Math.round(safeW * scale));
+  const contentHeight = Math.max(1, Math.round(safeH * scale));
+  const offsetX = contentWidth < safeW ? Math.round((safeW - contentWidth) * 0.5) : 0;
+  const offsetY = contentHeight < safeH ? Math.round((safeH - contentHeight) * 0.5) : 0;
+  const maxScrollLeft = Math.max(0, contentWidth - safeW);
+  const maxScrollTop = Math.max(0, contentHeight - safeH);
+  return {
+    scale,
+    viewportWidth: safeW,
+    viewportHeight: safeH,
+    contentWidth,
+    contentHeight,
+    offsetX,
+    offsetY,
+    maxScrollLeft,
+    maxScrollTop,
+    scrollable: maxScrollLeft > 0 || maxScrollTop > 0,
+  };
+}
+
 export function computeMaxDriveScroll(
   zoom: number,
   viewportWidth: number,
   viewportHeight: number
 ): { maxScrollLeft: number; maxScrollTop: number } {
-  const safeZoom = Math.max(1, clampDriveZoom(zoom));
-  const contentW = Math.round(Math.max(1, viewportWidth) * safeZoom);
-  const contentH = Math.round(Math.max(1, viewportHeight) * safeZoom);
+  const geom = computeDriveContentGeometry(zoom, viewportWidth, viewportHeight);
   return {
-    maxScrollLeft: Math.max(0, contentW - Math.max(1, viewportWidth)),
-    maxScrollTop: Math.max(0, contentH - Math.max(1, viewportHeight)),
+    maxScrollLeft: geom.maxScrollLeft,
+    maxScrollTop: geom.maxScrollTop,
+  };
+}
+
+/**
+ * Computes the next zoom level and scroll offsets anchored on a viewport point (anchorX, anchorY),
+ * keeping the document point underneath stationary across both zoom-in and zoom-out (0.5x–4.0x).
+ */
+export function computeAnchoredDriveZoom(input: {
+  startZoom: number;
+  targetZoom: number;
+  startScrollLeft: number;
+  startScrollTop: number;
+  anchorX: number; // relative to viewport left (0..viewportWidth)
+  anchorY: number; // relative to viewport top (0..viewportHeight)
+  viewportWidth: number;
+  viewportHeight: number;
+}): {
+  zoom: number;
+  scrollLeft: number;
+  scrollTop: number;
+} {
+  const prevGeom = computeDriveContentGeometry(input.startZoom, input.viewportWidth, input.viewportHeight);
+  const nextGeom = computeDriveContentGeometry(input.targetZoom, input.viewportWidth, input.viewportHeight);
+
+  if (!nextGeom.scrollable) {
+    return {
+      zoom: nextGeom.scale,
+      scrollLeft: 0,
+      scrollTop: 0,
+    };
+  }
+
+  // Normalized document point currently under the anchor
+  const docX = Math.max(
+    0,
+    Math.min(1, (input.anchorX + Math.max(0, input.startScrollLeft) - prevGeom.offsetX) / prevGeom.contentWidth)
+  );
+  const docY = Math.max(
+    0,
+    Math.min(1, (input.anchorY + Math.max(0, input.startScrollTop) - prevGeom.offsetY) / prevGeom.contentHeight)
+  );
+
+  const rawScrollLeft = docX * nextGeom.contentWidth + nextGeom.offsetX - input.anchorX;
+  const rawScrollTop = docY * nextGeom.contentHeight + nextGeom.offsetY - input.anchorY;
+
+  return {
+    zoom: nextGeom.scale,
+    scrollLeft: Math.max(0, Math.min(nextGeom.maxScrollLeft, Math.round(rawScrollLeft))),
+    scrollTop: Math.max(0, Math.min(nextGeom.maxScrollTop, Math.round(rawScrollTop))),
   };
 }
 
@@ -94,25 +188,18 @@ export function computePinchZoomTransform(input: {
   const safeCurrDist = Math.max(8, input.currentDistance);
   const ratio = safeCurrDist / safeStartDist;
   const startZoom = clampDriveZoom(input.startZoom);
-  const nextZoom = clampDriveZoom(startZoom * ratio);
-  const scaleFactor = nextZoom / startZoom;
+  const targetZoom = clampDriveZoom(startZoom * ratio);
 
-  const anchorContentX = input.startScrollLeft + input.midpointX;
-  const anchorContentY = input.startScrollTop + input.midpointY;
-
-  const rawScrollLeft = anchorContentX * scaleFactor - input.midpointX;
-  const rawScrollTop = anchorContentY * scaleFactor - input.midpointY;
-  const { maxScrollLeft, maxScrollTop } = computeMaxDriveScroll(
-    nextZoom,
-    input.viewportWidth,
-    input.viewportHeight
-  );
-
-  return {
-    zoom: nextZoom,
-    scrollLeft: Math.max(0, Math.min(maxScrollLeft, Math.round(rawScrollLeft))),
-    scrollTop: Math.max(0, Math.min(maxScrollTop, Math.round(rawScrollTop))),
-  };
+  return computeAnchoredDriveZoom({
+    startZoom,
+    targetZoom,
+    startScrollLeft: input.startScrollLeft,
+    startScrollTop: input.startScrollTop,
+    anchorX: input.midpointX,
+    anchorY: input.midpointY,
+    viewportWidth: input.viewportWidth,
+    viewportHeight: input.viewportHeight,
+  });
 }
 
 /**
@@ -142,7 +229,8 @@ export function computeOneFingerPanScroll(input: {
 
 /**
  * Maps a viewport pointer coordinate into normalized [0..1] Drive document space,
- * accounting for active zoom and scroll/pan offsets so strokes stay locked to the page.
+ * accounting for active zoom (including zoom-out mat offsets) and scroll/pan offsets
+ * so strokes and pins stay pixel-locked to the page at every zoom level (50%–400%).
  */
 export function screenPointToContentNormalized(
   clientX: number,
@@ -153,20 +241,18 @@ export function screenPointToContentNormalized(
   zoom: number
 ): DrivePoint | null {
   if (viewportRect.width <= 0 || viewportRect.height <= 0) return null;
-  const contentScale = Math.max(1, clampDriveZoom(zoom));
-  const contentW = viewportRect.width * contentScale;
-  const contentH = viewportRect.height * contentScale;
-  const relX = clientX - viewportRect.left + Math.max(0, scrollLeft);
-  const relY = clientY - viewportRect.top + Math.max(0, scrollTop);
+  const geom = computeDriveContentGeometry(zoom, viewportRect.width, viewportRect.height);
+  const relX = clientX - viewportRect.left + (geom.scrollable ? Math.max(0, scrollLeft) : 0) - geom.offsetX;
+  const relY = clientY - viewportRect.top + (geom.scrollable ? Math.max(0, scrollTop) : 0) - geom.offsetY;
   return {
-    x: Math.max(0, Math.min(1, relX / contentW)),
-    y: Math.max(0, Math.min(1, relY / contentH)),
+    x: Math.max(0, Math.min(1, relX / geom.contentWidth)),
+    y: Math.max(0, Math.min(1, relY / geom.contentHeight)),
   };
 }
 
 /**
  * Maps a normalized [0..1] document coordinate back into viewport pixel coordinates
- * for crisp HTML5 canvas stroke rendering at any zoom/pan state.
+ * for crisp HTML5 canvas stroke rendering at any zoom/pan state (50%–400%).
  */
 export function contentNormalizedToViewportPx(
   pt: DrivePoint,
@@ -176,10 +262,10 @@ export function contentNormalizedToViewportPx(
   scrollTop: number,
   zoom: number
 ): DrivePoint {
-  const contentScale = Math.max(1, clampDriveZoom(zoom));
+  const geom = computeDriveContentGeometry(zoom, viewportWidth, viewportHeight);
   return {
-    x: pt.x * viewportWidth * contentScale - Math.max(0, scrollLeft),
-    y: pt.y * viewportHeight * contentScale - Math.max(0, scrollTop),
+    x: geom.offsetX + pt.x * geom.contentWidth - (geom.scrollable ? Math.max(0, scrollLeft) : 0),
+    y: geom.offsetY + pt.y * geom.contentHeight - (geom.scrollable ? Math.max(0, scrollTop) : 0),
   };
 }
 
@@ -196,7 +282,7 @@ export function getStrokePixelWidth(tool: 'pen' | 'highlight', size: DriveMarkup
         : size === 'lg'
           ? 5.5
           : 3.2;
-  return base * Math.max(0.8, Math.min(2.2, zoom));
+  return base * Math.max(0.5, Math.min(3.0, zoom));
 }
 
 export function getEraserPixelRadius(size: DriveMarkupSize): number {

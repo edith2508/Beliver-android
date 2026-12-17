@@ -476,7 +476,7 @@ function FocusModeStudioModal({ activeFocusTopicTitle }: { activeFocusTopicTitle
       role="dialog"
       aria-modal="true"
       aria-label="Focus Mode Studio"
-      className="fixed inset-0 z-[80] bg-slate-950/85 flex items-center justify-center p-4 no-print"
+      className="fixed inset-0 z-[210] bg-slate-950/85 flex items-center justify-center p-4 no-print"
     >
       <div className="w-full max-w-lg rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 shadow-2xl p-6 space-y-5">
         <div className="flex items-center justify-between">
@@ -2137,7 +2137,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               setSettingsModalOpen(false);
             }
           }}
-          className="fixed inset-0 z-[80] bg-slate-900/30 dark:bg-slate-950/45 backdrop-blur-[6px] flex items-center justify-center p-4 no-print"
+          className="fixed inset-0 z-[210] bg-slate-900/30 dark:bg-slate-950/45 backdrop-blur-[6px] flex items-center justify-center p-4 no-print"
         >
           <div className="w-full max-w-lg rounded-2xl bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border border-slate-200 dark:border-slate-700 p-5 space-y-4 shadow-2xl max-h-[90vh] overflow-y-auto">
             <div className="flex items-center justify-between">
@@ -2422,12 +2422,12 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           <div
             aria-hidden="true"
             onClick={() => setThemePopoverOpen(false)}
-            className="fixed inset-0 z-[75] bg-slate-950/15 no-print"
+            className="fixed inset-0 z-[204] bg-slate-950/15 no-print"
           />
           <div
             role="dialog"
             aria-label="Theme Studio Catalog"
-            className={`fixed bottom-24 z-[80] w-72 rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-2xl p-3.5 space-y-2.5 no-print ${
+            className={`fixed bottom-24 z-[205] w-72 rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-2xl p-3.5 space-y-2.5 no-print ${
               preferences.sidebarCollapsed ? 'left-[82px]' : 'left-3'
             }`}
           >
@@ -2486,7 +2486,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           data-testid="active-reminder-banner"
           role="alertdialog"
           aria-label="Study Reminder Alert"
-          className="fixed top-16 right-4 z-[92] w-[calc(100vw-2rem)] max-w-sm space-y-2 no-print"
+          className="fixed top-16 right-4 z-[222] w-[calc(100vw-2rem)] max-w-sm space-y-2 no-print"
         >
           {activeReminderAlerts.map((rem) => (
             <div
@@ -2548,7 +2548,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       {toast && (
         <div
           role="status"
-          className={`fixed bottom-16 md:bottom-5 left-1/2 -translate-x-1/2 z-[90] inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-semibold shadow-lg border no-print ${
+          className={`fixed bottom-16 md:bottom-5 left-1/2 -translate-x-1/2 z-[225] inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-semibold shadow-lg border no-print ${
             toast.tone === 'error'
               ? 'bg-rose-600 text-white border-rose-500'
               : toast.tone === 'success'

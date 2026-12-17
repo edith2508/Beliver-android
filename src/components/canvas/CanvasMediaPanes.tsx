@@ -27,6 +27,7 @@ import {
   Monitor,
   MousePointerClick,
   PenTool,
+  Play,
   Plus,
   Quote,
   RotateCw,
@@ -368,11 +369,15 @@ export function CanvasYoutubePane({
   slotZIndex = 12,
   slotOpacity = 1,
   compactMini = false,
+  disablePortalSlot = false,
+  onFocusInStage,
 }: {
   tab: CanvasTab;
   slotZIndex?: number;
   slotOpacity?: number;
   compactMini?: boolean;
+  disablePortalSlot?: boolean;
+  onFocusInStage?: () => void;
 }) {
   const {
     canvasWorkspace,
@@ -451,9 +456,19 @@ export function CanvasYoutubePane({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tab.id, progressKey]);
 
-  // Register geometry slot for single persistent YouTube player instance (zero reload across Focus/Split/Float)
+  // Clean up persistent YouTube slot ONLY on unmount / tab change
   useEffect(() => {
-    if (directVideo) return;
+    return () => {
+      registerVideoSlot(tab.id, null);
+    };
+  }, [tab.id]);
+
+  // Register/update geometry slot in-place for single persistent YouTube player instance (zero flash on focus/z-order updates)
+  useEffect(() => {
+    if (directVideo || disablePortalSlot) {
+      registerVideoSlot(tab.id, null);
+      return;
+    }
     const el = slotRef.current;
     if (!el) return;
     registerVideoSlot(tab.id, {
@@ -462,10 +477,7 @@ export function CanvasYoutubePane({
       opacity: slotOpacity,
     });
     notifyVideoSlotsLayoutMoved();
-    return () => {
-      registerVideoSlot(tab.id, null);
-    };
-  }, [directVideo, tab.id, slotZIndex, slotOpacity]);
+  }, [directVideo, disablePortalSlot, tab.id, slotZIndex, slotOpacity]);
 
   // Close speed popover on outside click
   useEffect(() => {
@@ -580,9 +592,9 @@ export function CanvasYoutubePane({
     const activeNote =
       canvasWorkspace.tabs
         .filter((t) => t.kind === 'note')
-        .map((t) => notes.find((n) => n.id === t.entityId))
+        .map((t) => notes.find((n) => n.id === t.entityId && !n.trashed))
         .find(Boolean) ||
-      notes.find((n) => n.id === selectedNoteId) ||
+      notes.find((n) => n.id === selectedNoteId && !n.trashed) ||
       notes.find((n) => !n.trashed);
 
     if (!activeNote) {
@@ -709,9 +721,9 @@ export function CanvasYoutubePane({
           }
         }
 
-        // Tier 4: Offline-normalized thumbnail fallback (prefers /api/yt/thumb & center-crops 4:3 bars)
+        // Tier 4: Offline-normalized thumbnail fallback (prefers /api/yt/thumbnail & center-crops 4:3 bars)
         if (!dataUrl) {
-          const thumbApi = resolveApiUrl(`/api/yt/thumb?id=${encodeURIComponent(parsed.youtubeVideoId)}`);
+          const thumbApi = resolveApiUrl(`/api/yt/thumbnail?id=${encodeURIComponent(parsed.youtubeVideoId)}`);
           if (thumbApi) {
             try {
               const r = await fetch(thumbApi);
@@ -863,6 +875,30 @@ export function CanvasYoutubePane({
             }}
             className="w-full h-full object-contain bg-slate-950"
           />
+        ) : disablePortalSlot ? (
+          <div
+            data-testid={`youtube-board-preview-${tab.id}`}
+            className="w-full h-full bg-slate-900 flex flex-col items-center justify-center gap-2.5 p-4 text-center"
+          >
+            <div className="w-9 h-9 rounded-xl bg-rose-500/15 border border-rose-500/30 flex items-center justify-center text-rose-400">
+              <Play className="w-4 h-4 fill-current" />
+            </div>
+            <div className="space-y-0.5 max-w-[260px]">
+              <div className="text-xs font-semibold text-slate-100 truncate">{tab.title}</div>
+              <div className="text-[11px] text-slate-400">
+                Playing live on your active Split / Floating stage
+              </div>
+            </div>
+            {onFocusInStage && (
+              <button
+                type="button"
+                onClick={onFocusInStage}
+                className="px-3 py-1.5 rounded-lg bg-[var(--theme-accent)] text-white text-[11px] font-semibold cursor-pointer"
+              >
+                Focus in Stage
+              </button>
+            )}
+          </div>
         ) : (
           <div
             ref={slotRef}
@@ -1773,7 +1809,14 @@ export function CanvasWebBrowserPane({
     driveDocAnnots,
   ]);
 
-  // Bind this pane's slot rectangle into the global PersistentWebDriveLayer so iframe / native WebView never unmounts or reloads
+  // Clean up legacy web slot ONLY on unmount / tab change
+  useEffect(() => {
+    return () => {
+      registerWebDriveSlot(tab.id, null);
+    };
+  }, [tab.id]);
+
+  // Bind this pane's slot rectangle into the global PersistentWebDriveLayer in-place
   useEffect(() => {
     if (isHomeView || parsed?.kind === 'youtube' || shouldAdoptDocViewer) {
       registerWebDriveSlot(tab.id, null);
@@ -1803,9 +1846,6 @@ export function CanvasWebBrowserPane({
       initialScrollTop: savedView?.docScrollY,
     });
     notifyWebDriveSlotsLayoutMoved();
-    return () => {
-      registerWebDriveSlot(tab.id, null);
-    };
   }, [
     isHomeView,
     tab.id,
@@ -3660,22 +3700,38 @@ export function CanvasDrivePane({
   tab,
   slotZIndex,
   slotOpacity,
+  disablePortalSlot,
+  onFocusInStage,
 }: {
   tab: CanvasTab;
   slotZIndex?: number;
   slotOpacity?: number;
+  disablePortalSlot?: boolean;
+  onFocusInStage?: () => void;
 }) {
-  return <CanvasDriveViewer tab={tab} slotZIndex={slotZIndex} slotOpacity={slotOpacity} />;
+  return (
+    <CanvasDriveViewer
+      tab={tab}
+      slotZIndex={slotZIndex}
+      slotOpacity={slotOpacity}
+      disablePortalSlot={disablePortalSlot}
+      onFocusInStage={onFocusInStage}
+    />
+  );
 }
 
 export function CanvasWebPane({
   tab,
   slotZIndex,
   slotOpacity,
+  disablePortalSlot,
+  onFocusInStage,
 }: {
   tab: CanvasTab;
   slotZIndex?: number;
   slotOpacity?: number;
+  disablePortalSlot?: boolean;
+  onFocusInStage?: () => void;
 }) {
   // Explicit BELIVER Browser windows (entityId starting with "browser-") ALWAYS stay in CanvasDedicatedBrowserPane,
   // keeping Browser YouTube & Browser Drive cleanly separate from the dedicated Canvas Drive Viewer & YouTube Player.
@@ -3683,7 +3739,23 @@ export function CanvasWebPane({
   const isExplicitDrive = Boolean(tab.entityId && tab.entityId.startsWith('drive-'));
   const isDriveUrl = !isExplicitBrowser && Boolean(tab.url && classifyDriveUrl(tab.url).isDrive);
   if (isExplicitDrive || isDriveUrl) {
-    return <CanvasDriveViewer tab={tab} slotZIndex={slotZIndex} slotOpacity={slotOpacity} />;
+    return (
+      <CanvasDriveViewer
+        tab={tab}
+        slotZIndex={slotZIndex}
+        slotOpacity={slotOpacity}
+        disablePortalSlot={disablePortalSlot}
+        onFocusInStage={onFocusInStage}
+      />
+    );
   }
-  return <CanvasDedicatedBrowserPane tab={tab} slotZIndex={slotZIndex} slotOpacity={slotOpacity} />;
+  return (
+    <CanvasDedicatedBrowserPane
+      tab={tab}
+      slotZIndex={slotZIndex}
+      slotOpacity={slotOpacity}
+      disablePortalSlot={disablePortalSlot}
+      onFocusInStage={onFocusInStage}
+    />
+  );
 }

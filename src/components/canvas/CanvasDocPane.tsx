@@ -39,7 +39,14 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import { useStudy } from '../../context/StudyContext';
-import { computeAnchoredZoomScroll, migrateLegacyAnnotation } from '../../lib/canvasWindowManager';
+import { migrateLegacyAnnotation } from '../../lib/canvasWindowManager';
+import {
+  clampDocZoom,
+  computeCommittedPinchScroll,
+  computeFreeflowPinchPreview,
+  computeWheelZoomMultiplier,
+  shouldCommitTouchPageFlip,
+} from '../../lib/docZoomEngine';
 import { appendFilteredStrokePoint } from '../../lib/driveViewerEngine';
 import {
   buildPdfMarksExportHtml,
@@ -89,8 +96,7 @@ const MIN_DOC_ZOOM = 0.4;
 const MAX_DOC_ZOOM = 3.5;
 
 function clampZoom(val: number): number {
-  if (!Number.isFinite(val)) return 1;
-  return Number(Math.max(MIN_DOC_ZOOM, Math.min(MAX_DOC_ZOOM, val)).toFixed(3));
+  return clampDocZoom(val, MIN_DOC_ZOOM, MAX_DOC_ZOOM);
 }
 
 function escapeHtml(raw: string): string {
@@ -823,13 +829,41 @@ export function CanvasDocPane({
   // Refs for gesture/pinch/scroll/selection
   const viewerRootRef = useRef<HTMLDivElement | null>(null);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const stageWrapRef = useRef<HTMLDivElement | null>(null);
+  const zoomReadoutRef = useRef<HTMLButtonElement | null>(null);
   const lastSyncSeqRef = useRef<number>(0);
   const scrollSaveTimerRef = useRef<number | null>(null);
   const flipAnimTimerRef = useRef<number | null>(null);
   const lastTapRef = useRef<number>(0);
-  const touchPinchRef = useRef<{ startDist: number; startZoom: number; midX: number; midY: number } | null>(null);
+  const pinchCooldownUntilRef = useRef<number>(0);
+  const wheelGestureRef = useRef<{
+    startZoom: number;
+    targetZoom: number;
+    originInStageX: number;
+    originInStageY: number;
+    stageBaseLeft: number;
+    stageBaseTop: number;
+    anchorViewX: number;
+    anchorViewY: number;
+    timerId: number | null;
+  } | null>(null);
+  const touchPinchRef = useRef<{
+    startDist: number;
+    startZoom: number;
+    startMidX: number;
+    startMidY: number;
+    currMidX: number;
+    currMidY: number;
+    originInStageX: number;
+    originInStageY: number;
+    stageBaseLeft: number;
+    stageBaseTop: number;
+    lastEffectiveZoom: number;
+    lastRelScale: number;
+  } | null>(null);
   const pointerPanRef = useRef<{
     pointerId: number;
+    pointerType: string;
     startX: number;
     startY: number;
     scrollLeft: number;
@@ -1061,27 +1095,49 @@ export function CanvasDocPane({
       const nextZ = clampZoom(nextZoomRaw);
       const oldZ = zoomRef.current;
       if (Math.abs(nextZ - oldZ) < 0.002) return;
+
+      const el = scrollContainerRef.current;
+      const stage = stageWrapRef.current;
+      let scrollTarget: { scrollLeft: number; scrollTop: number } | null = null;
+      if (el && stage) {
+        const vpRect = el.getBoundingClientRect();
+        const stRect = stage.getBoundingClientRect();
+        const fx = focalViewportX ?? el.clientWidth / 2;
+        const fy = focalViewportY ?? el.clientHeight / 2;
+        const relScale = nextZ / oldZ;
+        const originInStageX = vpRect.left + fx - stRect.left;
+        const originInStageY = vpRect.top + fy - stRect.top;
+        scrollTarget = computeCommittedPinchScroll({
+          originInStageX,
+          originInStageY,
+          relScale,
+          targetViewportX: fx,
+          targetViewportY: fy,
+          stagePaddingLeft: 16,
+          stagePaddingTop: 16,
+          nextContentWidth: stRect.width * relScale,
+          nextContentHeight: stRect.height * relScale,
+          viewportWidth: el.clientWidth,
+          viewportHeight: el.clientHeight,
+        });
+      }
+
+      if (stage) {
+        stage.style.transform = '';
+      }
       zoomRef.current = nextZ;
       setZoom(nextZ);
+      if (zoomReadoutRef.current) {
+        zoomReadoutRef.current.textContent = `${Math.round(nextZ * 100)}%`;
+      }
       if (tabId) {
         updateTabViewState(tabId, { docZoom: nextZ, docFitMode: 'custom' });
       }
-      const el = scrollContainerRef.current;
-      if (el) {
-        const fx = focalViewportX ?? el.clientWidth / 2;
-        const fy = focalViewportY ?? el.clientHeight / 2;
-        const nextScroll = computeAnchoredZoomScroll({
-          oldZoom: oldZ,
-          newZoom: nextZ,
-          focalViewportX: fx,
-          focalViewportY: fy,
-          scrollLeft: el.scrollLeft,
-          scrollTop: el.scrollTop,
-        });
+      if (el && scrollTarget) {
         window.requestAnimationFrame(() => {
           if (!scrollContainerRef.current) return;
-          scrollContainerRef.current.scrollLeft = nextScroll.scrollLeft;
-          scrollContainerRef.current.scrollTop = nextScroll.scrollTop;
+          scrollContainerRef.current.scrollLeft = scrollTarget.scrollLeft;
+          scrollContainerRef.current.scrollTop = scrollTarget.scrollTop;
         });
       }
     },
@@ -1148,36 +1204,175 @@ export function CanvasDocPane({
 
   // Native non-passive listeners strictly on the Document Viewer stage to:
   // 1) Block Chrome/browser two-finger pinch zoom & trackpad Ctrl+wheel zoom inside the document viewer
-  // 2) Execute smooth two-finger pinch-in (reverse) and pinch-out (zoom in) anchored to finger midpoint
+  // 2) Execute 60fps GPU-composited two-finger pinch + simultaneous pan & smooth Ctrl/Cmd+Wheel zooming across ALL % (incl. 100%)
   useEffect(() => {
     const el = scrollContainerRef.current;
     if (!el || viewTab !== 'viewer') return;
+
+    const commitPinchState = (settled: NonNullable<typeof touchPinchRef.current>) => {
+      const stage = stageWrapRef.current;
+      const curStageW = stage ? stage.getBoundingClientRect().width / Math.max(0.05, settled.lastRelScale) : 640;
+      const curStageH = stage ? stage.getBoundingClientRect().height / Math.max(0.05, settled.lastRelScale) : 840;
+      if (stage) {
+        stage.style.transform = '';
+      }
+      const nextZ = clampZoom(settled.lastEffectiveZoom);
+      const nextScroll = computeCommittedPinchScroll({
+        originInStageX: settled.originInStageX,
+        originInStageY: settled.originInStageY,
+        relScale: nextZ / settled.startZoom,
+        targetViewportX: settled.currMidX,
+        targetViewportY: settled.currMidY,
+        stagePaddingLeft: 16,
+        stagePaddingTop: 16,
+        nextContentWidth: curStageW * (nextZ / settled.startZoom),
+        nextContentHeight: curStageH * (nextZ / settled.startZoom),
+        viewportWidth: el.clientWidth,
+        viewportHeight: el.clientHeight,
+      });
+      zoomRef.current = nextZ;
+      setZoom(nextZ);
+      if (zoomReadoutRef.current) {
+        zoomReadoutRef.current.textContent = `${Math.round(nextZ * 100)}%`;
+      }
+      if (tabId) {
+        updateTabViewState(tabId, { docZoom: nextZ, docFitMode: 'custom' });
+      }
+      window.requestAnimationFrame(() => {
+        if (!scrollContainerRef.current) return;
+        scrollContainerRef.current.scrollLeft = nextScroll.scrollLeft;
+        scrollContainerRef.current.scrollTop = nextScroll.scrollTop;
+      });
+    };
+
+    const commitWheelGesture = () => {
+      const wg = wheelGestureRef.current;
+      if (!wg) return;
+      wheelGestureRef.current = null;
+      const stage = stageWrapRef.current;
+      const relScale = wg.targetZoom / wg.startZoom;
+      const stageRect = stage ? stage.getBoundingClientRect() : null;
+      const curStageW = stageRect ? stageRect.width / Math.max(0.05, relScale) : 640;
+      const curStageH = stageRect ? stageRect.height / Math.max(0.05, relScale) : 840;
+      if (stage) {
+        stage.style.transform = '';
+      }
+      const nextZ = clampZoom(wg.targetZoom);
+      const nextScroll = computeCommittedPinchScroll({
+        originInStageX: wg.originInStageX,
+        originInStageY: wg.originInStageY,
+        relScale: nextZ / wg.startZoom,
+        targetViewportX: wg.anchorViewX,
+        targetViewportY: wg.anchorViewY,
+        stagePaddingLeft: 16,
+        stagePaddingTop: 16,
+        nextContentWidth: curStageW * (nextZ / wg.startZoom),
+        nextContentHeight: curStageH * (nextZ / wg.startZoom),
+        viewportWidth: el.clientWidth,
+        viewportHeight: el.clientHeight,
+      });
+      zoomRef.current = nextZ;
+      setZoom(nextZ);
+      if (zoomReadoutRef.current) {
+        zoomReadoutRef.current.textContent = `${Math.round(nextZ * 100)}%`;
+      }
+      if (tabId) {
+        updateTabViewState(tabId, { docZoom: nextZ, docFitMode: 'custom' });
+      }
+      window.requestAnimationFrame(() => {
+        if (!scrollContainerRef.current) return;
+        scrollContainerRef.current.scrollLeft = nextScroll.scrollLeft;
+        scrollContainerRef.current.scrollTop = nextScroll.scrollTop;
+      });
+    };
 
     const onNativeWheel = (e: WheelEvent) => {
       if (!e.ctrlKey && !e.metaKey) return;
       e.preventDefault();
       e.stopPropagation();
+      const stage = stageWrapRef.current;
       const rect = el.getBoundingClientRect();
-      const factor = e.deltaY < 0 ? 1.1 : 0.9;
-      applyZoom(zoomRef.current * factor, e.clientX - rect.left, e.clientY - rect.top);
+      const mult = computeWheelZoomMultiplier(e.deltaY, e.deltaMode);
+      const anchorViewX = e.clientX - rect.left;
+      const anchorViewY = e.clientY - rect.top;
+
+      if (!stage) {
+        applyZoom(zoomRef.current * mult, anchorViewX, anchorViewY);
+        return;
+      }
+
+      if (!wheelGestureRef.current) {
+        const stRect = stage.getBoundingClientRect();
+        const curZ = zoomRef.current;
+        wheelGestureRef.current = {
+          startZoom: curZ,
+          targetZoom: clampZoom(curZ * mult),
+          originInStageX: e.clientX - stRect.left,
+          originInStageY: e.clientY - stRect.top,
+          stageBaseLeft: stRect.left - rect.left,
+          stageBaseTop: stRect.top - rect.top,
+          anchorViewX,
+          anchorViewY,
+          timerId: null,
+        };
+      } else {
+        if (wheelGestureRef.current.timerId !== null) {
+          window.clearTimeout(wheelGestureRef.current.timerId);
+        }
+        wheelGestureRef.current.targetZoom = clampZoom(wheelGestureRef.current.targetZoom * mult);
+        wheelGestureRef.current.anchorViewX = anchorViewX;
+        wheelGestureRef.current.anchorViewY = anchorViewY;
+      }
+
+      const wg = wheelGestureRef.current;
+      const relScale = wg.targetZoom / wg.startZoom;
+      const tx = wg.anchorViewX - wg.stageBaseLeft - wg.originInStageX * relScale;
+      const ty = wg.anchorViewY - wg.stageBaseTop - wg.originInStageY * relScale;
+      stage.style.transformOrigin = '0 0';
+      stage.style.transform = `translate3d(${tx.toFixed(2)}px, ${ty.toFixed(2)}px, 0) scale(${relScale.toFixed(5)})`;
+      if (zoomReadoutRef.current) {
+        zoomReadoutRef.current.textContent = `${Math.round(wg.targetZoom * 100)}%`;
+      }
+      wg.timerId = window.setTimeout(commitWheelGesture, 120);
+    };
+
+    const startPinchFromTouches = (t0: Touch, t1: Touch) => {
+      const stage = stageWrapRef.current;
+      if (!stage) return;
+      const rect = el.getBoundingClientRect();
+      const stRect = stage.getBoundingClientRect();
+      const midClientX = (t0.clientX + t1.clientX) / 2;
+      const midClientY = (t0.clientY + t1.clientY) / 2;
+      const startMidX = midClientX - rect.left;
+      const startMidY = midClientY - rect.top;
+      touchPinchRef.current = {
+        startDist: Math.max(12, Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY)),
+        startZoom: zoomRef.current,
+        startMidX,
+        startMidY,
+        currMidX: startMidX,
+        currMidY: startMidY,
+        originInStageX: midClientX - stRect.left,
+        originInStageY: midClientY - stRect.top,
+        stageBaseLeft: stRect.left - rect.left,
+        stageBaseTop: stRect.top - rect.top,
+        lastEffectiveZoom: zoomRef.current,
+        lastRelScale: 1,
+      };
+      pinchCooldownUntilRef.current = Date.now() + 280;
+      pointerPanRef.current = null;
+      setSwipeHint(null);
     };
 
     const onNativeTouchStart = (e: TouchEvent) => {
       if (e.touches.length >= 2) {
         e.preventDefault();
         e.stopPropagation();
-        const t0 = e.touches[0];
-        const t1 = e.touches[1];
-        const dist = Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY);
-        const rect = el.getBoundingClientRect();
-        touchPinchRef.current = {
-          startDist: Math.max(12, dist),
-          startZoom: zoomRef.current,
-          midX: (t0.clientX + t1.clientX) / 2 - rect.left,
-          midY: (t0.clientY + t1.clientY) / 2 - rect.top,
-        };
-        pointerPanRef.current = null;
-        setSwipeHint(null);
+        if (wheelGestureRef.current?.timerId) {
+          window.clearTimeout(wheelGestureRef.current.timerId);
+          wheelGestureRef.current = null;
+        }
+        startPinchFromTouches(e.touches[0], e.touches[1]);
       }
     };
 
@@ -1185,29 +1380,54 @@ export function CanvasDocPane({
       if (e.touches.length >= 2) {
         e.preventDefault();
         e.stopPropagation();
-        if (!touchPinchRef.current) {
-          const t0 = e.touches[0];
-          const t1 = e.touches[1];
-          const rect = el.getBoundingClientRect();
-          touchPinchRef.current = {
-            startDist: Math.max(12, Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY)),
-            startZoom: zoomRef.current,
-            midX: (t0.clientX + t1.clientX) / 2 - rect.left,
-            midY: (t0.clientY + t1.clientY) / 2 - rect.top,
-          };
-          return;
-        }
         const t0 = e.touches[0];
         const t1 = e.touches[1];
+        if (!touchPinchRef.current) {
+          startPinchFromTouches(t0, t1);
+          return;
+        }
+        const rect = el.getBoundingClientRect();
+        const stage = stageWrapRef.current;
+        const p = touchPinchRef.current;
         const dist = Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY);
-        const targetZ = touchPinchRef.current.startZoom * (dist / touchPinchRef.current.startDist);
-        applyZoom(targetZ, touchPinchRef.current.midX, touchPinchRef.current.midY);
+        const currMidX = (t0.clientX + t1.clientX) / 2 - rect.left;
+        const currMidY = (t0.clientY + t1.clientY) / 2 - rect.top;
+
+        const preview = computeFreeflowPinchPreview({
+          startZoom: p.startZoom,
+          scaleFactor: dist / p.startDist,
+          minZoom: MIN_DOC_ZOOM,
+          maxZoom: MAX_DOC_ZOOM,
+          originInStageX: p.originInStageX,
+          originInStageY: p.originInStageY,
+          panDeltaX: currMidX - p.startMidX,
+          panDeltaY: currMidY - p.startMidY,
+        });
+
+        p.currMidX = currMidX;
+        p.currMidY = currMidY;
+        p.lastEffectiveZoom = preview.effectiveZoom;
+        p.lastRelScale = preview.relScale;
+        pinchCooldownUntilRef.current = Date.now() + 280;
+
+        if (stage) {
+          const tx = currMidX - p.stageBaseLeft - p.originInStageX * preview.relScale;
+          const ty = currMidY - p.stageBaseTop - p.originInStageY * preview.relScale;
+          stage.style.transformOrigin = '0 0';
+          stage.style.transform = `translate3d(${tx.toFixed(2)}px, ${ty.toFixed(2)}px, 0) scale(${preview.relScale.toFixed(5)})`;
+        }
+        if (zoomReadoutRef.current) {
+          zoomReadoutRef.current.textContent = `${Math.round(preview.effectiveZoom * 100)}%`;
+        }
       }
     };
 
     const onNativeTouchEnd = (e: TouchEvent) => {
-      if (e.touches.length < 2) {
+      if (e.touches.length < 2 && touchPinchRef.current) {
+        const settled = touchPinchRef.current;
         touchPinchRef.current = null;
+        pinchCooldownUntilRef.current = Date.now() + 260;
+        commitPinchState(settled);
       }
     };
 
@@ -1226,6 +1446,10 @@ export function CanvasDocPane({
     el.addEventListener('gestureend', blockSafariGesture, { passive: false });
 
     return () => {
+      if (wheelGestureRef.current?.timerId) {
+        window.clearTimeout(wheelGestureRef.current.timerId);
+        wheelGestureRef.current = null;
+      }
       el.removeEventListener('wheel', onNativeWheel);
       el.removeEventListener('touchstart', onNativeTouchStart);
       el.removeEventListener('touchmove', onNativeTouchMove);
@@ -1235,12 +1459,13 @@ export function CanvasDocPane({
       el.removeEventListener('gesturechange', blockSafariGesture);
       el.removeEventListener('gestureend', blockSafariGesture);
     };
-  }, [applyZoom, viewTab]);
+  }, [applyZoom, tabId, updateTabViewState, viewTab]);
 
   // Single-pointer Pan + Left/Right Gesture Page Flip + Double-tap Zoom
   const handleViewportPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     const el = scrollContainerRef.current;
-    if (!el || touchPinchRef.current || tool !== 'pan') return;
+    if (!el || touchPinchRef.current) return;
+    if (tool !== 'pan' && !(tool === 'select' && e.pointerType !== 'mouse')) return;
     if (!e.isPrimary) return;
 
     // On desktop mouse, allow direct drag over PDF/text spans to highlight text instead of dragging page
@@ -1253,7 +1478,7 @@ export function CanvasDocPane({
     }
 
     const now = Date.now();
-    if (now - lastTapRef.current < 270) {
+    if (now >= pinchCooldownUntilRef.current && now - lastTapRef.current < 270) {
       const rect = el.getBoundingClientRect();
       const fx = e.clientX - rect.left;
       const fy = e.clientY - rect.top;
@@ -1266,6 +1491,7 @@ export function CanvasDocPane({
 
     pointerPanRef.current = {
       pointerId: e.pointerId,
+      pointerType: e.pointerType,
       startX: e.clientX,
       startY: e.clientY,
       scrollLeft: el.scrollLeft,
@@ -1290,9 +1516,12 @@ export function CanvasDocPane({
 
     const dx = e.clientX - sess.startX;
     const dy = e.clientY - sess.startY;
-    const canFlipPrev = sess.startAtLeftEdge && dx > 16 && currentPageRef.current > 1;
+    const flipAllowed =
+      Date.now() >= pinchCooldownUntilRef.current &&
+      tool === 'pan';
+    const canFlipPrev = flipAllowed && sess.startAtLeftEdge && dx > 16 && currentPageRef.current > 1;
     const canFlipNext =
-      sess.startAtRightEdge && dx < -16 && currentPageRef.current < effectiveTotalPagesRef.current;
+      flipAllowed && sess.startAtRightEdge && dx < -16 && currentPageRef.current < effectiveTotalPagesRef.current;
 
     if ((canFlipPrev || canFlipNext) && Math.abs(dx) > Math.abs(dy) * 1.3) {
       sess.swipingFlip = true;
@@ -1314,12 +1543,22 @@ export function CanvasDocPane({
     if (sess && sess.pointerId === e.pointerId) {
       const dx = e.clientX - sess.startX;
       const dy = e.clientY - sess.startY;
-      if (sess.swipingFlip && Math.abs(dx) >= 48 && Math.abs(dx) > Math.abs(dy) * 1.25) {
-        if (dx > 0 && currentPageRef.current > 1) {
-          goToPage(currentPageRef.current - 1);
-        } else if (dx < 0 && currentPageRef.current < effectiveTotalPagesRef.current) {
-          goToPage(currentPageRef.current + 1);
-        }
+      const flipDir = sess.swipingFlip
+        ? shouldCommitTouchPageFlip({
+            dx,
+            dy,
+            startAtLeftEdge: sess.startAtLeftEdge,
+            startAtRightEdge: sess.startAtRightEdge,
+            currentPage: currentPageRef.current,
+            totalPages: effectiveTotalPagesRef.current,
+            nowMs: Date.now(),
+            pinchCooldownUntilMs: pinchCooldownUntilRef.current,
+          })
+        : null;
+      if (flipDir === 'prev') {
+        goToPage(currentPageRef.current - 1);
+      } else if (flipDir === 'next') {
+        goToPage(currentPageRef.current + 1);
       }
       pointerPanRef.current = null;
       setSwipeHint(null);
@@ -1864,7 +2103,9 @@ export function CanvasDocPane({
                 className="w-20 sm:w-24 accent-indigo-600 cursor-pointer shrink-0"
               />
               <button
+                ref={zoomReadoutRef}
                 type="button"
+                data-testid="doc-zoom-readout"
                 onClick={() => applyOneShotFit('actual')}
                 className="text-[11px] font-mono font-bold text-slate-700 dark:text-slate-200 tabular-nums min-w-[38px] text-center cursor-pointer shrink-0"
                 title="Reset to 100%"
@@ -2413,7 +2654,7 @@ export function CanvasDocPane({
 
         {/* Single-Page Swipe/Pinch Viewer Stage */}
         {viewTab === 'viewer' && (
-          <div className="flex-1 min-h-0 flex flex-col relative">
+          <div className="flex-1 min-w-0 min-h-0 w-full overflow-hidden flex flex-col relative">
             <div
               ref={scrollContainerRef}
               tabIndex={0}
@@ -2432,7 +2673,9 @@ export function CanvasDocPane({
               onPointerCancel={handleViewportPointerUpOrCancel}
               onScroll={handleViewportScroll}
               style={{ touchAction: 'none' }}
-              className={`flex-1 min-h-0 overflow-auto p-4 relative focus:outline-none ${
+              data-testid="doc-scroll-stage"
+              data-doc-zoom={zoom.toFixed(2)}
+              className={`flex-1 min-h-0 overflow-auto p-4 relative focus:outline-none flex flex-col ${
                 tool === 'pan'
                   ? 'cursor-grab active:cursor-grabbing'
                   : tool === 'select'
@@ -2456,7 +2699,7 @@ export function CanvasDocPane({
 
               {/* Floating Selection Action Bar */}
               {selectedExcerpt && (
-                <div className="sticky top-2 z-30 flex justify-center pointer-events-none mb-2">
+                <div className="sticky top-2 z-30 flex justify-center pointer-events-none mb-2 shrink-0">
                   <div className="pointer-events-auto inline-flex items-center gap-2 px-3 py-1.5 rounded-xl bg-slate-900/95 text-white shadow-2xl border border-white/15 text-xs">
                     <span className="max-w-[180px] truncate text-slate-300 font-mono text-[11px]">
                       “{selectedExcerpt}”
@@ -2484,7 +2727,12 @@ export function CanvasDocPane({
               )}
 
               <div
-                className={`min-w-full min-h-full flex items-center justify-center transition-transform duration-200 ${pageSurfaceFilterClass} ${
+                ref={stageWrapRef}
+                data-testid="doc-zoom-stage-wrap"
+                style={{ transformOrigin: '0 0', willChange: 'transform' }}
+                className={`m-auto shrink-0 flex items-center justify-center ${
+                  resource.kind === 'pdf' && pdfLoadError ? 'w-full h-full' : 'w-fit'
+                } ${pageSurfaceFilterClass} ${
                   flipDirection === 'next'
                     ? 'translate-x-1'
                     : flipDirection === 'prev'

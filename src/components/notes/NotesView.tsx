@@ -541,65 +541,65 @@ export function NotesView() {
                   />
                 </div>
 
-                {/* Single-line Horizontal Scrollable Filters (Subject, Topic & Review Stages) */}
-                <div
-                  data-testid="notes-filter-strip"
-                  className="flex flex-nowrap items-center gap-1.5 overflow-x-auto scrollbar-none pb-0.5"
-                >
-                  <select
-                    aria-label="Filter notes by subject"
-                    value={subjectFilter}
-                    onChange={(e) => {
-                      setSubjectFilter(e.target.value);
-                      setTopicFilter('all');
-                    }}
-                    className="shrink-0 max-w-[108px] text-[11px] px-1.5 py-1 rounded-md border"
-                  >
-                    <option value="all">All Subjects</option>
-                    {subjects.map((s) => (
-                      <option key={s.id} value={s.id}>
-                        {s.code}
-                      </option>
-                    ))}
-                  </select>
-                  <select
-                    aria-label="Filter notes by topic"
-                    value={topicFilter}
-                    onChange={(e) => setTopicFilter(e.target.value)}
-                    className="shrink-0 max-w-[116px] text-[11px] px-1.5 py-1 rounded-md border"
-                  >
-                    <option value="all">All Topics</option>
-                    {filterTopics.map((t) => (
-                      <option key={t.id} value={t.id}>
-                        {t.chapter}
-                      </option>
-                    ))}
-                  </select>
-                  <div className="w-px h-4 bg-slate-200 dark:bg-slate-700 shrink-0" />
-                  {(
-                    [
-                      { id: 'active', label: 'All' },
-                      { id: 'unread', label: 'Unread' },
-                      { id: 'summarized', label: 'Summarized' },
-                      { id: 'revised', label: 'Revised' },
-                      { id: 'exam-ready', label: 'Exam-Ready' },
-                      { id: 'starred', label: 'Starred' },
-                      { id: 'trash', label: 'Trash' },
-                    ] as const
-                  ).map((m) => (
-                    <button
-                      key={m.id}
-                      type="button"
-                      onClick={() => setViewMode(m.id)}
-                      className={`px-2 py-1 rounded-md text-[10px] font-semibold cursor-pointer border shrink-0 whitespace-nowrap ${
-                        viewMode === m.id
-                          ? 'bg-indigo-600 text-white border-indigo-600'
-                          : 'bg-slate-50 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
-                      }`}
+                {/* Two-row Responsive Filters (Subject/Topic Selects + Wrapping Review Stage Chips) */}
+                <div data-testid="notes-filter-strip" className="space-y-1.5">
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <select
+                      aria-label="Filter notes by subject"
+                      value={subjectFilter}
+                      onChange={(e) => {
+                        setSubjectFilter(e.target.value);
+                        setTopicFilter('all');
+                      }}
+                      className="w-full min-w-0 text-[11px] px-2 py-1 rounded-md border"
                     >
-                      {m.label}
-                    </button>
-                  ))}
+                      <option value="all">All Subjects</option>
+                      {subjects.map((s) => (
+                        <option key={s.id} value={s.id}>
+                          {s.code}
+                        </option>
+                      ))}
+                    </select>
+                    <select
+                      aria-label="Filter notes by topic"
+                      value={topicFilter}
+                      onChange={(e) => setTopicFilter(e.target.value)}
+                      className="w-full min-w-0 text-[11px] px-2 py-1 rounded-md border"
+                    >
+                      <option value="all">All Topics</option>
+                      {filterTopics.map((t) => (
+                        <option key={t.id} value={t.id}>
+                          {t.chapter}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1">
+                    {(
+                      [
+                        { id: 'active', label: 'All' },
+                        { id: 'unread', label: 'Unread' },
+                        { id: 'summarized', label: 'Summarized' },
+                        { id: 'revised', label: 'Revised' },
+                        { id: 'exam-ready', label: 'Exam-Ready' },
+                        { id: 'starred', label: 'Starred' },
+                        { id: 'trash', label: 'Trash' },
+                      ] as const
+                    ).map((m) => (
+                      <button
+                        key={m.id}
+                        type="button"
+                        onClick={() => setViewMode(m.id)}
+                        className={`px-2 py-1 rounded-md text-[10px] font-semibold cursor-pointer border whitespace-nowrap ${
+                          viewMode === m.id
+                            ? 'bg-indigo-600 text-white border-indigo-600'
+                            : 'bg-slate-50 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                        }`}
+                      >
+                        {m.label}
+                      </button>
+                    ))}
+                  </div>
                 </div>
               </div>
 

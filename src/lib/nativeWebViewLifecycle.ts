@@ -42,7 +42,7 @@ export function resolveGlobalNativeWebViewHideState(
     input.externalOverlayOpen ||
     Boolean(input.themePopoverOpen) ||
     Boolean(input.appLocked) ||
-    input.launchpadMode !== 'closed';
+    input.launchpadMode === 'modal';
 
   const shouldHideAllNative =
     occludedByModal ||

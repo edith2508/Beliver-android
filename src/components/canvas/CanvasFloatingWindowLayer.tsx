@@ -1,68 +1,65 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AppWindow,
   ArrowDown,
   ArrowDownToLine,
   ArrowLeft,
   ArrowRight,
-  BookOpen,
+  Brain,
   Columns2,
   Compass,
   Eye,
   FilePlus2,
   FileText,
-  GitBranch,
-  HardDrive,
-  HelpCircle,
+  Globe,
   Layers,
-  ListChecks,
-  ListTree,
+  LayoutGrid,
   Lock,
   LockOpen,
   Maximize2,
   Minimize2,
   MoreHorizontal,
   PanelBottom,
-  PenTool,
+  PanelLeft,
+  PanelRight,
   Pin,
   PinOff,
-  Presentation,
   RotateCcw,
   SlidersHorizontal,
+  Sparkles,
   Square,
+  StickyNote,
+  Trash2,
   X,
   Youtube,
 } from 'lucide-react';
 import { useStudy } from '../../context/StudyContext';
 import { MIN_CONTENT_DIMENSIONS } from '../../lib/canvasFluidEngine';
+import { deriveOpenCanvasStageState } from '../../lib/openCanvasEngine';
 import {
-  computeFloatingBottomResizeRectPure,
-  computeFloatingMoveRectPure,
-  deriveOpenCanvasStageState,
-  resolveFloatingEdgeDockSide,
-  resolveFloatingSplitDropTarget,
-  type FloatingBottomResizeEdge,
-  type FloatingEdgeDockSide,
-  type FloatingSplitDropTarget,
-} from '../../lib/openCanvasEngine';
-import {
-  clampFloatingRect,
-  computeFloatingLayerZOrder,
-  snapFloatingRectWithSiblings,
-  type WorkspaceBounds,
-} from '../../lib/canvasWindowManager';
-import { attachSafePointerSession } from '../../lib/gestureEngine';
+  clampFloatingWindowRect,
+  computeBottomCornerResizeRect,
+  computeFloatingDragRect,
+  computeFloatingPresetRect,
+  computeIsolatedFloatingZOrder,
+  computeTiledFloatingRects,
+  detectExtremeEdgeMinimize,
+  type BottomCornerResizeHandle,
+  type ExtremeEdgeSide,
+  type FloatingPresetName,
+  type FloatingRect,
+} from '../../lib/floatingWindowEngine';
+import type { WorkspaceBounds } from '../../lib/canvasWindowManager';
 import type { CanvasFloatingWindow, CanvasTab } from '../../types/study';
 import { ErrorBoundary } from '../common/ErrorBoundary';
-import { setActiveCardDragPayload } from '../common/useCardCanvasLaunch';
 import { CanvasContextMenu, type CanvasContextMenuItem } from './CanvasContextMenu';
+import { setActiveCardDragPayload } from '../common/useCardCanvasLaunch';
+import { triggerNativeHaptic } from '../../lib/androidBridge';
+import { notifyVideoSlotsLayoutMoved } from './youtubeSessionRegistry';
 import {
   notifyWebDriveSlotsLayoutMoved,
   setNativeWebViewOverlayLock,
 } from './webDriveSessionRegistry';
-import { notifyVideoSlotsLayoutMoved } from './youtubeSessionRegistry';
-
-type ResizeEdge = FloatingBottomResizeEdge;
 
 const FLOAT_GROUPS = ['A', 'B', 'C'] as const;
 
@@ -75,8 +72,6 @@ interface CanvasFloatingWindowLayerProps {
       slotZIndex: number;
       slotOpacity?: number;
       compactMini?: boolean;
-      outlineOpen?: boolean;
-      onToggleOutline?: (next?: boolean) => void;
     }
   ) => React.ReactNode;
   onDragTabStart?: (tabId: string) => void;
@@ -85,16 +80,15 @@ interface CanvasFloatingWindowLayerProps {
 
 const iconForFloatingTab = (kind: CanvasTab['kind']) => {
   if (kind === 'youtube') return <Youtube className="w-3.5 h-3.5 text-rose-500 shrink-0" />;
-  if (kind === 'web') return <HardDrive className="w-3.5 h-3.5 text-sky-500 shrink-0" />;
   if (kind === 'doc') return <FileText className="w-3.5 h-3.5 text-amber-500 shrink-0" />;
-  if (kind === 'a4') return <PenTool className="w-3.5 h-3.5 text-emerald-500 shrink-0" />;
-  if (kind === 'spatial') return <Layers className="w-3.5 h-3.5 text-teal-500 shrink-0" />;
-  if (kind === 'flashcard') return <BookOpen className="w-3.5 h-3.5 text-violet-500 shrink-0" />;
-  if (kind === 'mcq') return <ListChecks className="w-3.5 h-3.5 text-orange-500 shrink-0" />;
-  if (kind === 'quiz') return <HelpCircle className="w-3.5 h-3.5 text-indigo-500 shrink-0" />;
-  if (kind === 'mindmap') return <GitBranch className="w-3.5 h-3.5 text-emerald-500 shrink-0" />;
-  if (kind === 'slides') return <Presentation className="w-3.5 h-3.5 text-sky-500 shrink-0" />;
-  if (kind === 'cheatsheet') return <BookOpen className="w-3.5 h-3.5 text-amber-500 shrink-0" />;
+  if (kind === 'note') return <StickyNote className="w-3.5 h-3.5 text-indigo-500 shrink-0" />;
+  if (kind === 'a4') return <FileText className="w-3.5 h-3.5 text-sky-500 shrink-0" />;
+  if (kind === 'spatial') return <Layers className="w-3.5 h-3.5 text-violet-500 shrink-0" />;
+  if (kind === 'web') return <Globe className="w-3.5 h-3.5 text-sky-500 shrink-0" />;
+  if (kind === 'quiz' || kind === 'mindmap' || kind === 'slides' || kind === 'cheatsheet') {
+    return <Sparkles className="w-3.5 h-3.5 text-violet-500 shrink-0" />;
+  }
+  if (kind === 'flashcard' || kind === 'mcq') return <Brain className="w-3.5 h-3.5 text-emerald-500 shrink-0" />;
   if (kind === 'launchpad') return <Compass className="w-3.5 h-3.5 text-cyan-500 shrink-0" />;
   return <FilePlus2 className="w-3.5 h-3.5 text-indigo-500 shrink-0" />;
 };
@@ -106,8 +100,8 @@ interface FloatingEdgeIconRailProps {
 }
 
 /**
- * Non-overlapping straight vertical icon sidebar rail (OnePlus Smart-Sidebar style)
- * rendered as a flex sibling outside the stage so it never overlaps window content.
+ * Non-overlapping vertical icon sidebar rail for minimized floating windows.
+ * Rendered as a flex sibling outside the stage so it never covers content.
  */
 export function FloatingEdgeIconRail({
   side,
@@ -125,8 +119,10 @@ export function FloatingEdgeIconRail({
   } = useStudy();
 
   const [menuTabId, setMenuTabId] = useState<string | null>(null);
+  const [recentArrivalTabId, setRecentArrivalTabId] = useState<string | null>(null);
   const anchorRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   const railLongPressRef = useRef<number | null>(null);
+  const prevMinimizedIdsRef = useRef<Set<string>>(new Set());
 
   const windows = canvasWorkspace.floatingWindows || [];
   const lockedSet = useMemo(
@@ -142,10 +138,31 @@ export function FloatingEdgeIconRail({
     [windows, tabMap]
   );
 
+  useEffect(() => {
+    const currentIds = new Set(minimizedWindows.map((w) => w.tabId));
+    const newlyAdded = minimizedWindows.find((w) => !prevMinimizedIdsRef.current.has(w.tabId));
+    prevMinimizedIdsRef.current = currentIds;
+    if (!newlyAdded) return;
+    setRecentArrivalTabId(newlyAdded.tabId);
+    const timer = window.setTimeout(() => {
+      setRecentArrivalTabId((prev) => (prev === newlyAdded.tabId ? null : prev));
+    }, 950);
+    return () => window.clearTimeout(timer);
+  }, [minimizedWindows]);
+
+  useEffect(() => {
+    return () => {
+      if (railLongPressRef.current !== null) {
+        window.clearTimeout(railLongPressRef.current);
+      }
+    };
+  }, []);
+
   if (minimizedWindows.length === 0) return null;
 
   const activeTab = menuTabId ? tabMap.get(menuTabId) || null : null;
   const activeTabLocked = activeTab ? lockedSet.has(activeTab.id) : false;
+
   const railMenuItems: CanvasContextMenuItem[] = activeTab
     ? [
         {
@@ -212,7 +229,6 @@ export function FloatingEdgeIconRail({
           : 'border-l border-[var(--theme-border)]'
       }`}
     >
-      {/* Straight vertical column of clean small app icon tiles */}
       <div className="flex flex-col items-center gap-2 overflow-y-auto scrollbar-none py-1 w-full">
         {minimizedWindows.map((fw) => {
           const tab = tabMap.get(fw.tabId);
@@ -229,14 +245,14 @@ export function FloatingEdgeIconRail({
               data-testid={`floating-edge-icon-${fw.tabId}`}
               data-locked={isLocked ? 'true' : 'false'}
               aria-label={`Restore floating window ${tab.title}${isLocked ? ' (Locked Awake)' : ''}`}
-              title={`${tab.title}${isLocked ? ' · Locked Awake' : ''} — Tap to restore · Hold or right-click to Lock/Unlock`}
+              title={`${tab.title}${isLocked ? ' · Locked Awake' : ''} — Tap to restore · Right-click or hold for options`}
               onPointerDown={(e) => {
                 if (e.pointerType === 'mouse' && e.button !== 0) return;
                 if (railLongPressRef.current !== null) window.clearTimeout(railLongPressRef.current);
                 railLongPressRef.current = window.setTimeout(() => {
                   railLongPressRef.current = null;
                   setMenuTabId(fw.tabId);
-                }, 460);
+                }, 480);
               }}
               onPointerUp={() => {
                 if (railLongPressRef.current !== null) {
@@ -282,9 +298,11 @@ export function FloatingEdgeIconRail({
                 setActiveCardDragPayload(null);
               }}
               className={`relative w-9 h-9 rounded-xl border ${
-                isLocked
-                  ? 'border-amber-500/70 bg-amber-500/10'
-                  : 'border-[var(--theme-border-strong)] bg-[var(--theme-bg-elevated)]'
+                recentArrivalTabId === fw.tabId
+                  ? 'border-[var(--theme-accent)] ring-2 ring-[var(--theme-accent)]/60 bg-[var(--theme-accent)]/15 scale-105'
+                  : isLocked
+                    ? 'border-amber-500/70 bg-amber-500/10'
+                    : 'border-[var(--theme-border-strong)] bg-[var(--theme-bg-elevated)]'
               } hover:border-[var(--theme-accent)] hover:bg-[var(--theme-bg-surface)] flex items-center justify-center shadow-xs cursor-pointer active:cursor-grabbing transition-all group shrink-0`}
             >
               {iconForFloatingTab(tab.kind)}
@@ -306,7 +324,6 @@ export function FloatingEdgeIconRail({
         })}
       </div>
 
-      {/* Subtle edge-side switch at bottom of rail */}
       <button
         type="button"
         data-testid="floating-edge-flip-btn"
@@ -331,15 +348,20 @@ export function FloatingEdgeIconRail({
   );
 }
 
+/**
+ * Clean, Minimal, 60fps Floating Window Layer:
+ * - Slim minimal top handle strip (NO bulky header bar, NO top/left/right resize edges)
+ * - Centered Three-Dots Pill (`•••`): Tap for complete Window Menu · Hold & Drag to move at 60fps
+ *   with Extreme-Edge Minimize gesture into the sidebar rail
+ * - 100% unobstructed inner content & native scrollbars (zero edge-handle collision)
+ * - Bottom-left (`sw`) & Bottom-right (`se`) ONLY resize grips at 60fps with real pointer capture
+ */
 export function CanvasFloatingWindowLayer({
   bounds,
   renderTabContent,
 }: CanvasFloatingWindowLayerProps) {
   const {
     canvasWorkspace,
-    moveTabBetweenSplitAndFloat,
-    hideCanvasTabToIdle,
-    recoverOffscreenWindows,
     updateFloatingWindow,
     bringFloatingWindowFront,
     sendFloatingWindowBack,
@@ -349,43 +371,48 @@ export function CanvasFloatingWindowLayer({
     toggleCanvasTabLock,
     toggleFloatingCompact,
     setFloatingGroup,
+    moveTabBetweenSplitAndFloat,
     setEdgeDockSide,
+    hideCanvasTabToIdle,
+    closeCanvasTab,
+    recoverOffscreenWindows,
   } = useStudy();
 
-  const lockedTabSet = useMemo(
-    () => new Set(canvasWorkspace.lockedTabIds || []),
-    [canvasWorkspace.lockedTabIds]
-  );
-
   const layerRef = useRef<HTMLDivElement | null>(null);
-  const splitDockZoneRef = useRef<HTMLDivElement | null>(null);
-  const [snapHint, setSnapHint] = useState<'left' | 'right' | 'top' | 'bottom' | null>(null);
-  const [draggingSplitEligible, setDraggingSplitEligible] = useState(false);
-  const [armedSplitDrop, setArmedSplitDrop] = useState<FloatingSplitDropTarget>(null);
-  const [hoveredCandidateDrop, setHoveredCandidateDrop] = useState<FloatingSplitDropTarget>(null);
-  const [armedEdgeDock, setArmedEdgeDock] = useState<FloatingEdgeDockSide>(null);
-  const [snapGuides, setSnapGuides] = useState<Array<{ axis: 'x' | 'y'; pos: number }>>([]);
+  const windowElRefs = useRef<Record<string, HTMLElement | null>>({});
+  const menuAnchorRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+  const activeCleanupRef = useRef<(() => void) | null>(null);
+  const holdArmTimerRef = useRef<number | null>(null);
+  const suppressClickRef = useRef(false);
+  const suppressClickTimerRef = useRef<number | null>(null);
+
   const [isInteracting, setIsInteracting] = useState(false);
-  const [armedMoveTabId, setArmedMoveTabId] = useState<string | null>(null);
-  const [floatingOutlineMap, setFloatingOutlineMap] = useState<Record<string, boolean>>({});
+  const [interactionCursor, setInteractionCursor] = useState<string | null>(null);
+  const [armedDragTabId, setArmedDragTabId] = useState<string | null>(null);
+  const [draggingTabId, setDraggingTabId] = useState<string | null>(null);
+  const [edgeDockVisual, setEdgeDockVisual] = useState<{
+    tabId: string;
+    side: 'left' | 'right';
+  } | null>(null);
+  const [resizeHud, setResizeHud] = useState<{
+    tabId: string;
+    w: number;
+    h: number;
+    corner: BottomCornerResizeHandle;
+  } | null>(null);
   const [menuState, setMenuState] = useState<{
     tabId: string;
     anchor?: HTMLElement | null;
-    position?: { x: number; y: number } | null;
+    position?: { x: number; y: number };
   } | null>(null);
-
-  const menuAnchorRefs = useRef<Record<string, HTMLButtonElement | null>>({});
-  const activePointerCleanupRef = useRef<(() => void) | null>(null);
-  const holdMoveTimerRef = useRef<number | null>(null);
-  const suppressMenuClickRef = useRef(false);
 
   useEffect(() => {
     return () => {
-      activePointerCleanupRef.current?.();
-      activePointerCleanupRef.current = null;
-      if (holdMoveTimerRef.current !== null) {
-        window.clearTimeout(holdMoveTimerRef.current);
-      }
+      activeCleanupRef.current?.();
+      activeCleanupRef.current = null;
+      if (holdArmTimerRef.current !== null) window.clearTimeout(holdArmTimerRef.current);
+      if (suppressClickTimerRef.current !== null) window.clearTimeout(suppressClickTimerRef.current);
+      setNativeWebViewOverlayLock('floating-window-transform', false);
     };
   }, []);
 
@@ -395,407 +422,491 @@ export function CanvasFloatingWindowLayer({
   );
 
   const windows = canvasWorkspace.floatingWindows || [];
-  const tabMap = useMemo(
-    () => new Map(canvasWorkspace.tabs.map((t) => [t.id, t])),
-    [canvasWorkspace.tabs]
+  const lockedTabSet = useMemo(
+    () => new Set(canvasWorkspace.lockedTabIds || []),
+    [canvasWorkspace.lockedTabIds]
   );
 
-  // Synchronize live drag/resize transforms so Android native WebViews hide smoothly and Web iframes lock at 60fps
+  // Sync native Android WebView overlay lock during active drag/resize
   useEffect(() => {
-    window.dispatchEvent(new CustomEvent('canvas:window-transform', { detail: isInteracting }));
     setNativeWebViewOverlayLock('floating-window-transform', isInteracting);
-    if (!isInteracting) {
-      const raf = window.requestAnimationFrame(() => {
-        notifyVideoSlotsLayoutMoved();
-        notifyWebDriveSlotsLayoutMoved();
-      });
-      return () => window.cancelAnimationFrame(raf);
-    }
-    return undefined;
   }, [isInteracting]);
 
-  useEffect(() => {
-    return () => {
-      window.dispatchEvent(new CustomEvent('canvas:window-transform', { detail: false }));
-      setNativeWebViewOverlayLock('floating-window-transform', false);
-    };
-  }, []);
-
-  // Re-sync native WebView occlusion cutouts whenever floating windows appear, disappear, reorder, or change size
+  // Keep persistent Drive/Browser/YouTube portals synchronized on layout/visibility changes
   const floatingLayoutSig = useMemo(
     () =>
       windows
-        .map((w) => `${w.tabId}:${w.minimized ? 1 : 0}:${w.maximized ? 1 : 0}:${w.zIndex}:${Math.round(w.x)},${Math.round(w.y)},${Math.round(w.w)},${Math.round(w.h)}`)
+        .map(
+          (w) =>
+            `${w.tabId}:${w.minimized ? 1 : 0}:${w.maximized ? 1 : 0}:${w.pinnedOnTop ? 1 : 0}:${w.zIndex}:${Math.round(w.x)},${Math.round(w.y)},${Math.round(w.w)},${Math.round(w.h)}`
+        )
         .join('|'),
     [windows]
   );
 
   useEffect(() => {
-    const raf = window.requestAnimationFrame(() => {
+    const id = window.requestAnimationFrame(() => {
       notifyVideoSlotsLayoutMoved();
       notifyWebDriveSlotsLayoutMoved();
     });
-    return () => window.cancelAnimationFrame(raf);
+    return () => window.cancelAnimationFrame(id);
   }, [floatingLayoutSig]);
 
-  if (windows.length === 0) return null;
+  const tabMap = useMemo(
+    () => new Map(canvasWorkspace.tabs.map((t) => [t.id, t])),
+    [canvasWorkspace.tabs]
+  );
 
-  const visibleWindows = windows
-    .filter((fw) => !fw.minimized && tabMap.has(fw.tabId))
-    .slice()
-    .sort((a, b) => a.zIndex - b.zIndex);
-  const { windowZMap, slotZMap } = computeFloatingLayerZOrder(visibleWindows);
+  const visibleWindows = useMemo(
+    () => windows.filter((w) => !w.minimized && tabMap.has(w.tabId)),
+    [windows, tabMap]
+  );
 
-  const detectCandidateSplitTarget = (
-    clientX: number,
-    clientY: number
-  ): { zone: FloatingSplitDropTarget; viaExplicitDockChip: boolean } => {
-    const dockEl = splitDockZoneRef.current;
-    if (dockEl) {
-      const chips = dockEl.querySelectorAll<HTMLElement>('[data-float-split-target]');
-      for (const chip of Array.from(chips)) {
-        const cr = chip.getBoundingClientRect();
-        if (
-          clientX >= cr.left &&
-          clientX <= cr.right &&
-          clientY >= cr.top &&
-          clientY <= cr.bottom
-        ) {
-          const t = chip.getAttribute('data-float-split-target') as FloatingSplitDropTarget;
-          return { zone: t, viaExplicitDockChip: true };
-        }
+  const { windowZMap, slotZMap } = useMemo(
+    () => computeIsolatedFloatingZOrder(visibleWindows),
+    [visibleWindows]
+  );
+
+  const topVisibleTabId = useMemo(() => {
+    let bestId: string | null = null;
+    let bestZ = -Infinity;
+    for (const fw of visibleWindows) {
+      const wz = windowZMap[fw.tabId] ?? 0;
+      if (wz >= bestZ) {
+        bestZ = wz;
+        bestId = fw.tabId;
+      }
+    }
+    return bestId;
+  }, [visibleWindows, windowZMap]);
+
+  const syncPortalSlots = useCallback(() => {
+    notifyVideoSlotsLayoutMoved();
+    notifyWebDriveSlotsLayoutMoved();
+  }, []);
+
+  const applySnapPreset = useCallback(
+    (fw: CanvasFloatingWindow, preset: FloatingPresetName) => {
+      const tab = tabMap.get(fw.tabId);
+      const mins = tab ? MIN_CONTENT_DIMENSIONS[tab.kind] : { minW: 280, minH: 200 };
+      const rect = computeFloatingPresetRect(preset, bounds, mins.minW, mins.minH);
+      updateFloatingWindow(fw.tabId, {
+        ...rect,
+        maximized: false,
+        autoFloatedVideo: false,
+      });
+      window.requestAnimationFrame(syncPortalSlots);
+    },
+    [bounds, syncPortalSlots, tabMap, updateFloatingWindow]
+  );
+
+  const tileVisibleFloatingWindows = useCallback(() => {
+    if (visibleWindows.length === 0) return;
+    const rects = computeTiledFloatingRects(
+      visibleWindows.map((fw) => fw.tabId),
+      bounds,
+      (tabId) => {
+        const tab = tabMap.get(tabId);
+        return tab ? MIN_CONTENT_DIMENSIONS[tab.kind] : { minW: 280, minH: 200 };
+      }
+    );
+    visibleWindows.forEach((fw) => {
+      const rect = rects[fw.tabId];
+      if (!rect) return;
+      updateFloatingWindow(fw.tabId, {
+        ...rect,
+        maximized: false,
+        autoFloatedVideo: false,
+      });
+    });
+    window.requestAnimationFrame(syncPortalSlots);
+  }, [bounds, syncPortalSlots, tabMap, updateFloatingWindow, visibleWindows]);
+
+  const fireEdgeHapticFeedback = useCallback((kind: 'enter' | 'exit' | 'commit') => {
+    void triggerNativeHaptic(kind === 'enter' ? 'medium' : 'light');
+    try {
+      if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+        if (kind === 'enter') navigator.vibrate(18);
+        else if (kind === 'commit') navigator.vibrate(10);
+      }
+    } catch {
+      // Ignore on browsers/contexts blocking navigator.vibrate without touch gesture
+    }
+  }, []);
+
+  /**
+   * Unified 60fps Drag Controller:
+   * - Attached to centered Three-Dots Pill (`•••`) AND top handle strip fallback.
+   * - Tap / stationary click on `•••` (< 6px travel): native onClick opens Window Menu.
+   * - Moving (>= 6px) starts smooth 60fps GPU-transformed drag with real setPointerCapture
+   *   and immediate Extreme-Edge Minimize detection + visible/physical haptic communication.
+   * - Commits ONCE on pointer release (`minimized` into side rail if docked at extreme edge).
+   */
+  const startFloatingDragPointerDown = (
+    fw: CanvasFloatingWindow,
+    e: React.PointerEvent<HTMLElement>,
+    suppressMenuTap: boolean
+  ) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    if (e.pointerType === 'mouse') {
+      e.preventDefault();
+    }
+    e.stopPropagation();
+
+    if (suppressMenuTap) {
+      suppressClickRef.current = false;
+      if (suppressClickTimerRef.current !== null) {
+        window.clearTimeout(suppressClickTimerRef.current);
+        suppressClickTimerRef.current = null;
+      }
+      if (holdArmTimerRef.current !== null) {
+        window.clearTimeout(holdArmTimerRef.current);
+        holdArmTimerRef.current = null;
       }
     }
 
-    const r = layerRef.current?.getBoundingClientRect();
-    if (!r) return { zone: null, viaExplicitDockChip: false };
-    // Left and right edges are cleanly dedicated to Edge-Rail Docking (no collision with Split Left/Right chips)
-    if (r.bottom - clientY <= 28) return { zone: 'slot-2', viaExplicitDockChip: false };
-    return { zone: null, viaExplicitDockChip: false };
-  };
+    if (fw.tabId !== topVisibleTabId) {
+      bringFloatingWindowFront(fw.tabId);
+    }
 
-  const startThreeDotsGesture = (
-    fw: CanvasFloatingWindow,
-    e: React.PointerEvent<HTMLButtonElement>
-  ) => {
-    if (e.button !== 0 && e.pointerType === 'mouse') return;
-    e.stopPropagation();
-    suppressMenuClickRef.current = false;
-    bringFloatingWindowFront(fw.tabId);
-
+    const handleEl = e.currentTarget;
+    const sectionEl = windowElRefs.current[fw.tabId];
+    const pointerId = e.pointerId;
     const startX = e.clientX;
     const startY = e.clientY;
+    const tab = tabMap.get(fw.tabId);
+    const mins = tab ? MIN_CONTENT_DIMENSIONS[tab.kind] : { minW: 280, minH: 200 };
+    const startRect = clampFloatingWindowRect(fw, bounds, mins.minW, mins.minH);
+    const moveSlopPx = e.pointerType === 'touch' ? 8 : 6;
+
+    let dragging = false;
+    let ended = false;
+    let rafId: number | null = null;
     let lastClientX = startX;
-    let lastClientY = startY;
-    const origX = fw.x;
-    const origY = fw.y;
-    const lockedW = Math.round(fw.w);
-    const lockedH = Math.round(fw.h);
-    let latestRawLeft = origX;
-    let latestRawRight = origX + lockedW;
-    let latestRect = { x: origX, y: origY, w: lockedW, h: lockedH };
-    let moveRafId: number | null = null;
-    let pendingSnapHint: 'left' | 'right' | 'top' | 'bottom' | null = null;
-    let pendingArmedSplit: FloatingSplitDropTarget = null;
-    let pendingCandidateSplit: FloatingSplitDropTarget = null;
-    let pendingEdgeDock: FloatingEdgeDockSide = null;
-    let pendingEligible = false;
-    let pendingSnapGuides: Array<{ axis: 'x' | 'y'; pos: number }> = [];
-    let holdArmed = false;
-    let movedDuringGesture = false;
-    let edgeHoldZone: FloatingSplitDropTarget = null;
-    let edgeHoldEnteredAt = 0;
+    let latestVisualX = startRect.x;
+    let latestVisualY = startRect.y;
+    let latestCommitted: FloatingRect = startRect;
+    let latestEdgeSide: ExtremeEdgeSide = null;
+    let prevEdgeSide: ExtremeEdgeSide = null;
 
-    // Brief press-and-hold on the centered three-dots handle arms Move Mode with visual confirmation
-    if (holdMoveTimerRef.current !== null) window.clearTimeout(holdMoveTimerRef.current);
-    holdMoveTimerRef.current = window.setTimeout(() => {
-      holdMoveTimerRef.current = null;
-      holdArmed = true;
-      suppressMenuClickRef.current = true;
-      setMenuState(null);
-      setArmedMoveTabId(fw.tabId);
-      setIsInteracting(true);
-    }, 180);
+    // Tactile armed feedback if user pauses briefly on the three dots before dragging
+    if (suppressMenuTap && !fw.maximized) {
+      holdArmTimerRef.current = window.setTimeout(() => {
+        holdArmTimerRef.current = null;
+        if (!ended) {
+          setArmedDragTabId(fw.tabId);
+        }
+      }, 150);
+    }
 
-    const flushDragFrame = () => {
-      moveRafId = null;
-      setSnapHint(pendingEdgeDock ? null : pendingSnapHint);
-      setDraggingSplitEligible(pendingEligible);
-      setHoveredCandidateDrop(pendingEdgeDock ? null : pendingCandidateSplit);
-      setArmedSplitDrop(pendingEdgeDock ? null : pendingArmedSplit);
-      setArmedEdgeDock(pendingEdgeDock);
-      setSnapGuides(pendingEdgeDock ? [] : pendingSnapGuides);
-      if (!fw.maximized) {
-        updateFloatingWindow(fw.tabId, {
-          x: latestRect.x,
-          y: latestRect.y,
-          w: lockedW,
-          h: lockedH,
-          autoFloatedVideo: false,
-        });
+    const applyLiveFrame = () => {
+      rafId = null;
+      if (!sectionEl || ended) return;
+      const offsetX = latestVisualX - startRect.x;
+      const offsetY = latestVisualY - startRect.y;
+      if (latestEdgeSide) {
+        const magneticPullPx = latestEdgeSide === 'left' ? -12 : 12;
+        sectionEl.style.transform = `translate3d(${offsetX + magneticPullPx}px, ${offsetY}px, 0) scale(0.92)`;
+      } else {
+        sectionEl.style.transform = `translate3d(${offsetX}px, ${offsetY}px, 0)`;
       }
-      window.requestAnimationFrame(() => {
-        notifyVideoSlotsLayoutMoved();
-        notifyWebDriveSlotsLayoutMoved();
+      setEdgeDockVisual((prev) => {
+        if (!latestEdgeSide) return prev === null ? prev : null;
+        if (prev && prev.tabId === fw.tabId && prev.side === latestEdgeSide) return prev;
+        return { tabId: fw.tabId, side: latestEdgeSide };
       });
+      syncPortalSlots();
     };
 
-    activePointerCleanupRef.current?.();
-    activePointerCleanupRef.current = attachSafePointerSession({
-      element: e.currentTarget,
-      pointerId: e.pointerId,
-      onMove: (ev) => {
-        lastClientX = ev.clientX;
-        lastClientY = ev.clientY;
-        const dx = ev.clientX - startX;
-        const dy = ev.clientY - startY;
-        const dist = Math.hypot(dx, dy);
+    const cleanup = (commit: boolean) => {
+      if (ended) return;
+      ended = true;
+      if (holdArmTimerRef.current !== null) {
+        window.clearTimeout(holdArmTimerRef.current);
+        holdArmTimerRef.current = null;
+      }
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+        rafId = null;
+      }
 
-        // Moving > 8px (or dragging after hold-arm) immediately engages Move Mode with locked size
-        if (!movedDuringGesture && (dist > 8 || (holdArmed && dist > 3))) {
-          if (holdMoveTimerRef.current !== null) {
-            window.clearTimeout(holdMoveTimerRef.current);
-            holdMoveTimerRef.current = null;
-          }
-          holdArmed = true;
-          movedDuringGesture = true;
-          suppressMenuClickRef.current = true;
-          setMenuState(null);
-          setArmedMoveTabId(fw.tabId);
-          setIsInteracting(true);
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerup', onPointerUp);
+      window.removeEventListener('pointercancel', onPointerCancel);
+      window.removeEventListener('blur', onWindowBlur);
+      try {
+        if (handleEl.hasPointerCapture(pointerId)) {
+          handleEl.releasePointerCapture(pointerId);
         }
-        if (!movedDuringGesture || fw.maximized) return;
+      } catch {
+        // Ignore already released capture
+      }
 
-        pendingEligible = dist >= 48;
-        latestRawLeft = origX + dx;
-        latestRawRight = latestRawLeft + lockedW;
+      activeCleanupRef.current = null;
+      setArmedDragTabId(null);
+      setDraggingTabId(null);
+      setEdgeDockVisual(null);
+      setInteractionCursor(null);
+      setIsInteracting(false);
 
-        const cand = detectCandidateSplitTarget(ev.clientX, ev.clientY);
-        const layerRect = layerRef.current?.getBoundingClientRect();
-        pendingEdgeDock = resolveFloatingEdgeDockSide({
-          dragDistancePx: dist,
-          clientX: ev.clientX,
-          layerLeft: layerRect ? layerRect.left : 0,
-          layerRight: layerRect ? layerRect.right : bounds.width,
-          rawWindowLeft: latestRawLeft,
-          rawWindowRight: latestRawRight,
-          boundsWidth: bounds.width,
-          overExplicitSplitChip: cand.viaExplicitDockChip,
-        });
+      if (sectionEl) {
+        sectionEl.style.transform = '';
+        sectionEl.style.willChange = '';
+      }
 
-        if (cand.zone !== edgeHoldZone) {
-          edgeHoldZone = cand.zone;
-          edgeHoldEnteredAt = cand.zone ? performance.now() : 0;
+      if (!dragging) return;
+
+      if (suppressMenuTap) {
+        // Suppress the synthetic trailing click only because the user genuinely dragged
+        suppressClickRef.current = true;
+        suppressClickTimerRef.current = window.setTimeout(() => {
+          suppressClickRef.current = false;
+          suppressClickTimerRef.current = null;
+        }, 280);
+      }
+
+      if (!commit || fw.maximized) {
+        window.requestAnimationFrame(syncPortalSlots);
+        return;
+      }
+
+      if (latestEdgeSide) {
+        fireEdgeHapticFeedback('commit');
+        setEdgeDockSide(latestEdgeSide);
+        toggleMinimizeFloating(fw.tabId);
+        return;
+      }
+
+      updateFloatingWindow(fw.tabId, {
+        x: latestCommitted.x,
+        y: latestCommitted.y,
+        w: startRect.w,
+        h: startRect.h,
+        autoFloatedVideo: false,
+      });
+      window.requestAnimationFrame(syncPortalSlots);
+    };
+
+    const onPointerMove = (ev: PointerEvent) => {
+      if (ev.pointerId !== pointerId || ended) return;
+      lastClientX = ev.clientX;
+      const dx = ev.clientX - startX;
+      const dy = ev.clientY - startY;
+      const dist = Math.hypot(dx, dy);
+
+      if (!dragging) {
+        if (dist < moveSlopPx || fw.maximized) return;
+        dragging = true;
+        if (holdArmTimerRef.current !== null) {
+          window.clearTimeout(holdArmTimerRef.current);
+          holdArmTimerRef.current = null;
         }
-        const dwellMs = edgeHoldZone ? performance.now() - edgeHoldEnteredAt : 0;
-        pendingCandidateSplit = pendingEligible ? cand.zone : null;
-        pendingArmedSplit = pendingEdgeDock
-          ? null
-          : resolveFloatingSplitDropTarget({
-              dragDistancePx: dist,
-              dwellMs,
-              candidateZone: cand.zone,
-              viaExplicitDockChip: cand.viaExplicitDockChip,
-            });
-
-        const moved = computeFloatingMoveRectPure(
-          { x: origX, y: origY, w: lockedW, h: lockedH },
-          dx,
-          dy,
-          bounds
-        );
-        const snapCheck = snapFloatingRectWithSiblings({
-          rect: moved,
-          bounds,
-          siblings: visibleWindows,
-          movingTabId: fw.tabId,
-          threshold: 14,
-        });
-        // Strictly lock width & height so moving can NEVER alter floating window dimensions
-        latestRect = {
-          x: snapCheck.rect.x,
-          y: snapCheck.rect.y,
-          w: lockedW,
-          h: lockedH,
-        };
-        pendingSnapHint = snapCheck.snappedSide || null;
-        pendingSnapGuides = snapCheck.guides;
-        if (moveRafId === null) {
-          moveRafId = window.requestAnimationFrame(flushDragFrame);
+        if (suppressMenuTap) {
+          suppressClickRef.current = true;
         }
-      },
-      onEnd: () => {
-        if (holdMoveTimerRef.current !== null) {
-          window.clearTimeout(holdMoveTimerRef.current);
-          holdMoveTimerRef.current = null;
+        try {
+          window.getSelection()?.removeAllRanges();
+        } catch {
+          // ignore selection clear errors
         }
-        if (moveRafId !== null) window.cancelAnimationFrame(moveRafId);
-        activePointerCleanupRef.current = null;
-        setArmedMoveTabId(null);
-        setIsInteracting(false);
-        setSnapHint(null);
-        setDraggingSplitEligible(false);
-        setHoveredCandidateDrop(null);
-        setArmedSplitDrop(null);
-        setArmedEdgeDock(null);
-        setSnapGuides([]);
-
-        // Clear any trailing click-suppression after the current event tick so a
-        // hold-without-drag or cancelled touch NEVER leaves the next tap broken.
-        const releaseClickSuppressionSoon = () => {
-          window.setTimeout(() => {
-            suppressMenuClickRef.current = false;
-          }, 0);
-        };
-
-        // Quick tap on 3-dots (no hold-arm, no drag) -> open Window Menu
-        if (!movedDuringGesture) {
-          if (!holdArmed) {
-            suppressMenuClickRef.current = true;
-            const anchor = menuAnchorRefs.current[fw.tabId];
-            setMenuState((prev) =>
-              prev?.tabId === fw.tabId ? null : { tabId: fw.tabId, anchor }
-            );
-          }
-          releaseClickSuppressionSoon();
-          return;
+        setMenuState(null);
+        setArmedDragTabId(fw.tabId);
+        setDraggingTabId(fw.tabId);
+        setInteractionCursor('grabbing');
+        setIsInteracting(true);
+        if (sectionEl) {
+          sectionEl.style.willChange = 'transform';
         }
-        releaseClickSuppressionSoon();
-        if (fw.maximized) return;
-
-        const finalDist = Math.hypot(lastClientX - startX, lastClientY - startY);
-        const finalCand = detectCandidateSplitTarget(lastClientX, lastClientY);
-        const layerRect = layerRef.current?.getBoundingClientRect();
-
-        const finalEdgeDock = resolveFloatingEdgeDockSide({
-          dragDistancePx: finalDist,
-          clientX: lastClientX,
-          layerLeft: layerRect ? layerRect.left : 0,
-          layerRight: layerRect ? layerRect.right : bounds.width,
-          rawWindowLeft: latestRawLeft,
-          rawWindowRight: latestRawRight,
-          boundsWidth: bounds.width,
-          overExplicitSplitChip: finalCand.viaExplicitDockChip,
-        });
-        if (finalEdgeDock) {
-          setEdgeDockSide(finalEdgeDock);
-          toggleMinimizeFloating(fw.tabId);
-          return;
+        try {
+          handleEl.setPointerCapture(pointerId);
+        } catch {
+          // Fallback to window listeners if synthetic pointer
         }
+      }
 
-        const finalDwell =
-          finalCand.zone === edgeHoldZone && edgeHoldEnteredAt > 0
-            ? performance.now() - edgeHoldEnteredAt
-            : 0;
-        const committedSplit = resolveFloatingSplitDropTarget({
-          dragDistancePx: finalDist,
-          dwellMs: finalDwell,
-          candidateZone: finalCand.zone,
-          viaExplicitDockChip: finalCand.viaExplicitDockChip,
-        });
+      const moved = computeFloatingDragRect(startRect, dx, dy, bounds, true);
+      latestVisualX = moved.visualX;
+      latestVisualY = moved.visualY;
+      latestCommitted = moved.committedRect;
 
-        if (committedSplit === 'slot-0') {
-          moveTabBetweenSplitAndFloat(fw.tabId, 'split', 0);
-          return;
-        }
-        if (committedSplit === 'slot-1') {
-          moveTabBetweenSplitAndFloat(
-            fw.tabId,
-            'split',
-            derived.splitTabIds.length >= 1 ? 1 : 0
-          );
-          return;
-        }
-        if (committedSplit === 'slot-2') {
-          moveTabBetweenSplitAndFloat(
-            fw.tabId,
-            'split',
-            derived.splitTabIds.length >= 2 ? 2 : 1
-          );
-          return;
-        }
+      const stageRect = layerRef.current?.getBoundingClientRect();
+      const liveStageWidth = stageRect && stageRect.width > 0 ? stageRect.width : bounds.width;
+      latestEdgeSide = detectExtremeEdgeMinimize({
+        dragDistancePx: dist,
+        dx,
+        pointerClientX: lastClientX,
+        stageLeft: stageRect ? stageRect.left : 0,
+        stageRight: stageRect ? stageRect.right : liveStageWidth,
+        rawWindowLeft: startRect.x + dx,
+        rawWindowRight: startRect.x + dx + startRect.w,
+        windowWidth: startRect.w,
+        stageWidth: liveStageWidth,
+      });
 
-        const snapped = snapFloatingRectWithSiblings({
-          rect: latestRect,
-          bounds,
-          siblings: visibleWindows,
-          movingTabId: fw.tabId,
-          threshold: 16,
-        });
-        updateFloatingWindow(fw.tabId, {
-          x: snapped.rect.x,
-          y: snapped.rect.y,
-          w: lockedW,
-          h: lockedH,
-          autoFloatedVideo: false,
-        });
-        window.requestAnimationFrame(() => {
-          notifyVideoSlotsLayoutMoved();
-          notifyWebDriveSlotsLayoutMoved();
-        });
-      },
-    });
+      if (latestEdgeSide !== prevEdgeSide) {
+        if (latestEdgeSide !== null) {
+          fireEdgeHapticFeedback('enter');
+          setEdgeDockVisual({ tabId: fw.tabId, side: latestEdgeSide });
+        } else if (prevEdgeSide !== null) {
+          fireEdgeHapticFeedback('exit');
+          setEdgeDockVisual(null);
+        }
+        prevEdgeSide = latestEdgeSide;
+      }
+
+      if (rafId === null) {
+        rafId = window.requestAnimationFrame(applyLiveFrame);
+      }
+    };
+
+    const onPointerUp = (ev: PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
+      cleanup(true);
+    };
+    const onPointerCancel = (ev: PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
+      cleanup(false);
+    };
+    const onWindowBlur = () => cleanup(true);
+
+    activeCleanupRef.current?.();
+    activeCleanupRef.current = () => cleanup(false);
+
+    window.addEventListener('pointermove', onPointerMove);
+    window.addEventListener('pointerup', onPointerUp);
+    window.addEventListener('pointercancel', onPointerCancel);
+    window.addEventListener('blur', onWindowBlur);
   };
 
-  const startResize = (
+  /**
+   * Bottom-Two-Corner ('sw' | 'se') 60fps Resize Controller:
+   * - Real setPointerCapture + transparent drag shield over iframes.
+   * - Updates DOM left/width/height directly in rAF + syncs persistent portals frame-locked.
+   * - Commits final rect ONCE to StudyContext on release (zero 60fps global state thrashing!).
+   */
+  const handleCornerResizePointerDown = (
     fw: CanvasFloatingWindow,
-    edge: ResizeEdge,
+    corner: BottomCornerResizeHandle,
     e: React.PointerEvent<HTMLDivElement>
   ) => {
     if (fw.maximized) return;
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
     e.preventDefault();
     e.stopPropagation();
-    bringFloatingWindowFront(fw.tabId);
-    setIsInteracting(true);
 
-    const tab = tabMap.get(fw.tabId);
-    const mins = tab ? MIN_CONTENT_DIMENSIONS[tab.kind] : { minW: 260, minH: 180 };
+    setMenuState(null);
+    if (fw.tabId !== topVisibleTabId) {
+      bringFloatingWindowFront(fw.tabId);
+    }
+
+    const handleEl = e.currentTarget;
+    const sectionEl = windowElRefs.current[fw.tabId];
+    const pointerId = e.pointerId;
     const startX = e.clientX;
     const startY = e.clientY;
-    const orig = { x: fw.x, y: fw.y, w: fw.w, h: fw.h };
-    let pendingRect = { ...orig };
-    let resizeRafId: number | null = null;
+    const tab = tabMap.get(fw.tabId);
+    const mins = tab ? MIN_CONTENT_DIMENSIONS[tab.kind] : { minW: 280, minH: 200 };
+    const startRect = clampFloatingWindowRect(fw, bounds, mins.minW, mins.minH);
 
-    const flushResizeFrame = () => {
-      resizeRafId = null;
-      updateFloatingWindow(fw.tabId, { ...pendingRect, autoFloatedVideo: false });
-      window.requestAnimationFrame(() => {
-        notifyVideoSlotsLayoutMoved();
-        notifyWebDriveSlotsLayoutMoved();
-      });
+    let ended = false;
+    let rafId: number | null = null;
+    let latestRect: FloatingRect = startRect;
+
+    setInteractionCursor(corner === 'se' ? 'nwse-resize' : 'nesw-resize');
+    setIsInteracting(true);
+    setResizeHud({ tabId: fw.tabId, w: startRect.w, h: startRect.h, corner });
+
+    try {
+      handleEl.setPointerCapture(pointerId);
+    } catch {
+      // Fallback to window listeners if synthetic pointer
+    }
+
+    const applyLiveResizeFrame = () => {
+      rafId = null;
+      if (!sectionEl || ended) return;
+      sectionEl.style.left = `${latestRect.x}px`;
+      sectionEl.style.top = `${latestRect.y}px`;
+      sectionEl.style.width = `${latestRect.w}px`;
+      sectionEl.style.height = `${latestRect.h}px`;
+      setResizeHud({ tabId: fw.tabId, w: latestRect.w, h: latestRect.h, corner });
+      syncPortalSlots();
     };
 
-    activePointerCleanupRef.current?.();
-    activePointerCleanupRef.current = attachSafePointerSession({
-      element: e.currentTarget,
-      pointerId: e.pointerId,
-      onMove: (ev) => {
-        const dx = ev.clientX - startX;
-        const dy = ev.clientY - startY;
-        pendingRect = computeFloatingBottomResizeRectPure(
-          orig,
-          edge,
-          dx,
-          dy,
-          bounds,
-          mins.minW,
-          mins.minH
-        );
-        if (resizeRafId === null) {
-          resizeRafId = window.requestAnimationFrame(flushResizeFrame);
+    const cleanup = (commit: boolean) => {
+      if (ended) return;
+      ended = true;
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerup', onPointerUp);
+      window.removeEventListener('pointercancel', onPointerCancel);
+      window.removeEventListener('blur', onWindowBlur);
+      try {
+        if (handleEl.hasPointerCapture(pointerId)) {
+          handleEl.releasePointerCapture(pointerId);
         }
-      },
-      onEnd: () => {
-        if (resizeRafId !== null) window.cancelAnimationFrame(resizeRafId);
-        activePointerCleanupRef.current = null;
-        setIsInteracting(false);
-        updateFloatingWindow(fw.tabId, { ...pendingRect, autoFloatedVideo: false });
-        window.requestAnimationFrame(() => {
-          notifyVideoSlotsLayoutMoved();
-          notifyWebDriveSlotsLayoutMoved();
+      } catch {
+        // Ignore already released capture
+      }
+
+      activeCleanupRef.current = null;
+      setResizeHud(null);
+      setInteractionCursor(null);
+      setIsInteracting(false);
+
+      if (commit) {
+        updateFloatingWindow(fw.tabId, {
+          ...latestRect,
+          autoFloatedVideo: false,
         });
-      },
-    });
+      } else if (sectionEl) {
+        sectionEl.style.left = `${startRect.x}px`;
+        sectionEl.style.top = `${startRect.y}px`;
+        sectionEl.style.width = `${startRect.w}px`;
+        sectionEl.style.height = `${startRect.h}px`;
+      }
+      window.requestAnimationFrame(syncPortalSlots);
+    };
+
+    const onPointerMove = (ev: PointerEvent) => {
+      if (ev.pointerId !== pointerId || ended) return;
+      const dx = ev.clientX - startX;
+      const dy = ev.clientY - startY;
+      latestRect = computeBottomCornerResizeRect(
+        startRect,
+        corner,
+        dx,
+        dy,
+        bounds,
+        mins.minW,
+        mins.minH
+      );
+      if (rafId === null) {
+        rafId = window.requestAnimationFrame(applyLiveResizeFrame);
+      }
+    };
+
+    const onPointerUp = (ev: PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
+      cleanup(true);
+    };
+    const onPointerCancel = (ev: PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
+      cleanup(false);
+    };
+    const onWindowBlur = () => cleanup(true);
+
+    activeCleanupRef.current?.();
+    activeCleanupRef.current = () => cleanup(false);
+
+    window.addEventListener('pointermove', onPointerMove);
+    window.addEventListener('pointerup', onPointerUp);
+    window.addEventListener('pointercancel', onPointerCancel);
+    window.addEventListener('blur', onWindowBlur);
   };
 
   const activeMenuFw = menuState ? windows.find((w) => w.tabId === menuState.tabId) || null : null;
@@ -856,23 +967,72 @@ export function CanvasFloatingWindowLayer({
             onSelect: () => moveTabBetweenSplitAndFloat(activeMenuFw.tabId, 'dock'),
           },
           { id: 'sep-win-0', type: 'separator' },
-          ...(tabMap.get(activeMenuFw.tabId)?.kind === 'note'
-            ? [
-                {
-                  id: 'toggle-note-outline',
-                  label: floatingOutlineMap[activeMenuFw.tabId]
-                    ? 'Hide Document Outline'
-                    : 'Show Document Outline',
-                  icon: <ListTree className="w-3.5 h-3.5 text-indigo-500" />,
-                  checked: Boolean(floatingOutlineMap[activeMenuFw.tabId]),
-                  onSelect: () =>
-                    setFloatingOutlineMap((prev) => ({
-                      ...prev,
-                      [activeMenuFw.tabId]: !prev[activeMenuFw.tabId],
-                    })),
-                } as CanvasContextMenuItem,
-              ]
-            : []),
+          {
+            id: 'snap-size-presets',
+            label: 'Snap & Size Presets',
+            icon: <LayoutGrid className="w-3.5 h-3.5 text-sky-500" />,
+            children: [
+              {
+                id: 'preset-left-half',
+                label: 'Snap Left Half',
+                icon: <PanelLeft className="w-3.5 h-3.5 text-indigo-500" />,
+                onSelect: () => applySnapPreset(activeMenuFw, 'left-half'),
+              },
+              {
+                id: 'preset-right-half',
+                label: 'Snap Right Half',
+                icon: <PanelRight className="w-3.5 h-3.5 text-indigo-500" />,
+                onSelect: () => applySnapPreset(activeMenuFw, 'right-half'),
+              },
+              {
+                id: 'preset-top-half',
+                label: 'Snap Top Half',
+                onSelect: () => applySnapPreset(activeMenuFw, 'top-half'),
+              },
+              {
+                id: 'preset-bottom-half',
+                label: 'Snap Bottom Half',
+                onSelect: () => applySnapPreset(activeMenuFw, 'bottom-half'),
+              },
+              { id: 'preset-sep', type: 'separator' },
+              {
+                id: 'preset-center',
+                label: 'Center Focus (68%)',
+                onSelect: () => applySnapPreset(activeMenuFw, 'center'),
+              },
+              {
+                id: 'preset-compact',
+                label: 'Compact (380×290)',
+                onSelect: () => applySnapPreset(activeMenuFw, 'compact'),
+              },
+              {
+                id: 'preset-standard',
+                label: 'Standard Size',
+                onSelect: () => applySnapPreset(activeMenuFw, 'standard'),
+              },
+              {
+                id: 'preset-wide',
+                label: 'Wide Reading Size',
+                onSelect: () => applySnapPreset(activeMenuFw, 'wide'),
+              },
+              {
+                id: 'preset-tall',
+                label: 'Tall Column Size',
+                onSelect: () => applySnapPreset(activeMenuFw, 'tall'),
+              },
+              ...(visibleWindows.length >= 2
+                ? [
+                    { id: 'preset-sep-2', type: 'separator' } as CanvasContextMenuItem,
+                    {
+                      id: 'preset-tile-all',
+                      label: `Tile All Floating (${visibleWindows.length})`,
+                      icon: <LayoutGrid className="w-3.5 h-3.5 text-emerald-500" />,
+                      onSelect: () => tileVisibleFloatingWindows(),
+                    } as CanvasContextMenuItem,
+                  ]
+                : []),
+            ],
+          },
           {
             id: 'maximize',
             label: activeMenuFw.maximized ? 'Restore Floating Size' : 'Maximize Floating Window',
@@ -904,8 +1064,8 @@ export function CanvasFloatingWindowLayer({
             onSelect: () => toggleCanvasTabLock(activeMenuFw.tabId),
           },
           {
-            id: 'compact-header',
-            label: 'Compact Titlebar',
+            id: 'compact-chrome',
+            label: 'Ultra-Slim Top Handle',
             icon: <SlidersHorizontal className="w-3.5 h-3.5 text-sky-500" />,
             checked: Boolean(activeMenuFw.compactMode),
             onSelect: () => toggleFloatingCompact(activeMenuFw.tabId),
@@ -945,8 +1105,16 @@ export function CanvasFloatingWindowLayer({
           {
             id: 'hide-idle-float',
             label: 'Close from Screen (Keep Idle Tab)',
-            icon: <X className="w-3.5 h-3.5 text-rose-500" />,
+            icon: <X className="w-3.5 h-3.5 text-amber-500" />,
             onSelect: () => hideCanvasTabToIdle(activeMenuFw.tabId),
+          },
+          {
+            id: 'close-tab-perm',
+            label: 'Close Tab Permanently',
+            confirmLabel: 'Confirm Close Tab',
+            danger: true,
+            icon: <Trash2 className="w-3.5 h-3.5" />,
+            onSelect: () => closeCanvasTab(activeMenuFw.tabId),
           },
           {
             id: 'recover-all',
@@ -997,150 +1165,100 @@ export function CanvasFloatingWindowLayer({
       data-testid="canvas-floating-layer"
       className="absolute inset-0 pointer-events-none overflow-hidden"
     >
-      {/* Intentional Drag-and-Drop Floating -> Split Top Dock Targets (Shown only after >=48px drag) */}
-      {draggingSplitEligible && (
-        <div
-          ref={splitDockZoneRef}
-          data-testid="floating-split-dock-bar"
-          className="absolute top-2 left-1/2 -translate-x-1/2 z-[90] flex items-center gap-1.5 px-2.5 py-1.5 rounded-2xl border border-[var(--theme-border-strong)] bg-[var(--theme-bg-surface)]/95 backdrop-blur-md shadow-2xl pointer-events-none"
-        >
-          <div
-            data-float-split-target="slot-0"
-            data-testid="floating-drop-chip-left"
-            className={`px-2.5 py-1 rounded-xl border text-[11px] font-bold flex items-center gap-1 transition-all ${
-              armedSplitDrop === 'slot-0'
-                ? 'border-[var(--theme-accent)] bg-[var(--theme-accent)] text-white scale-105'
-                : hoveredCandidateDrop === 'slot-0'
-                  ? 'border-[var(--theme-accent)] bg-[var(--theme-accent)]/20 text-[var(--theme-accent)]'
-                  : 'border-[var(--theme-border)] bg-[var(--theme-bg-elevated)] text-[var(--theme-text-secondary)]'
-            }`}
-          >
-            <ArrowLeft className="w-3 h-3" /> Split Left
-          </div>
-          <div
-            data-float-split-target="slot-1"
-            data-testid="floating-drop-chip-right"
-            className={`px-2.5 py-1 rounded-xl border text-[11px] font-bold flex items-center gap-1 transition-all ${
-              armedSplitDrop === 'slot-1'
-                ? 'border-[var(--theme-accent)] bg-[var(--theme-accent)] text-white scale-105'
-                : hoveredCandidateDrop === 'slot-1'
-                  ? 'border-[var(--theme-accent)] bg-[var(--theme-accent)]/20 text-[var(--theme-accent)]'
-                  : 'border-[var(--theme-border)] bg-[var(--theme-bg-elevated)] text-[var(--theme-text-secondary)]'
-            }`}
-          >
-            <ArrowRight className="w-3 h-3" /> Split Right
-          </div>
-          <div
-            data-float-split-target="slot-2"
-            data-testid="floating-drop-chip-bottom"
-            className={`px-2.5 py-1 rounded-xl border text-[11px] font-bold flex items-center gap-1 transition-all ${
-              armedSplitDrop === 'slot-2'
-                ? 'border-emerald-500 bg-emerald-600 text-white scale-105'
-                : hoveredCandidateDrop === 'slot-2'
-                  ? 'border-emerald-500 bg-emerald-500/20 text-emerald-500'
-                  : 'border-[var(--theme-border)] bg-[var(--theme-bg-elevated)] text-[var(--theme-text-secondary)]'
-            }`}
-          >
-            <ArrowDown className="w-3 h-3" /> Bottom Peek
-          </div>
-        </div>
-      )}
+      {/* Left & Right Side-Edge Minimize Rails (Always rendered ABOVE live Web/Drive/YouTube iframes) */}
+      {draggingTabId &&
+        (['left', 'right'] as const).map((side) => {
+          const isActive = edgeDockVisual?.side === side;
+          const draggedTab = tabMap.get(draggingTabId);
+          return (
+            <div
+              key={`edge-rail-target-${side}`}
+              data-testid={`floating-aero-snap-${side}`}
+              data-edge-dock-active={isActive ? 'true' : 'false'}
+              className={`absolute top-2 bottom-2 z-[190] pointer-events-none flex flex-col items-center justify-center transition-all duration-150 ${
+                side === 'left' ? 'left-1.5' : 'right-1.5'
+              } ${
+                isActive
+                  ? 'w-14 rounded-2xl border-2 border-[var(--theme-accent)] bg-[var(--theme-accent)]/16 backdrop-blur-md shadow-[0_0_28px_-4px_color-mix(in_srgb,var(--theme-accent)_60%,transparent)] animate-edge-haptic-pop gap-2.5'
+                  : 'w-2.5 rounded-full border border-[var(--theme-accent)]/35 bg-[var(--theme-accent)]/10 opacity-75'
+              }`}
+            >
+              {isActive ? (
+                <>
+                  {/* Glowing Edge Magnetic Seam */}
+                  <span
+                    aria-hidden="true"
+                    className={`animate-edge-rail-beam absolute top-3 bottom-3 w-1 rounded-full bg-[var(--theme-accent)] shadow-[0_0_14px_var(--theme-accent)] ${
+                      side === 'left' ? '-left-1' : '-right-1'
+                    }`}
+                  />
+                  <div className="relative w-10 h-10 rounded-xl border-2 border-[var(--theme-accent)] bg-[var(--theme-bg-surface)]/90 flex items-center justify-center shadow-lg">
+                    <span
+                      aria-hidden="true"
+                      className="absolute inset-0 rounded-xl border-2 border-[var(--theme-accent)] animate-ping opacity-45"
+                    />
+                    {draggedTab ? (
+                      iconForFloatingTab(draggedTab.kind)
+                    ) : (
+                      <Minimize2 className="w-4 h-4 text-[var(--theme-accent)]" />
+                    )}
+                  </div>
+                  <span className="text-[10px] font-bold text-center px-1 text-[var(--theme-accent)] leading-tight drop-shadow-xs">
+                    {side === 'left' ? 'Dock Left' : 'Dock Right'}
+                  </span>
+                </>
+              ) : (
+                <span
+                  aria-hidden="true"
+                  className="w-1 h-12 rounded-full bg-[var(--theme-accent)]/55"
+                />
+              )}
+            </div>
+          );
+        })}
 
-      {/* Stage Preview Highlight for Armed Floating -> Split Target */}
-      {armedSplitDrop && (
-        <div
-          data-testid={`floating-aero-snap-${armedSplitDrop}`}
-          aria-hidden="true"
-          className={`absolute z-[85] rounded-2xl border-2 border-[var(--theme-accent)] bg-indigo-500/20 backdrop-blur-xs flex items-center justify-center text-xs font-bold text-white shadow-2xl pointer-events-none transition-all ${
-            armedSplitDrop === 'slot-0'
-              ? 'left-2 top-2 bottom-2 w-[46%]'
-              : armedSplitDrop === 'slot-1'
-                ? 'right-2 top-2 bottom-2 w-[46%]'
-                : 'left-2 right-2 bottom-2 h-[42%]'
-          }`}
-        >
-          <span className="px-3 py-1.5 rounded-full bg-slate-950/85 border border-white/20">
-            {armedSplitDrop === 'slot-0'
-              ? derived.splitTabIds.length >= 3
-                ? 'Release to Replace Split Left (Slot 1)'
-                : 'Release to Dock Split Left'
-              : armedSplitDrop === 'slot-1'
-                ? derived.splitTabIds.length >= 3
-                  ? 'Release to Replace Split Right (Slot 2)'
-                  : 'Release to Dock Split Right'
-                : derived.splitTabIds.length >= 3
-                  ? 'Release to Replace Bottom Peek (Slot 3)'
-                  : 'Release to Dock Bottom Peek (Slot 3)'}
-          </span>
-        </div>
-      )}
-
-      {/* Armed Left / Right Edge-Rail Dock Preview */}
-      {armedEdgeDock && (
-        <div
-          data-testid={`floating-edge-dock-preview-${armedEdgeDock}`}
-          aria-hidden="true"
-          className={`absolute top-2 bottom-2 z-[88] w-16 rounded-2xl border-2 border-[var(--theme-accent)] bg-[var(--theme-accent)]/20 backdrop-blur-xs flex flex-col items-center justify-center gap-2 shadow-2xl pointer-events-none transition-all ${
-            armedEdgeDock === 'right' ? 'right-1.5' : 'left-1.5'
-          }`}
-        >
-          <span className="w-8 h-8 rounded-xl bg-[var(--theme-accent)] text-white flex items-center justify-center shadow-md">
-            {armedEdgeDock === 'right' ? (
-              <ArrowRight className="w-4 h-4" />
+      {/* Layer-Level Visible Haptic Confirmation Pill (z-[193] — ALWAYS visible above live Web/Drive/YouTube iframes) */}
+      {edgeDockVisual && (() => {
+        const dockedTab = tabMap.get(edgeDockVisual.tabId);
+        const side = edgeDockVisual.side;
+        return (
+          <div
+            data-testid="floating-edge-haptic-banner"
+            data-edge-side={side}
+            className="animate-edge-pill-pop pointer-events-none absolute top-3 left-1/2 z-[193] px-3.5 py-1.5 rounded-full bg-[var(--theme-accent)] text-white shadow-2xl text-[11.5px] font-bold flex items-center gap-2 border border-white/25 whitespace-nowrap"
+          >
+            {side === 'left' && <ArrowLeft className="w-3.5 h-3.5 shrink-0" />}
+            {dockedTab ? (
+              <span className="w-4 h-4 rounded-full bg-white/95 flex items-center justify-center shrink-0">
+                {iconForFloatingTab(dockedTab.kind)}
+              </span>
             ) : (
-              <ArrowLeft className="w-4 h-4" />
+              <Minimize2 className="w-3.5 h-3.5 shrink-0" />
             )}
-          </span>
-          <span
-            style={{ writingMode: 'vertical-rl' }}
-            className="text-[10.5px] font-bold tracking-wide text-white bg-slate-950/85 px-1.5 py-2 rounded-lg border border-white/15"
-          >
-            {armedEdgeDock === 'right' ? 'Dock Right Rail' : 'Dock Left Rail'}
-          </span>
-        </div>
-      )}
+            <span>
+              {side === 'left'
+                ? 'Release to Minimize to Left Rail'
+                : 'Release to Minimize to Right Rail'}
+            </span>
+            {side === 'right' && <ArrowRight className="w-3.5 h-3.5 shrink-0" />}
+          </div>
+        );
+      })()}
 
-      {/* Viewport Edge Alignment Hint */}
-      {snapHint && !armedSplitDrop && !armedEdgeDock && (
+      {/* Invisible Pointer Shield strictly during active 60fps drag/resize so iframes NEVER steal pointer capture */}
+      {isInteracting && (
         <div
-          aria-hidden="true"
-          className={`absolute bg-indigo-500/15 border-2 border-indigo-500/60 pointer-events-none transition-all ${
-            snapHint === 'left'
-              ? 'left-1 top-1 bottom-1 w-14 rounded-lg'
-              : snapHint === 'right'
-                ? 'right-1 top-1 bottom-1 w-14 rounded-lg'
-                : snapHint === 'top'
-                  ? 'top-1 left-1 right-1 h-10 rounded-lg'
-                  : 'bottom-1 left-1 right-1 h-10 rounded-lg'
-          }`}
+          data-testid="floating-interaction-shield"
+          style={{ cursor: interactionCursor || 'grabbing' }}
+          className="fixed inset-0 z-[195] pointer-events-auto select-none bg-transparent"
         />
       )}
 
-      {/* Sibling Magnetic Snap Alignment Guides */}
-      {snapGuides.map((g, i) =>
-        g.axis === 'x' ? (
-          <div
-            key={`gx-${i}`}
-            aria-hidden="true"
-            style={{ left: `${g.pos}px` }}
-            className="absolute top-0 bottom-0 w-px border-l border-dashed border-cyan-500/80 pointer-events-none z-[75]"
-          />
-        ) : (
-          <div
-            key={`gy-${i}`}
-            aria-hidden="true"
-            style={{ top: `${g.pos}px` }}
-            className="absolute left-0 right-0 h-px border-t border-dashed border-cyan-500/80 pointer-events-none z-[75]"
-          />
-        )
-      )}
-
-      {/* Unlimited Desktop Floating Windows */}
       {visibleWindows.map((fw) => {
         const tab = tabMap.get(fw.tabId);
         if (!tab) return null;
 
-        const mins = MIN_CONTENT_DIMENSIONS[tab.kind] || { minW: 240, minH: 180 };
+        const mins = MIN_CONTENT_DIMENSIONS[tab.kind];
         const clampedRect = fw.maximized
           ? {
               x: 8,
@@ -1148,7 +1266,7 @@ export function CanvasFloatingWindowLayer({
               w: Math.max(mins.minW, bounds.width - 16),
               h: Math.max(mins.minH, bounds.height - 16),
             }
-          : clampFloatingRect(fw, bounds, mins.minW, mins.minH);
+          : clampFloatingWindowRect(fw, bounds, mins.minW, mins.minH);
 
         const opacityVal =
           typeof fw.opacity === 'number' && Number.isFinite(fw.opacity)
@@ -1157,87 +1275,106 @@ export function CanvasFloatingWindowLayer({
 
         const windowZ = windowZMap[fw.tabId] ?? 40;
         const slotZ = slotZMap[fw.tabId] ?? windowZ + 1;
-
-        const rectStyle: React.CSSProperties = {
-          left: `${clampedRect.x}px`,
-          top: `${clampedRect.y}px`,
-          width: `${clampedRect.w}px`,
-          height: `${clampedRect.h}px`,
-          zIndex: windowZ,
-          opacity: opacityVal,
-        };
-
+        const isTopWindow = fw.tabId === topVisibleTabId;
         const isCompactYoutube = tab.kind === 'youtube' && !fw.maximized && clampedRect.w < 460;
-        const isNarrowWindow = !fw.maximized && clampedRect.w < 360;
-        const isCompactTitlebar = !fw.maximized && clampedRect.w < 430;
+        const isCompactChrome = !fw.maximized && clampedRect.w < 440;
+        const isResizingThis = resizeHud?.tabId === fw.tabId;
+        const isEdgeDockTarget = edgeDockVisual?.tabId === fw.tabId ? edgeDockVisual.side : null;
+        const effectiveOpacity = isEdgeDockTarget ? Math.min(opacityVal, 0.72) : opacityVal;
 
         return (
           <section
             key={fw.tabId}
+            ref={(el) => {
+              windowElRefs.current[fw.tabId] = el;
+            }}
             data-testid={`floating-window-${fw.tabId}`}
             data-floating-z={windowZ}
+            data-floating-active={isTopWindow ? 'true' : 'false'}
+            data-edge-dock-target={isEdgeDockTarget || undefined}
             aria-label={`Floating window: ${tab.title}`}
-            style={rectStyle}
-            onPointerDown={() => bringFloatingWindowFront(fw.tabId)}
+            style={{
+              left: `${clampedRect.x}px`,
+              top: `${clampedRect.y}px`,
+              width: `${clampedRect.w}px`,
+              height: `${clampedRect.h}px`,
+              zIndex: windowZ,
+              opacity: effectiveOpacity,
+            }}
+            onPointerDownCapture={() => {
+              if (fw.tabId !== topVisibleTabId) {
+                bringFloatingWindowFront(fw.tabId);
+              }
+            }}
             className={`absolute pointer-events-auto rounded-2xl border ${
-              fw.pinnedOnTop
-                ? 'border-amber-400/80 ring-1 ring-amber-400/35 shadow-2xl'
-                : 'border-[var(--theme-border-strong)] shadow-2xl'
-            } bg-[var(--theme-bg-surface)] flex flex-col overflow-hidden transition-shadow duration-150`}
+              isEdgeDockTarget
+                ? 'border-[var(--theme-accent)] ring-2 ring-[var(--theme-accent)] animate-edge-haptic-pop'
+                : fw.pinnedOnTop
+                  ? 'border-amber-400/80 ring-1 ring-amber-400/35 shadow-2xl'
+                  : isTopWindow
+                    ? 'border-[var(--theme-accent)]/60 ring-1 ring-[var(--theme-accent)]/20 shadow-2xl'
+                    : 'border-[var(--theme-border-strong)] shadow-xl'
+            } bg-[var(--theme-bg-surface)] flex flex-col overflow-hidden`}
           >
-            {/* Desktop Titlebar — Centered 3-dots tap-for-menu & hold-to-move handle */}
+            {/* Minimal Slim Top Handle Strip (NO bulky titlebar, NO top resize edge) */}
             <div
-              data-testid={`floating-header-${fw.tabId}`}
-              onDoubleClick={() => toggleMaximizeFloating(fw.tabId)}
+              data-testid={`floating-handle-bar-${fw.tabId}`}
+              onPointerDown={(e) => startFloatingDragPointerDown(fw, e, false)}
               onContextMenu={(e) => {
                 e.preventDefault();
                 e.stopPropagation();
                 setMenuState({ tabId: fw.tabId, position: { x: e.clientX, y: e.clientY } });
               }}
-              className={`relative px-2.5 ${
-                fw.compactMode ? 'h-7' : 'h-9'
-              } border-b border-[var(--theme-border)] bg-[var(--theme-bg-elevated)]/95 backdrop-blur-md grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-1.5 select-none shrink-0`}
+              className={`relative shrink-0 touch-none select-none border-b border-[var(--theme-border)]/70 bg-[var(--theme-bg-elevated)]/90 backdrop-blur-md grid items-center ${
+                fw.compactMode ? 'h-6' : 'h-7'
+              } ${
+                isCompactChrome
+                  ? 'px-1.5 grid-cols-[minmax(0,1fr)_auto_auto] gap-1'
+                  : 'px-2 grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] gap-1.5'
+              }`}
             >
-              <div className="flex items-center gap-1.5 min-w-0">
+              {/* Minimal Left Identity Indicator (non-blocking) */}
+              <div className="flex items-center gap-1 min-w-0 pointer-events-none">
                 {iconForFloatingTab(tab.kind)}
-                <span className="text-xs font-semibold text-[var(--theme-text-primary)] truncate">
-                  {tab.title}
-                </span>
-                {!fw.compactMode && fw.pinnedOnTop && (
+                {!isCompactChrome && (
+                  <span className="text-[11px] font-medium text-[var(--theme-text-secondary)] truncate">
+                    {tab.title}
+                  </span>
+                )}
+                {fw.pinnedOnTop && (
                   <span
                     title="Pinned Always on Top"
-                    className="inline-flex items-center gap-0.5 text-amber-600 dark:text-amber-400 text-[10px] font-semibold shrink-0 whitespace-nowrap"
+                    className="inline-flex items-center text-amber-600 dark:text-amber-400 shrink-0"
                   >
                     <Pin className="w-2.5 h-2.5" />
                   </span>
                 )}
-                {!fw.compactMode && fw.groupId && (
-                  <span className="text-violet-600 dark:text-violet-300 text-[10px] font-semibold shrink-0 whitespace-nowrap">
+                {fw.groupId && (
+                  <span className="text-[10px] font-semibold text-violet-600 dark:text-violet-300 shrink-0">
                     G{fw.groupId}
                   </span>
                 )}
               </div>
 
-              {/* Centered Three-Dots Handle: Tap for Menu · Hold & Drag to Move (Size Strictly Locked) */}
-              <div
-                className="flex items-center justify-center shrink-0"
-                onClick={(e) => e.stopPropagation()}
-                onDoubleClick={(e) => e.stopPropagation()}
-              >
+              {/* Center Three-Dots Handle: Tap for Menu · Hold & Drag to Move + Extreme-Edge Minimize */}
+              <div className="flex items-center justify-center shrink-0">
                 <button
                   ref={(el) => {
                     menuAnchorRefs.current[fw.tabId] = el;
                   }}
                   type="button"
                   data-drag-handle="true"
-                  data-move-armed={armedMoveTabId === fw.tabId ? 'true' : 'false'}
+                  data-gesture-scope="window-drag"
+                  data-move-armed={armedDragTabId === fw.tabId ? 'true' : 'false'}
                   data-testid={`floating-menu-btn-${fw.tabId}`}
-                  aria-label={`Window menu and move handle for ${tab.title}`}
-                  onPointerDown={(e) => startThreeDotsGesture(fw, e)}
-                  onDoubleClick={(e) => e.stopPropagation()}
-                  onClick={() => {
-                    if (suppressMenuClickRef.current) {
-                      suppressMenuClickRef.current = false;
+                  aria-label={`Window menu and drag handle for ${tab.title}`}
+                  aria-expanded={menuState?.tabId === fw.tabId}
+                  onPointerDown={(e) => startFloatingDragPointerDown(fw, e, true)}
+                  onDragStart={(e) => e.preventDefault()}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    if (suppressClickRef.current) {
+                      suppressClickRef.current = false;
                       return;
                     }
                     const anchor = menuAnchorRefs.current[fw.tabId];
@@ -1245,62 +1382,53 @@ export function CanvasFloatingWindowLayer({
                       prev?.tabId === fw.tabId ? null : { tabId: fw.tabId, anchor }
                     );
                   }}
-                  className={`px-3 py-1 rounded-full border touch-none select-none cursor-grab active:cursor-grabbing transition-all inline-flex items-center justify-center ${
-                    armedMoveTabId === fw.tabId
-                      ? 'border-[var(--theme-accent)] bg-[var(--theme-accent)] text-white shadow-md scale-105'
-                      : 'border-[var(--theme-border)]/80 bg-[var(--theme-bg-surface)]/80 text-[var(--theme-text-secondary)] hover:text-[var(--theme-accent)] hover:border-[var(--theme-accent)]/60 hover:bg-[var(--theme-bg-surface)]'
+                  className={`${
+                    isCompactChrome ? 'px-2 h-5' : 'px-3 h-5'
+                  } rounded-full border touch-none select-none cursor-grab active:cursor-grabbing transition-colors inline-flex items-center justify-center ${
+                    armedDragTabId === fw.tabId || menuState?.tabId === fw.tabId
+                      ? 'border-[var(--theme-accent)] bg-[var(--theme-accent)] text-white shadow-sm'
+                      : 'border-[var(--theme-border)]/80 bg-[var(--theme-bg-surface)] text-[var(--theme-text-secondary)] hover:text-[var(--theme-accent)] hover:border-[var(--theme-accent)]/60'
                   }`}
-                  title="Tap for menu · Hold & drag to move window (without resizing)"
+                  title="Tap for Window Menu · Hold & Drag to Move (Drag to screen edge to Minimize)"
                 >
-                  <MoreHorizontal className="w-4 h-4" />
+                  <MoreHorizontal className="w-3.5 h-3.5" />
                 </button>
               </div>
 
-              {/* Desktop Window Controls: Responsively collapse secondary buttons on narrow windows (<360px) */}
+              {/* Right Quick Controls (Zero collision with center pill on every width) */}
               <div
                 className="flex items-center justify-end gap-0.5 shrink-0"
                 onPointerDown={(e) => e.stopPropagation()}
                 onClick={(e) => e.stopPropagation()}
-                onDoubleClick={(e) => e.stopPropagation()}
               >
-                {tab.kind === 'note' && (
-                  <button
-                    type="button"
-                    data-testid={`floating-note-outline-btn-${fw.tabId}`}
-                    aria-pressed={Boolean(floatingOutlineMap[fw.tabId])}
-                    aria-label={`Toggle outline for ${tab.title}`}
-                    onClick={() =>
-                      setFloatingOutlineMap((prev) => ({
-                        ...prev,
-                        [fw.tabId]: !prev[fw.tabId],
-                      }))
-                    }
-                    title="Toggle Document Outline"
-                    className={`inline-flex items-center gap-1 ${
-                      isCompactTitlebar ? 'p-1' : 'px-1.5 py-0.5'
-                    } rounded-md border text-[10.5px] font-semibold cursor-pointer whitespace-nowrap transition-colors ${
-                      floatingOutlineMap[fw.tabId]
-                        ? 'border-[var(--theme-accent)] bg-[var(--theme-accent)] text-white'
-                        : 'border-[var(--theme-border)] bg-[var(--theme-bg-surface)] text-[var(--theme-text-secondary)] hover:text-[var(--theme-accent)] hover:border-[var(--theme-accent)]'
-                    }`}
-                  >
-                    <ListTree className="w-3 h-3 shrink-0" />
-                    {!isCompactTitlebar && <span>Outline</span>}
-                  </button>
-                )}
-                {!isNarrowWindow && (
-                  <button
-                    type="button"
-                    data-testid={`floating-to-split-btn-${fw.tabId}`}
-                    onClick={() => moveTabBetweenSplitAndFloat(fw.tabId, 'split')}
-                    title="Switch back to Open Canvas Split"
-                    className="hidden sm:inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md border border-[var(--theme-border)] bg-[var(--theme-bg-surface)] text-[10.5px] font-semibold text-[var(--theme-text-secondary)] hover:text-[var(--theme-accent)] hover:border-[var(--theme-accent)] cursor-pointer whitespace-nowrap"
-                  >
-                    <Columns2 className="w-3 h-3" />
-                    {!isCompactTitlebar && <span>Split</span>}
-                  </button>
-                )}
-                {!isNarrowWindow && (
+                <button
+                  type="button"
+                  data-testid={`floating-to-split-btn-${fw.tabId}`}
+                  onClick={() => moveTabBetweenSplitAndFloat(fw.tabId, 'split')}
+                  title="Switch to Split View"
+                  aria-label={`Move ${tab.title} to Split View`}
+                  className="p-1 rounded-md text-[var(--theme-text-muted)] hover:text-[var(--theme-accent)] hover:bg-[var(--theme-bg-surface)] cursor-pointer transition-colors"
+                >
+                  <Columns2 className="w-3 h-3" />
+                </button>
+                <button
+                  type="button"
+                  data-testid={`floating-pin-btn-${fw.tabId}`}
+                  aria-pressed={Boolean(fw.pinnedOnTop)}
+                  aria-label={
+                    fw.pinnedOnTop ? `Unpin ${tab.title} from top` : `Pin ${tab.title} always on top`
+                  }
+                  onClick={() => togglePinFloatingOnTop(fw.tabId)}
+                  title={fw.pinnedOnTop ? 'Pinned Always on Top · Click to unpin' : 'Pin Always on Top'}
+                  className={`p-1 rounded-md cursor-pointer transition-colors ${
+                    fw.pinnedOnTop
+                      ? 'text-amber-600 dark:text-amber-400 bg-amber-500/15 hover:bg-amber-500/25'
+                      : 'text-[var(--theme-text-muted)] hover:text-amber-600 dark:hover:text-amber-400 hover:bg-[var(--theme-bg-surface)]'
+                  }`}
+                >
+                  {fw.pinnedOnTop ? <Pin className="w-3 h-3" /> : <PinOff className="w-3 h-3" />}
+                </button>
+                {clampedRect.w >= 350 && (
                   <button
                     type="button"
                     data-testid={`floating-lock-btn-${fw.tabId}`}
@@ -1313,8 +1441,8 @@ export function CanvasFloatingWindowLayer({
                     onClick={() => toggleCanvasTabLock(fw.tabId)}
                     title={
                       lockedTabSet.has(fw.tabId)
-                        ? 'Locked Awake (won’t auto-sleep) · Tap to unlock'
-                        : 'Lock Awake (keep in memory even when minimized)'
+                        ? 'Locked Awake · Click to unlock'
+                        : 'Lock Awake in Memory'
                     }
                     className={`p-1 rounded-md cursor-pointer transition-colors ${
                       lockedTabSet.has(fw.tabId)
@@ -1335,16 +1463,17 @@ export function CanvasFloatingWindowLayer({
                   onClick={() => toggleMinimizeFloating(fw.tabId)}
                   aria-label={`Minimize ${tab.title} to sidebar rail`}
                   title="Minimize to Sidebar Rail"
-                  className="p-1 rounded-md text-[var(--theme-text-muted)] hover:bg-[var(--theme-bg-surface)] cursor-pointer"
+                  className="p-1 rounded-md text-[var(--theme-text-muted)] hover:text-[var(--theme-text-primary)] hover:bg-[var(--theme-bg-surface)] cursor-pointer transition-colors"
                 >
                   <Minimize2 className="w-3 h-3" />
                 </button>
                 <button
                   type="button"
+                  data-testid={`floating-maximize-btn-${fw.tabId}`}
                   onClick={() => toggleMaximizeFloating(fw.tabId)}
                   aria-label={fw.maximized ? `Restore ${tab.title}` : `Maximize ${tab.title}`}
                   title={fw.maximized ? 'Restore Window' : 'Maximize Window'}
-                  className="p-1 rounded-md text-[var(--theme-text-muted)] hover:bg-[var(--theme-bg-surface)] cursor-pointer"
+                  className="p-1 rounded-md text-[var(--theme-text-muted)] hover:text-[var(--theme-text-primary)] hover:bg-[var(--theme-bg-surface)] cursor-pointer transition-colors"
                 >
                   <Maximize2 className="w-3 h-3" />
                 </button>
@@ -1352,18 +1481,19 @@ export function CanvasFloatingWindowLayer({
                   type="button"
                   data-testid={`floating-hide-idle-btn-${fw.tabId}`}
                   onClick={() => hideCanvasTabToIdle(fw.tabId)}
-                  aria-label={`Close ${tab.title} from screen (keep idle in top bar)`}
+                  aria-label={`Close ${tab.title} from screen`}
                   title="Close from screen (stays idle in top tab bar)"
-                  className="p-1 rounded-md text-[var(--theme-text-muted)] hover:text-rose-500 hover:bg-rose-500/10 cursor-pointer"
+                  className="p-1 rounded-md text-[var(--theme-text-muted)] hover:text-rose-500 hover:bg-rose-500/10 cursor-pointer transition-colors"
                 >
                   <X className="w-3 h-3" />
                 </button>
               </div>
             </div>
 
-            {/* Body (iframe pointer shield active during drag/resize) */}
+            {/* 100% Unobstructed Edge-to-Edge Content Area (Zero side/top resize strips blocking scrollbars!) */}
             <div
-              className={`flex-1 min-h-0 flex flex-col overflow-hidden ${
+              data-testid={`floating-content-${fw.tabId}`}
+              className={`relative flex-1 min-h-0 flex flex-col overflow-hidden ${
                 isInteracting ? 'pointer-events-none select-none' : ''
               }`}
             >
@@ -1371,49 +1501,74 @@ export function CanvasFloatingWindowLayer({
                 {renderTabContent(tab, {
                   location: 'floating',
                   slotZIndex: slotZ,
-                  slotOpacity: opacityVal,
+                  slotOpacity: effectiveOpacity,
                   compactMini: isCompactYoutube,
-                  outlineOpen: Boolean(floatingOutlineMap[fw.tabId]),
-                  onToggleOutline: (next) =>
-                    setFloatingOutlineMap((prev) => ({
-                      ...prev,
-                      [fw.tabId]: next !== undefined ? next : !prev[fw.tabId],
-                    })),
                 })}
               </ErrorBoundary>
+
+              {/* Live Resize Dimensions HUD (Shown strictly while resizing) */}
+              {isResizingThis && resizeHud && (
+                <div
+                  data-testid={`floating-resize-hud-${fw.tabId}`}
+                  className="pointer-events-none absolute top-3 left-1/2 -translate-x-1/2 z-40 px-2.5 py-1 rounded-full bg-slate-950/88 text-white border border-white/15 shadow-lg text-[11px] font-mono tabular-nums flex items-center gap-1.5"
+                >
+                  <span className="text-sky-300 font-bold">
+                    {resizeHud.w} × {resizeHud.h}
+                  </span>
+                </div>
+              )}
             </div>
 
-            {/* Dedicated Non-Overlapping Bottom Resize Footer Rim (Zero overlap with YouTube/Drive corner buttons) */}
+            {/* ONLY Bottom-Left (SW) and Bottom-Right (SE) Corner Resize Grips — Strictly below content */}
             {!fw.maximized && (
               <div
                 data-testid={`floating-resize-rim-${fw.tabId}`}
-                className="h-3.5 shrink-0 border-t border-[var(--theme-border)]/45 bg-[var(--theme-bg-elevated)]/75 flex items-center justify-between select-none"
+                className="h-4 shrink-0 border-t border-[var(--theme-border)]/45 bg-[var(--theme-bg-elevated)]/85 flex items-center justify-between select-none"
               >
                 <div
                   data-gesture-scope="window-resize"
                   data-resize-corner="sw"
                   data-testid={`floating-resize-sw-${fw.tabId}`}
                   title="Drag bottom-left corner to resize"
-                  onPointerDown={(e) => startResize(fw, 'sw', e)}
-                  className="touch-resize-corner h-full w-14 cursor-nesw-resize touch-none flex items-center justify-start px-2 text-[var(--theme-text-muted)]/75 hover:text-[var(--theme-accent)] transition-colors"
+                  onPointerDown={(e) => handleCornerResizePointerDown(fw, 'sw', e)}
+                  className="h-full w-12 cursor-nesw-resize touch-none flex items-center justify-start px-2 text-[var(--theme-text-muted)] hover:text-[var(--theme-accent)] transition-colors"
                 >
                   <svg className="w-2.5 h-2.5" viewBox="0 0 12 12" fill="none" aria-hidden="true">
-                    <path d="M2 3V10H9" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" />
+                    <path
+                      d="M2 3V10H9"
+                      stroke="currentColor"
+                      strokeWidth="2"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    />
                   </svg>
                 </div>
-                <span className="text-[9px] font-mono text-[var(--theme-text-muted)]/55 pointer-events-none tabular-nums">
-                  {Math.round(clampedRect.w)}×{Math.round(clampedRect.h)}
-                </span>
+
+                {/* Inert center spacer (NO bottom-center resize handler) */}
+                <div className="flex-1 h-full pointer-events-none flex items-center justify-center">
+                  {isResizingThis && resizeHud && (
+                    <span className="text-[9.5px] font-mono text-[var(--theme-text-muted)] tabular-nums">
+                      {resizeHud.w}×{resizeHud.h}
+                    </span>
+                  )}
+                </div>
+
                 <div
                   data-gesture-scope="window-resize"
                   data-resize-corner="se"
                   data-testid={`floating-resize-se-${fw.tabId}`}
                   title="Drag bottom-right corner to resize"
-                  onPointerDown={(e) => startResize(fw, 'se', e)}
-                  className="touch-resize-corner h-full w-14 cursor-nwse-resize touch-none flex items-center justify-end px-2 text-[var(--theme-text-muted)]/75 hover:text-[var(--theme-accent)] transition-colors"
+                  onPointerDown={(e) => handleCornerResizePointerDown(fw, 'se', e)}
+                  className="h-full w-12 cursor-nwse-resize touch-none flex items-center justify-end px-2 text-[var(--theme-text-muted)] hover:text-[var(--theme-accent)] transition-colors"
                 >
                   <svg className="w-2.5 h-2.5" viewBox="0 0 12 12" fill="none" aria-hidden="true">
-                    <path d="M10 3V10H3" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" />
+                    <path
+                      d="M10 3V10H3"
+                      stroke="currentColor"
+                      strokeWidth="2"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    />
                   </svg>
                 </div>
               </div>
@@ -1422,14 +1577,14 @@ export function CanvasFloatingWindowLayer({
         );
       })}
 
-      {/* Viewport-clamped Contextual Menu for active Floating Window */}
+      {/* Complete Window Menu Popover anchored to the centered Three-Dots Pill */}
       <CanvasContextMenu
         open={Boolean(menuState && activeMenuFw)}
         anchorEl={menuState?.anchor || null}
         anchorPoint={menuState?.position || null}
         onClose={() => setMenuState(null)}
         items={activeMenuItems}
-        width={248}
+        width={256}
         testId={activeMenuFw ? `floating-menu-popover-${activeMenuFw.tabId}` : undefined}
       />
     </div>

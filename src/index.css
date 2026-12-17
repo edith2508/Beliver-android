@@ -862,5 +862,65 @@ html.android-native .w-screen {
   contain-intrinsic-size: auto 112px;
 }
 
+@keyframes beliver-edge-haptic-pop {
+  0% {
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--theme-accent) 75%, transparent);
+  }
+  45% {
+    box-shadow: 0 0 0 8px color-mix(in srgb, var(--theme-accent) 32%, transparent);
+  }
+  100% {
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--theme-accent) 85%, transparent), 0 18px 40px -10px color-mix(in srgb, var(--theme-accent) 45%, transparent);
+  }
+}
 
+@keyframes beliver-edge-rail-beam {
+  0% {
+    opacity: 0.45;
+    transform: scaleY(0.88);
+  }
+  50% {
+    opacity: 1;
+    transform: scaleY(1);
+  }
+  100% {
+    opacity: 0.72;
+    transform: scaleY(0.97);
+  }
+}
+
+@keyframes beliver-edge-pill-pop {
+  0% {
+    opacity: 0;
+    transform: translate(-50%, -8px) scale(0.92);
+  }
+  60% {
+    opacity: 1;
+    transform: translate(-50%, 1px) scale(1.03);
+  }
+  100% {
+    opacity: 1;
+    transform: translate(-50%, 0) scale(1);
+  }
+}
+
+.animate-edge-haptic-pop {
+  animation: beliver-edge-haptic-pop 260ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.animate-edge-rail-beam {
+  animation: beliver-edge-rail-beam 700ms cubic-bezier(0.22, 1, 0.36, 1) infinite alternate;
+}
+
+.animate-edge-pill-pop {
+  animation: beliver-edge-pill-pop 200ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-edge-haptic-pop,
+  .animate-edge-rail-beam,
+  .animate-edge-pill-pop {
+    animation: none !important;
+  }
+}
 

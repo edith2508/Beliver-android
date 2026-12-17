@@ -82,7 +82,7 @@ export function CanvasContextMenu({
       setExpandedSubId(null);
       return;
     }
-    const handleOutside = (e: MouseEvent) => {
+    const handleOutside = (e: PointerEvent) => {
       const target = e.target as Node | null;
       if (menuRef.current && target && menuRef.current.contains(target)) return;
       if (anchorEl && target && anchorEl.contains(target)) return;
@@ -110,10 +110,10 @@ export function CanvasContextMenu({
         focusables[nextIdx]?.focus();
       }
     };
-    window.addEventListener('mousedown', handleOutside, true);
+    window.addEventListener('pointerdown', handleOutside, true);
     window.addEventListener('keydown', handleKey, true);
     return () => {
-      window.removeEventListener('mousedown', handleOutside, true);
+      window.removeEventListener('pointerdown', handleOutside, true);
       window.removeEventListener('keydown', handleKey, true);
     };
   }, [open, anchorEl, onClose]);
@@ -266,7 +266,7 @@ export function CanvasContextMenu({
         top: `${pos.top}px`,
         width: `${pos.width}px`,
         maxHeight: `${pos.maxHeight}px`,
-        zIndex: 220,
+        zIndex: 240,
       }}
       className="rounded-xl border border-[var(--theme-border-strong)] bg-[var(--theme-bg-surface)] shadow-2xl p-1.5 overflow-y-auto space-y-0.5"
     >

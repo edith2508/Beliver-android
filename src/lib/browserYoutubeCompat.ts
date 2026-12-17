@@ -69,12 +69,12 @@ export function isYoutubeWebsiteUrl(rawUrl?: string | null): boolean {
 }
 
 /**
- * Protects YouTube Website playback, integrity/BotGuard handshakes, media streams,
- * and watchtime/stats endpoints from crude HTTP 204 ad-blocker interception that
- * causes YouTube's `"Something went wrong, refresh the page or try again later"`
+ * Protects YouTube Website playback, integrity/BotGuard handshakes, mid-roll checks,
+ * media streams, and watchtime/stats endpoints from synthetic HTTP 204 ad-blocker
+ * interception that causes YouTube's `"Something went wrong, refresh the page or try again later"`
  * error after playing video for a few minutes (#20).
  *
- * Non-YouTube websites remain 100% protected by Ad & Tracker Shield.
+ * Non-YouTube websites remain 100% protected by Ad & Tracker Shield & Private DNS.
  */
 export function isProtectedYoutubePlaybackRequest(
   requestUrl: string,
@@ -88,21 +88,21 @@ export function isProtectedYoutubePlaybackRequest(
     return true;
   }
 
-  // While actively browsing YouTube website, exempt essential player handshake/stats endpoints
-  // (/pagead/id, /ptracking, /api/stats/) so YouTube never trips its anti-tamper mid-playback
-  // error screen, while still allowing Shield to block pure display ad banners (/pagead/ads, /gampad/, adsbygoogle).
-  if (isYoutubeWebsiteUrl(pageUrl) && hostMatchesAnySuffix(reqHost, YOUTUBE_PLAYBACK_HANDSHAKE_HOSTS)) {
-    const lowerUrl = (requestUrl || '').toLowerCase();
-    const isPureBannerAd =
-      lowerUrl.includes('/pagead/ads') ||
-      lowerUrl.includes('/gampad/') ||
-      lowerUrl.includes('adsbygoogle') ||
-      lowerUrl.includes('/pagead/js/') ||
-      lowerUrl.includes('/pcs/activeview');
-    if (isPureBannerAd) {
-      return false;
-    }
+  // While actively browsing YouTube website, exempt ALL subresource requests from
+  // synthetic HTTP 204 blocking (including /pagead/ads, /gampad/, /pcs/activeview,
+  // doubleclick/googlesyndication mid-roll & BotGuard telemetry checks). Returning
+  // synthetic 204 responses mid-stream is the #1 trigger of YouTube's anti-tamper
+  // "Something went wrong" popup after 1–4 minutes of video playback.
+  if (isYoutubeWebsiteUrl(pageUrl)) {
     return true;
+  }
+
+  // Also protect explicit YouTube playback handshake hosts if pageUrl was omitted
+  if (hostMatchesAnySuffix(reqHost, YOUTUBE_PLAYBACK_HANDSHAKE_HOSTS)) {
+    const lowerUrl = (requestUrl || '').toLowerCase();
+    if (lowerUrl.includes('youtube') || lowerUrl.includes('ytimg')) {
+      return true;
+    }
   }
 
   return false;

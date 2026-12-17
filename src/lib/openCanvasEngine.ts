@@ -1551,9 +1551,21 @@ export function resolveFloatingEdgeDockSide(params: {
 }
 
 export type FloatingBottomResizeEdge = 'sw' | 'se';
+export type FloatingResizeEdge = 'n' | 's' | 'e' | 'w' | 'nw' | 'ne' | 'sw' | 'se';
+
+export type FloatingSnapPreset =
+  | 'left-half'
+  | 'right-half'
+  | 'top-half'
+  | 'bottom-half'
+  | 'center'
+  | 'compact'
+  | 'standard'
+  | 'wide'
+  | 'tall';
 
 /**
- * Pure move resolver for floating windows dragged from the top-middle 3-dots handle.
+ * Pure move resolver for floating windows dragged from the titlebar or 3-dots handle.
  * INVARIANT: Never changes width or height during a move gesture.
  */
 export function computeFloatingMoveRectPure(
@@ -1574,8 +1586,60 @@ export function computeFloatingMoveRectPure(
 }
 
 /**
- * Pure bottom-corner-only resize resolver ('sw' bottom-left and 'se' bottom-right).
- * Keeps the opposite anchor corner strictly fixed so resizing never drifts or slides the window.
+ * Full 8-direction edge & corner resize resolver ('n', 's', 'e', 'w', 'nw', 'ne', 'sw', 'se').
+ * Strictly anchors opposite edges in place so resizing can never drift or jump across the stage.
+ */
+export function computeFloatingResizeRectPure(
+  orig: { x: number; y: number; w: number; h: number },
+  edge: FloatingResizeEdge,
+  dx: number,
+  dy: number,
+  bounds: WorkspaceBounds,
+  minW = 260,
+  minH = 180
+): { x: number; y: number; w: number; h: number } {
+  const pad = 6;
+  const safeBoundsW = Math.max(320, bounds.width || 1000);
+  const safeBoundsH = Math.max(240, bounds.height || 640);
+  const effMinW = Math.min(minW, Math.max(180, safeBoundsW - pad * 2 - 4));
+  const effMinH = Math.min(minH, Math.max(140, safeBoundsH - pad * 2 - 4));
+
+  const origX = Math.max(pad, Math.min(safeBoundsW - effMinW - pad, Math.round(orig.x)));
+  const origY = Math.max(pad, Math.min(safeBoundsH - effMinH - pad, Math.round(orig.y)));
+  const origW = Math.max(effMinW, Math.min(safeBoundsW - pad - origX, Math.round(orig.w)));
+  const origH = Math.max(effMinH, Math.min(safeBoundsH - pad - origY, Math.round(orig.h)));
+  const origRight = origX + origW;
+  const origBottom = origY + origH;
+
+  let nextX = origX;
+  let nextY = origY;
+  let nextW = origW;
+  let nextH = origH;
+
+  if (edge.includes('e')) {
+    const maxW = Math.max(effMinW, safeBoundsW - pad - origX);
+    nextW = Math.max(effMinW, Math.min(maxW, Math.round(origW + dx)));
+  } else if (edge.includes('w')) {
+    const maxW = Math.max(effMinW, origRight - pad);
+    nextW = Math.max(effMinW, Math.min(maxW, Math.round(origW - dx)));
+    nextX = Math.max(pad, origRight - nextW);
+  }
+
+  if (edge.includes('s')) {
+    const maxH = Math.max(effMinH, safeBoundsH - pad - origY);
+    nextH = Math.max(effMinH, Math.min(maxH, Math.round(origH + dy)));
+  } else if (edge.includes('n')) {
+    const maxH = Math.max(effMinH, origBottom - pad);
+    nextH = Math.max(effMinH, Math.min(maxH, Math.round(origH - dy)));
+    nextY = Math.max(pad, origBottom - nextH);
+  }
+
+  return { x: nextX, y: nextY, w: nextW, h: nextH };
+}
+
+/**
+ * Pure bottom-corner resize resolver ('sw' bottom-left and 'se' bottom-right).
+ * Delegates to computeFloatingResizeRectPure for consistent anchoring and bounds safety.
  */
 export function computeFloatingBottomResizeRectPure(
   orig: { x: number; y: number; w: number; h: number },
@@ -1586,28 +1650,69 @@ export function computeFloatingBottomResizeRectPure(
   minW = 260,
   minH = 180
 ): { x: number; y: number; w: number; h: number } {
-  const safeBoundsW = Math.max(320, bounds.width || 1000);
-  const safeBoundsH = Math.max(240, bounds.height || 640);
-  const effMinW = Math.min(minW, Math.max(180, safeBoundsW - 16));
-  const effMinH = Math.min(minH, Math.max(140, safeBoundsH - 16));
+  return computeFloatingResizeRectPure(orig, edge, dx, dy, bounds, minW, minH);
+}
 
-  const anchoredY = Math.max(6, Math.min(safeBoundsH - effMinH - 6, Math.round(orig.y)));
-  const maxH = Math.max(effMinH, safeBoundsH - 6 - anchoredY);
-  const nextH = Math.max(effMinH, Math.min(maxH, Math.round(orig.h + dy)));
+/**
+ * Computes clean desktop/tablet snap & size preset rectangles for floating windows.
+ */
+export function computeFloatingPresetRectPure(
+  preset: FloatingSnapPreset,
+  bounds: WorkspaceBounds,
+  minW = 260,
+  minH = 180
+): { x: number; y: number; w: number; h: number } {
+  const pad = 8;
+  const gap = 8;
+  const safeW = Math.max(320, bounds.width || 1000);
+  const safeH = Math.max(240, bounds.height || 640);
+  const availW = safeW - pad * 2;
+  const availH = safeH - pad * 2;
 
-  if (edge === 'se') {
-    const anchoredX = Math.max(6, Math.min(safeBoundsW - effMinW - 6, Math.round(orig.x)));
-    const maxW = Math.max(effMinW, safeBoundsW - 6 - anchoredX);
-    const nextW = Math.max(effMinW, Math.min(maxW, Math.round(orig.w + dx)));
-    return { x: anchoredX, y: anchoredY, w: nextW, h: nextH };
-  }
+  const raw = (() => {
+    switch (preset) {
+      case 'left-half':
+        return { x: pad, y: pad, w: Math.round((availW - gap) / 2), h: availH };
+      case 'right-half': {
+        const w = Math.round((availW - gap) / 2);
+        return { x: safeW - pad - w, y: pad, w, h: availH };
+      }
+      case 'top-half':
+        return { x: pad, y: pad, w: availW, h: Math.round((availH - gap) / 2) };
+      case 'bottom-half': {
+        const h = Math.round((availH - gap) / 2);
+        return { x: pad, y: safeH - pad - h, w: availW, h };
+      }
+      case 'compact': {
+        const w = Math.min(availW, Math.max(minW, 380));
+        const h = Math.min(availH, Math.max(minH, 290));
+        return { x: Math.round((safeW - w) / 2), y: Math.round((safeH - h) / 2), w, h };
+      }
+      case 'wide': {
+        const w = Math.min(availW, Math.max(minW, Math.round(availW * 0.74)));
+        const h = Math.min(availH, Math.max(minH, Math.round(availH * 0.68)));
+        return { x: Math.round((safeW - w) / 2), y: Math.round((safeH - h) / 2), w, h };
+      }
+      case 'tall': {
+        const w = Math.min(availW, Math.max(minW, Math.min(480, Math.round(availW * 0.45))));
+        const h = Math.min(availH, Math.max(minH, Math.round(availH * 0.88)));
+        return { x: Math.round((safeW - w) / 2), y: Math.round((safeH - h) / 2), w, h };
+      }
+      case 'center': {
+        const w = Math.min(availW, Math.max(minW, Math.round(availW * 0.66)));
+        const h = Math.min(availH, Math.max(minH, Math.round(availH * 0.76)));
+        return { x: Math.round((safeW - w) / 2), y: Math.round((safeH - h) / 2), w, h };
+      }
+      case 'standard':
+      default: {
+        const w = Math.min(availW, Math.max(minW, Math.min(560, Math.round(availW * 0.52))));
+        const h = Math.min(availH, Math.max(minH, Math.min(440, Math.round(availH * 0.68))));
+        return { x: Math.round((safeW - w) / 2), y: Math.round((safeH - h) / 2), w, h };
+      }
+    }
+  })();
 
-  // 'sw': anchor the right edge and top edge strictly in place
-  const origRight = Math.min(safeBoundsW - 6, Math.max(6 + effMinW, Math.round(orig.x + orig.w)));
-  const maxW = Math.max(effMinW, origRight - 6);
-  const nextW = Math.max(effMinW, Math.min(maxW, Math.round(orig.w - dx)));
-  const nextX = Math.max(6, origRight - nextW);
-  return { x: nextX, y: anchoredY, w: nextW, h: nextH };
+  return clampFloatingRect(raw, { width: safeW, height: safeH }, minW, minH);
 }
 
 /**

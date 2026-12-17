@@ -162,7 +162,7 @@ export function CanvasSettingsDrawer({
       aria-label="Canvas Study Settings"
       data-testid="canvas-settings-drawer"
       onClick={onClose}
-      className="absolute inset-0 z-[72] bg-slate-950/45 backdrop-blur-[2px] flex justify-end"
+      className="absolute inset-0 z-[205] bg-slate-950/45 backdrop-blur-[2px] flex justify-end"
     >
       <aside
         onClick={(e) => e.stopPropagation()}

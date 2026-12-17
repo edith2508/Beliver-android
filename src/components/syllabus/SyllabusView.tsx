@@ -296,6 +296,24 @@ export function SyllabusView() {
   const [revisionModalOpen, setRevisionModalOpen] = useState(
     initialSylMem.openedWindow === 'revision-planner'
   );
+
+  useEffect(() => {
+    if (!revisionModalOpen && !editingTopic && !confirmDialog && !topicLinksModalTopicId) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (confirmDialog) {
+        setConfirmDialog(null);
+      } else if (editingTopic) {
+        setEditingTopic(null);
+      } else if (topicLinksModalTopicId) {
+        setTopicLinksModalTopicId(null);
+      } else if (revisionModalOpen) {
+        setRevisionModalOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [revisionModalOpen, editingTopic, confirmDialog, topicLinksModalTopicId]);
   const [revScope, setRevScope] = useState<RevisionScopeType>(
     initialSylMem.revisionDraft?.scope || 'global'
   );
@@ -972,7 +990,7 @@ export function SyllabusView() {
               </div>
             </div>
             <span className="text-[10px] font-semibold text-cyan-700/80 dark:text-cyan-300 truncate text-right">
-              {telemetry.availableStudyDays} active d
+              {pendingCount > 0 ? `${telemetry.availableStudyDays} active d` : topics.length > 0 ? 'All done' : 'Add topics'}
             </span>
           </div>
 
@@ -2700,6 +2718,9 @@ export function SyllabusView() {
           role="dialog"
           aria-modal="true"
           aria-label={`Attached links for ${topicForLinksModal.chapter}`}
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setTopicLinksModalTopicId(null);
+          }}
           className="fixed inset-0 z-50 bg-slate-950/75 flex items-center justify-center p-4"
         >
           <div className="w-full max-w-md rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 space-y-3 shadow-2xl">
@@ -2868,6 +2889,9 @@ export function SyllabusView() {
             aria-modal="true"
             aria-label="Confirm destructive action"
             data-testid="syllabus-confirm-dialog"
+            onClick={(e) => {
+              if (e.target === e.currentTarget) setConfirmDialog(null);
+            }}
             className="fixed inset-0 z-50 bg-slate-950/75 flex items-center justify-center p-4"
           >
             <div className="w-full max-w-md rounded-2xl bg-white dark:bg-slate-900 border border-rose-300 dark:border-rose-900/70 p-5 space-y-4 shadow-2xl">
@@ -3029,7 +3053,15 @@ export function SyllabusView() {
 
       {/* Edit Topic Modal */}
       {editingTopic && (
-        <div role="dialog" aria-modal="true" aria-label="Edit Topic" className="fixed inset-0 z-50 bg-slate-950/75 flex items-center justify-center p-4">
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Edit Topic"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setEditingTopic(null);
+          }}
+          className="fixed inset-0 z-50 bg-slate-950/75 flex items-center justify-center p-4"
+        >
           <form
             onSubmit={(e) => {
               e.preventDefault();
@@ -3127,6 +3159,9 @@ export function SyllabusView() {
           aria-modal="true"
           aria-label="Revision Loop Scheduler Rules"
           data-testid="revision-planner-modal"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setRevisionModalOpen(false);
+          }}
           className="fixed inset-0 z-50 bg-slate-950/75 flex items-center justify-center p-4"
         >
           <div className="w-full max-w-2xl max-h-[90vh] rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 flex flex-col shadow-2xl overflow-hidden">

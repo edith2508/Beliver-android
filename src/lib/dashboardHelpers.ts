@@ -372,8 +372,9 @@ export function getResourceCountsSummary(
   a4Sheets: NoteA4SheetRecord[]
 ) {
   const activeNotes = notes.filter((n) => !n.trashed && !n.archived).length;
-  const totalDocs = resources.filter((r) => r.kind === 'pdf' || r.kind === 'doc' || r.kind === 'image').length;
-  const totalLinks = resources.length - totalDocs;
+  const activeResources = resources.filter((r) => !r.trashed);
+  const totalDocs = activeResources.filter((r) => r.kind === 'pdf' || r.kind === 'doc' || r.kind === 'image').length;
+  const totalLinks = activeResources.length - totalDocs;
   const totalA4Pages = a4Sheets.reduce((sum, s) => sum + (s.pages?.length || 0), 0);
   return { activeNotes, totalDocs, totalLinks, totalA4Pages };
 }

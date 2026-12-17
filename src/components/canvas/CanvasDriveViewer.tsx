@@ -14,13 +14,11 @@ import {
   FileText,
   FolderOpen,
   Globe,
-  Hand,
   HardDrive,
   Highlighter,
   Link2,
   ListChecks,
   Moon,
-  MousePointerClick,
   NotebookPen,
   Pencil,
   Presentation,
@@ -43,22 +41,43 @@ import { resolveApiUrl } from '../../lib/apiConfig';
 import {
   appendFilteredStrokePoint,
   clampDriveZoom,
+  computeAnchoredDriveZoom,
+  computeDriveContentGeometry,
   computeOneFingerPanScroll,
-  computePinchZoomTransform,
   computeTwoFingerDistance,
   computeTwoFingerMidpoint,
   contentNormalizedToViewportPx,
+  DRIVE_MAX_ZOOM,
+  DRIVE_MIN_ZOOM,
+  DRIVE_ZOOM_PRESETS,
   drawSmoothStrokeOnCanvas,
   findStrokesHitByEraser,
   getEraserPixelRadius,
   screenPointToContentNormalized,
   type DriveMarkupPin,
   type DriveMarkupSize,
-  type DriveMarkupStore,
   type DriveMarkupStroke,
   type DriveMarkupTool,
   type DrivePoint,
 } from '../../lib/driveViewerEngine';
+import {
+  computeCommittedPinchScroll,
+  computeFreeflowPinchPreview,
+  computeWheelZoomMultiplier,
+} from '../../lib/docZoomEngine';
+import {
+  clearDriveTabAllMarkup,
+  clearDriveTabPageMarkup,
+  getDriveTabAllPins,
+  getDriveTabMarkedPages,
+  getDriveTabPageMarkup,
+  getDriveTabTotalMarkupCounts,
+  mutateDriveTabPageMarkup,
+  redoDriveTabPageMarkup,
+  subscribeDriveSessionMarkup,
+  undoDriveTabPageMarkup,
+  type DrivePageMarkupSnapshot,
+} from '../../lib/driveSessionMarkupRegistry';
 import {
   buildPdfMarksExportHtml,
   resolveDriveMarkupStorageKey,
@@ -75,7 +94,6 @@ import {
 
 type DriveComfortMode = 'original' | 'warm' | 'dim';
 type DriveViewEngine = 'live' | 'reader' | 'companion';
-type DriveZoomPanMode = 'auto' | 'pan' | 'interact';
 
 interface ProxyDocPayload {
   kind: ResourceKind;
@@ -92,7 +110,6 @@ interface OverlayRect {
   clipPath?: string;
 }
 
-const DRIVE_MARKUP_STORAGE_KEY = 'beliver.drive.markup.v1';
 const DRIVE_READER_ANNOTATIONS_KEY = 'beliver.drive.readerAnnotations.v1';
 const MARKUP_SWATCHES = ['#ef4444', '#f59e0b', '#10b981', '#3b82f6', '#a855f7', '#0f172a'] as const;
 
@@ -126,55 +143,6 @@ function escapeHtml(raw: string): string {
     .replace(/'/g, '&#39;');
 }
 
-function loadDriveMarkup(key: string): DriveMarkupStore {
-  if (typeof window === 'undefined' || !key) return { strokes: [], pins: [] };
-  try {
-    const raw = window.localStorage.getItem(`${DRIVE_MARKUP_STORAGE_KEY}:${key}`);
-    if (!raw) return { strokes: [], pins: [] };
-    const parsed = JSON.parse(raw);
-    const rawStrokes = Array.isArray(parsed?.strokes) ? parsed.strokes : [];
-    const strokes: DriveMarkupStroke[] = rawStrokes
-      .filter((s: unknown) => Boolean(s && typeof s === 'object'))
-      .map((s: Record<string, unknown>, idx: number) => ({
-        id: typeof s.id === 'string' ? s.id : `stroke-migrated-${idx}`,
-        tool: s.tool === 'highlight' ? 'highlight' : 'pen',
-        color: typeof s.color === 'string' ? s.color : '#ef4444',
-        size: s.size === 'sm' || s.size === 'lg' ? s.size : 'md',
-        page: typeof s.page === 'number' ? s.page : 1,
-        points: Array.isArray(s.points)
-          ? s.points.filter(
-              (pt: unknown): pt is DrivePoint =>
-                Boolean(pt && typeof pt === 'object' && typeof (pt as DrivePoint).x === 'number' && typeof (pt as DrivePoint).y === 'number')
-            )
-          : [],
-      }))
-      .filter((s: DriveMarkupStroke) => s.points.length > 0);
-    const rawPins = Array.isArray(parsed?.pins) ? parsed.pins : [];
-    const pins: DriveMarkupPin[] = rawPins
-      .filter((p: unknown) => Boolean(p && typeof p === 'object'))
-      .map((p: Record<string, unknown>, idx: number) => ({
-        id: typeof p.id === 'string' ? p.id : `pin-migrated-${idx}`,
-        x: typeof p.x === 'number' ? p.x : 0.5,
-        y: typeof p.y === 'number' ? p.y : 0.5,
-        page: typeof p.page === 'number' && p.page >= 1 ? p.page : 1,
-        text: typeof p.text === 'string' ? p.text : '',
-        createdAt: typeof p.createdAt === 'number' ? p.createdAt : Date.now(),
-      }));
-    return { strokes, pins };
-  } catch {
-    return { strokes: [], pins: [] };
-  }
-}
-
-function saveDriveMarkup(key: string, data: DriveMarkupStore) {
-  if (typeof window === 'undefined' || !key) return;
-  try {
-    window.localStorage.setItem(`${DRIVE_MARKUP_STORAGE_KEY}:${key}`, JSON.stringify(data));
-  } catch {
-    // Ignore storage quota errors
-  }
-}
-
 function getDriveKindIcon(driveKind: ReturnType<typeof classifyDriveUrl>['driveKind']) {
   switch (driveKind) {
     case 'spreadsheets':
@@ -196,10 +164,14 @@ export function CanvasDriveViewer({
   tab,
   slotZIndex = 12,
   slotOpacity = 1,
+  disablePortalSlot = false,
+  onFocusInStage,
 }: {
   tab: CanvasTab;
   slotZIndex?: number;
   slotOpacity?: number;
+  disablePortalSlot?: boolean;
+  onFocusInStage?: () => void;
 }) {
   const {
     activeSection,
@@ -233,9 +205,12 @@ export function CanvasDriveViewer({
 
   const [zoom, setZoom] = useState<number>(() => {
     const v = savedView?.docZoom;
-    return typeof v === 'number' && v >= 0.6 && v <= 3.0 ? clampDriveZoom(v) : 1;
+    return typeof v === 'number' && v >= DRIVE_MIN_ZOOM && v <= DRIVE_MAX_ZOOM ? clampDriveZoom(v) : 1;
   });
-  const [zoomPanMode, setZoomPanMode] = useState<DriveZoomPanMode>('auto');
+  const [frameInteractUnlocked, setFrameInteractUnlocked] = useState(false);
+  const [zoomPopoverOpen, setZoomPopoverOpen] = useState(false);
+  const [zoomPopoverPos, setZoomPopoverPos] = useState<{ left: number; top: number } | null>(null);
+  const [spacePanHeld, setSpacePanHeld] = useState(false);
   const [scrollOffset, setScrollOffset] = useState<{ left: number; top: number }>({
     left: savedView?.docScrollX || 0,
     top: savedView?.docScrollY || 0,
@@ -244,6 +219,8 @@ export function CanvasDriveViewer({
     const p = savedView?.docPage;
     return typeof p === 'number' && p >= 1 ? p : 1;
   });
+  const [pageJumpEditing, setPageJumpEditing] = useState(false);
+  const [pageJumpDraft, setPageJumpDraft] = useState('');
   const pageNumberRef = useRef<number>(pageNumber);
   pageNumberRef.current = pageNumber;
 
@@ -257,7 +234,7 @@ export function CanvasDriveViewer({
   const [proxyStatus, setProxyStatus] = useState<'idle' | 'loading' | 'ready' | 'unavailable'>('idle');
   const [proxyDoc, setProxyDoc] = useState<ProxyDocPayload | null>(null);
 
-  // Upgraded Study Markup Studio: Pen, Highlight, Eraser, Note Pin (Ink Pen removed)
+  // Upgraded Study Markup Studio: Pen, Highlight, Eraser, Note Pin (strictly per-page, temporary per active Drive window)
   const [markupTool, setMarkupTool] = useState<DriveMarkupTool>('off');
   const [markupColor, setMarkupColor] = useState<string>('#ef4444');
   const [markupSize, setMarkupSize] = useState<DriveMarkupSize>('md');
@@ -267,18 +244,43 @@ export function CanvasDriveViewer({
   const [selectedNoteId, setSelectedNoteId] = useState<string>('');
   const [copiedUrl, setCopiedUrl] = useState(false);
 
-  // Markup data + Undo/Redo stacks persisted per Drive file/URL
+  // Reader annotations key (for optional Native Reader Studio)
   const markupKey = useMemo(() => {
     const cls = classifyDriveUrl(currentUrl);
     return resolveDriveMarkupStorageKey(currentUrl, tab.id, cls.fileId);
   }, [currentUrl, tab.id]);
 
-  const [markupData, setMarkupData] = useState<DriveMarkupStore>(() => loadDriveMarkup(markupKey));
+  // Temporary in-memory per-page markup state subscribed to volatile driveSessionMarkupRegistry
+  const [markupVersion, setMarkupVersion] = useState(0);
+  useEffect(() => {
+    return subscribeDriveSessionMarkup(tab.id, () => {
+      setMarkupVersion((v) => v + 1);
+    });
+  }, [tab.id]);
+
+  const pageMarkupBucket = useMemo(() => {
+    void markupVersion;
+    return getDriveTabPageMarkup(tab.id, pageNumber);
+  }, [tab.id, pageNumber, markupVersion]);
+
+  const markedPages = useMemo(() => {
+    void markupVersion;
+    return getDriveTabMarkedPages(tab.id);
+  }, [tab.id, markupVersion]);
+
+  const allSessionPins = useMemo(() => {
+    void markupVersion;
+    return getDriveTabAllPins(tab.id);
+  }, [tab.id, markupVersion]);
+
+  const totalMarkupCounts = useMemo(() => {
+    void markupVersion;
+    return getDriveTabTotalMarkupCounts(tab.id);
+  }, [tab.id, markupVersion]);
+
   const [readerAnnotations, setReaderAnnotations] = useState<PdfHighlightAnnotation[]>(() =>
     loadDriveReaderAnnotations(markupKey)
   );
-  const [undoStack, setUndoStack] = useState<DriveMarkupStore[]>([]);
-  const [redoStack, setRedoStack] = useState<DriveMarkupStore[]>([]);
   const [pendingPinPos, setPendingPinPos] = useState<{ x: number; y: number } | null>(null);
   const [pinDraftText, setPinDraftText] = useState('');
   const [eraserCursor, setEraserCursor] = useState<DrivePoint | null>(null);
@@ -287,15 +289,19 @@ export function CanvasDriveViewer({
   const slotHostRef = useRef<HTMLDivElement | null>(null);
   const markupCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const overlayHostRef = useRef<HTMLDivElement | null>(null);
+  const zoomTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const zoomPopoverRef = useRef<HTMLDivElement | null>(null);
   const [overlayRect, setOverlayRect] = useState<OverlayRect | null>(null);
+  const overlayRectRef = useRef<OverlayRect | null>(overlayRect);
+  overlayRectRef.current = overlayRect;
 
   // Live stroke / eraser refs (zero React re-render overhead during active pointer sweep!)
   const liveStrokeRef = useRef<DriveMarkupStroke | null>(null);
   const activeMarkupPointerIdRef = useRef<number | null>(null);
   const eraserSwipeActiveRef = useRef<boolean>(false);
   const eraserSnapshotPushedRef = useRef<boolean>(false);
-  const markupDataRef = useRef(markupData);
-  markupDataRef.current = markupData;
+  const pageMarkupBucketRef = useRef(pageMarkupBucket);
+  pageMarkupBucketRef.current = pageMarkupBucket;
 
   // Live zoom/pan refs for smooth 60fps 2-finger pinch & 1-finger pan gestures
   const zoomRef = useRef(zoom);
@@ -308,17 +314,47 @@ export function CanvasDriveViewer({
     startZoom: number;
     startScrollLeft: number;
     startScrollTop: number;
+    startMidX: number;
+    startMidY: number;
+    currMidX: number;
+    currMidY: number;
+    originInStageX: number;
+    originInStageY: number;
+    lastEffectiveZoom: number;
+    lastRelScale: number;
+    lastTx: number;
+    lastTy: number;
   } | null>(null);
   const panOriginRef = useRef<{
     pointerId: number;
+    pointerType: string;
     startClientX: number;
     startClientY: number;
     startScrollLeft: number;
     startScrollTop: number;
+    moved: boolean;
   } | null>(null);
   const lastTapRef = useRef<{ time: number; x: number; y: number } | null>(null);
+  const touchUnlockTimerRef = useRef<number | null>(null);
+  const wheelGestureRef = useRef<{
+    startZoom: number;
+    targetZoom: number;
+    originInStageX: number;
+    originInStageY: number;
+    anchorViewX: number;
+    anchorViewY: number;
+    timerId: number | null;
+  } | null>(null);
 
-  // Item #18: Keep Drive markup visible behind the blurred AI Assist backdrop (pointer-events blocked by backdrop z-[79])
+  useEffect(() => {
+    return () => {
+      if (touchUnlockTimerRef.current !== null) {
+        window.clearTimeout(touchUnlockTimerRef.current);
+      }
+    };
+  }, []);
+
+  // Item #18: Keep Drive markup visible behind the blurred AI Assist backdrop and non-modal Launchpad
   const portalOccluded =
     activeSection !== 'canvas' ||
     settingsModalOpen ||
@@ -327,39 +363,30 @@ export function CanvasDriveViewer({
     pomodoroOverlayOpen ||
     windowNavigatorOpen ||
     canvasOverlayOpen ||
-    launchpadMode !== 'closed';
+    launchpadMode === 'modal';
 
   // Sync external tab.url updates
   useEffect(() => {
     if (initialSafeUrl && initialSafeUrl !== currentUrl) {
+      clearDriveTabAllMarkup(tab.id);
       setCurrentUrl(initialSafeUrl);
       setUrlDraft(initialSafeUrl);
       setFrameLoaded(false);
       setFrameFailed(false);
+      setPageNumber(1);
     }
-  }, [initialSafeUrl, currentUrl]);
+  }, [initialSafeUrl, currentUrl, tab.id]);
 
-  // Reload markup & fallback reader annotations when Drive file changes
+  // Reload fallback reader annotations when Drive file changes (temporary markup stays volatile in memory!)
   useEffect(() => {
-    setMarkupData(loadDriveMarkup(markupKey));
     setReaderAnnotations(loadDriveReaderAnnotations(markupKey));
-    setUndoStack([]);
-    setRedoStack([]);
   }, [markupKey]);
 
-  const commitMarkupChange = useCallback(
-    (updater: (prev: DriveMarkupStore) => DriveMarkupStore, recordUndo = true) => {
-      setMarkupData((prev) => {
-        const next = updater(prev);
-        if (recordUndo) {
-          setUndoStack((stack) => [...stack.slice(-29), prev]);
-          setRedoStack([]);
-        }
-        saveDriveMarkup(markupKey, next);
-        return next;
-      });
+  const commitPageMarkupChange = useCallback(
+    (updater: (prev: DrivePageMarkupSnapshot) => DrivePageMarkupSnapshot, recordUndo = true) => {
+      mutateDriveTabPageMarkup(tab.id, pageNumberRef.current, updater, recordUndo);
     },
-    [markupKey]
+    [tab.id]
   );
 
   const driveInfo = useMemo(() => classifyDriveUrl(currentUrl), [currentUrl]);
@@ -493,11 +520,13 @@ export function CanvasDriveViewer({
   }, [tab.id, zoom, pageNumber, updateTabViewState]);
 
   const showLiveFrame = viewEngine === 'live' && !frameFailed && Boolean(embedSrc);
-  const isZoomedIn = zoom > 1.01;
+  const isZoomedIn = zoom > 1.005;
+  const isZoomedOut = zoom < 0.995;
+  const isZoomChanged = isZoomedIn || isZoomedOut;
   const isGestureLayerActive =
     showLiveFrame &&
     markupTool === 'off' &&
-    (zoomPanMode === 'pan' || (zoomPanMode === 'auto' && isZoomedIn));
+    (spacePanHeld || !frameInteractUnlocked);
 
   const applyScrollPosition = useCallback(
     (left: number, top: number) => {
@@ -511,8 +540,19 @@ export function CanvasDriveViewer({
     [tab.id, updateTabViewState]
   );
 
-  // Register persistent Drive viewport slot (zero-reload across Split / Focus / Float)
+  // Unmount-only slot teardown so zoom/scroll/focus updates NEVER flash or teleport the Drive iframe
   useEffect(() => {
+    return () => {
+      registerWebDriveSlot(tab.id, null);
+    };
+  }, [tab.id]);
+
+  // Register & update persistent Drive viewport slot in-place (zero-reload & zero-flash across zoom/scroll/focus)
+  useEffect(() => {
+    if (disablePortalSlot) {
+      registerWebDriveSlot(tab.id, null);
+      return;
+    }
     const el = slotHostRef.current;
     if (!el || !showLiveFrame) {
       registerWebDriveSlot(tab.id, null);
@@ -543,14 +583,12 @@ export function CanvasDriveViewer({
         );
         updateTabViewState(tab.id, { docScrollX: scrollLeft, docScrollY: scrollTop });
       },
-      initialScrollLeft: savedView?.docScrollX,
-      initialScrollTop: savedView?.docScrollY,
+      initialScrollLeft: scrollOffsetRef.current.left,
+      initialScrollTop: scrollOffsetRef.current.top,
     });
     notifyWebDriveSlotsLayoutMoved();
-    return () => {
-      registerWebDriveSlot(tab.id, null);
-    };
   }, [
+    disablePortalSlot,
     tab.id,
     tab.title,
     driveInfo.displayLabel,
@@ -563,14 +601,12 @@ export function CanvasDriveViewer({
     markupTool,
     isGestureLayerActive,
     updateTabViewState,
-    savedView?.docScrollX,
-    savedView?.docScrollY,
   ]);
 
   // Measure slotHostRef rect so our portal overlay (Zoom/Pan + Markup Canvas + Comfort Tint)
   // always renders CLEANLY ABOVE PersistentWebDriveLayer (never buried behind the iframe!)
   useEffect(() => {
-    if (!showLiveFrame || portalOccluded) {
+    if (!showLiveFrame || portalOccluded || disablePortalSlot) {
       setOverlayRect(null);
       return;
     }
@@ -671,11 +707,10 @@ export function CanvasDriveViewer({
     const curZoom = zoomRef.current;
     const activePage = pageNumberRef.current;
     const { left: sLeft, top: sTop } = scrollOffsetRef.current;
-    for (const stroke of markupDataRef.current.strokes) {
-      if ((stroke.page ?? 1) !== activePage) continue;
+    for (const stroke of pageMarkupBucketRef.current.strokes) {
       drawSmoothStrokeOnCanvas(ctx, stroke, overlayRect.width, overlayRect.height, sLeft, sTop, curZoom);
     }
-    if (liveStrokeRef.current && (liveStrokeRef.current.page ?? 1) === activePage) {
+    if (liveStrokeRef.current && (liveStrokeRef.current.page ?? activePage) === activePage) {
       drawSmoothStrokeOnCanvas(
         ctx,
         liveStrokeRef.current,
@@ -690,36 +725,108 @@ export function CanvasDriveViewer({
 
   useEffect(() => {
     redrawMarkupCanvas();
-  }, [redrawMarkupCanvas, markupData, pageNumber, zoom, scrollOffset, overlayRect]);
+  }, [redrawMarkupCanvas, pageMarkupBucket, pageNumber, zoom, scrollOffset, overlayRect]);
 
   const handleStepPage = useCallback(
     (direction: 'prev' | 'next') => {
       setPendingPinPos(null);
+      setPageJumpEditing(false);
       setPageNumber((prev) => (direction === 'next' ? prev + 1 : Math.max(1, prev - 1)));
       getWebDriveController(tab.id)?.stepScrollPage(direction);
     },
     [tab.id]
   );
 
-  const handleZoomDelta = useCallback(
-    (delta: number) => {
-      setZoom((prev) => {
-        const next = clampDriveZoom(prev + delta);
-        if (next <= 1.01) {
-          applyScrollPosition(0, 0);
-          if (zoomPanMode === 'interact') setZoomPanMode('auto');
-        }
-        return next;
+  const handleJumpToPage = useCallback((targetPage: number) => {
+    const safePage = Math.max(1, Math.min(9999, Math.floor(targetPage)));
+    setPendingPinPos(null);
+    setPageJumpEditing(false);
+    setPageNumber(safePage);
+  }, []);
+
+  const applyAnchoredZoom = useCallback(
+    (targetZoom: number, anchor?: { x: number; y: number }) => {
+      const clampedTarget = clampDriveZoom(targetZoom);
+      const rect = overlayRect || slotHostRef.current?.getBoundingClientRect();
+      const vw = rect && rect.width > 16 ? rect.width : 800;
+      const vh = rect && rect.height > 16 ? rect.height : 600;
+      const anchorX = anchor ? anchor.x : vw * 0.5;
+      const anchorY = anchor ? anchor.y : vh * 0.5;
+
+      const res = computeAnchoredDriveZoom({
+        startZoom: zoomRef.current,
+        targetZoom: clampedTarget,
+        startScrollLeft: scrollOffsetRef.current.left,
+        startScrollTop: scrollOffsetRef.current.top,
+        anchorX,
+        anchorY,
+        viewportWidth: vw,
+        viewportHeight: vh,
+      });
+
+      zoomRef.current = res.zoom;
+      setZoom(res.zoom);
+      setFrameInteractUnlocked(false);
+      window.requestAnimationFrame(() => {
+        applyScrollPosition(res.scrollLeft, res.scrollTop);
       });
     },
-    [applyScrollPosition, zoomPanMode]
+    [overlayRect, applyScrollPosition]
+  );
+
+  const handleZoomDelta = useCallback(
+    (delta: number) => {
+      applyAnchoredZoom(zoomRef.current + delta);
+    },
+    [applyAnchoredZoom]
   );
 
   const handleResetZoom = useCallback(() => {
+    getWebDriveController(tab.id)?.setLiveTransform(null);
+    zoomRef.current = 1;
     setZoom(1);
-    setZoomPanMode('auto');
+    setFrameInteractUnlocked(false);
+    setZoomPopoverOpen(false);
     applyScrollPosition(0, 0);
-  }, [applyScrollPosition]);
+  }, [tab.id, applyScrollPosition]);
+
+  const toggleZoomPopover = useCallback(() => {
+    setZoomPopoverOpen((prev) => {
+      if (prev) return false;
+      const btn = zoomTriggerRef.current;
+      if (btn) {
+        const r = btn.getBoundingClientRect();
+        const menuW = 248;
+        const left = Math.max(10, Math.min(window.innerWidth - menuW - 10, Math.round(r.left + r.width * 0.5 - menuW * 0.5)));
+        const top = Math.min(window.innerHeight - 250, Math.round(r.bottom + 6));
+        setZoomPopoverPos({ left, top });
+      }
+      return true;
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!zoomPopoverOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (
+        (zoomPopoverRef.current && target && zoomPopoverRef.current.contains(target)) ||
+        (zoomTriggerRef.current && target && zoomTriggerRef.current.contains(target))
+      ) {
+        return;
+      }
+      setZoomPopoverOpen(false);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setZoomPopoverOpen(false);
+    };
+    window.addEventListener('pointerdown', onPointerDown, true);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown, true);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [zoomPopoverOpen]);
 
   const handleSwitchDriveUrl = useCallback(
     (e: React.FormEvent) => {
@@ -730,6 +837,13 @@ export function CanvasDriveViewer({
         return;
       }
       const cls = classifyDriveUrl(safe);
+      if (safe !== currentUrl) {
+        clearDriveTabAllMarkup(tab.id);
+        setPageNumber(1);
+        zoomRef.current = 1;
+        setZoom(1);
+        applyScrollPosition(0, 0);
+      }
       setCurrentUrl(safe);
       setUrlDraft(safe);
       setFrameLoaded(false);
@@ -743,7 +857,7 @@ export function CanvasDriveViewer({
       });
       showToast('Drive link updated in viewer.', 'success');
     },
-    [urlDraft, tab.id, tab.title, updateCanvasTabMeta, showToast]
+    [urlDraft, currentUrl, tab.id, tab.title, applyScrollPosition, updateCanvasTabMeta, showToast]
   );
 
   const handleSaveToLibrary = useCallback(() => {
@@ -854,11 +968,12 @@ export function CanvasDriveViewer({
     ]
   );
 
-  // ── Two-Finger Pinch Zoom & One-Finger Pan Handlers ──────────────────────────
+  // ── Freeflow 60fps Two-Finger Pinch + Simultaneous Pan + Natural Interact ────
 
   const handleGesturePointerDown = useCallback(
     (e: React.PointerEvent<HTMLDivElement>) => {
       if (!isGestureLayerActive || !overlayRect) return;
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
       e.preventDefault();
       e.stopPropagation();
       try {
@@ -872,52 +987,74 @@ export function CanvasDriveViewer({
       const pointers = Array.from(activeGesturePointersRef.current.values());
 
       if (pointers.length >= 2) {
-        // Transition cleanly into 2-finger pinch zoom
+        // Cancel any active 1-finger pan/tap cleanly and start GPU pinch + pan at ANY zoom % (incl. 100%)
         panOriginRef.current = null;
+        if (wheelGestureRef.current?.timerId) {
+          window.clearTimeout(wheelGestureRef.current.timerId);
+          wheelGestureRef.current = null;
+        }
+        const mid = computeTwoFingerMidpoint(pointers[0], pointers[1]);
+        const curZoom = zoomRef.current;
+        const geom = computeDriveContentGeometry(curZoom, overlayRect.width, overlayRect.height);
+        const startMidX = mid.x - overlayRect.left;
+        const startMidY = mid.y - overlayRect.top;
+        const originInStageX =
+          startMidX + (geom.scrollable ? scrollOffsetRef.current.left : 0) - geom.offsetX;
+        const originInStageY =
+          startMidY + (geom.scrollable ? scrollOffsetRef.current.top : 0) - geom.offsetY;
+
         pinchOriginRef.current = {
           startDistance: computeTwoFingerDistance(pointers[0], pointers[1]),
-          startZoom: zoomRef.current,
+          startZoom: curZoom,
           startScrollLeft: scrollOffsetRef.current.left,
           startScrollTop: scrollOffsetRef.current.top,
+          startMidX,
+          startMidY,
+          currMidX: startMidX,
+          currMidY: startMidY,
+          originInStageX,
+          originInStageY,
+          lastEffectiveZoom: curZoom,
+          lastRelScale: 1,
+          lastTx: 0,
+          lastTy: 0,
         };
       } else if (pointers.length === 1) {
-        // Check double-tap to quickly zoom 100% <-> 175%
+        // Check double-tap on touch (100% <-> 175%)
         const now = Date.now();
         const prevTap = lastTapRef.current;
-        if (prevTap && now - prevTap.time < 300 && Math.hypot(pt.x - prevTap.x, pt.y - prevTap.y) < 32) {
+        if (
+          e.pointerType !== 'mouse' &&
+          prevTap &&
+          now - prevTap.time < 280 &&
+          Math.hypot(pt.x - prevTap.x, pt.y - prevTap.y) < 32
+        ) {
           lastTapRef.current = null;
-          if (zoomRef.current > 1.05) {
+          if (Math.abs(zoomRef.current - 1) > 0.05) {
             handleResetZoom();
           } else {
-            const next = computePinchZoomTransform({
-              startDistance: 100,
-              currentDistance: 175,
-              startZoom: 1,
-              startScrollLeft: 0,
-              startScrollTop: 0,
-              midpointX: pt.x - overlayRect.left,
-              midpointY: pt.y - overlayRect.top,
-              viewportWidth: overlayRect.width,
-              viewportHeight: overlayRect.height,
+            applyAnchoredZoom(1.75, {
+              x: pt.x - overlayRect.left,
+              y: pt.y - overlayRect.top,
             });
-            setZoom(next.zoom);
-            window.requestAnimationFrame(() => applyScrollPosition(next.scrollLeft, next.scrollTop));
           }
           return;
         }
         lastTapRef.current = { time: now, x: pt.x, y: pt.y };
 
-        // Start 1-finger pan
+        // Start 1-finger pan or click-to-interact detection
         panOriginRef.current = {
           pointerId: e.pointerId,
+          pointerType: e.pointerType,
           startClientX: pt.x,
           startClientY: pt.y,
           startScrollLeft: scrollOffsetRef.current.left,
           startScrollTop: scrollOffsetRef.current.top,
+          moved: false,
         };
       }
     },
-    [isGestureLayerActive, overlayRect, handleResetZoom, applyScrollPosition]
+    [isGestureLayerActive, overlayRect, handleResetZoom, applyAnchoredZoom]
   );
 
   const handleGesturePointerMove = useCallback(
@@ -931,105 +1068,281 @@ export function CanvasDriveViewer({
       if (pointers.length >= 2 && pinchOriginRef.current) {
         const currentDist = computeTwoFingerDistance(pointers[0], pointers[1]);
         const mid = computeTwoFingerMidpoint(pointers[0], pointers[1]);
-        const res = computePinchZoomTransform({
-          startDistance: pinchOriginRef.current.startDistance,
-          currentDistance: currentDist,
-          startZoom: pinchOriginRef.current.startZoom,
-          startScrollLeft: pinchOriginRef.current.startScrollLeft,
-          startScrollTop: pinchOriginRef.current.startScrollTop,
-          midpointX: mid.x - overlayRect.left,
-          midpointY: mid.y - overlayRect.top,
-          viewportWidth: overlayRect.width,
-          viewportHeight: overlayRect.height,
+        const currMidX = mid.x - overlayRect.left;
+        const currMidY = mid.y - overlayRect.top;
+        const pOrigin = pinchOriginRef.current;
+
+        const preview = computeFreeflowPinchPreview({
+          startZoom: pOrigin.startZoom,
+          scaleFactor: currentDist / Math.max(12, pOrigin.startDistance),
+          minZoom: DRIVE_MIN_ZOOM,
+          maxZoom: DRIVE_MAX_ZOOM,
+          originInStageX: pOrigin.originInStageX,
+          originInStageY: pOrigin.originInStageY,
+          panDeltaX: currMidX - pOrigin.startMidX,
+          panDeltaY: currMidY - pOrigin.startMidY,
         });
-        zoomRef.current = res.zoom;
-        setZoom(res.zoom);
-        applyScrollPosition(res.scrollLeft, res.scrollTop);
+
+        pOrigin.currMidX = currMidX;
+        pOrigin.currMidY = currMidY;
+        pOrigin.lastEffectiveZoom = preview.effectiveZoom;
+        pOrigin.lastRelScale = preview.relScale;
+        pOrigin.lastTx = preview.tx;
+        pOrigin.lastTy = preview.ty;
+
+        // Pure GPU transform at 60fps — ZERO React re-renders during pinch!
+        getWebDriveController(tab.id)?.setLiveTransform({
+          relScale: preview.relScale,
+          tx: preview.tx,
+          ty: preview.ty,
+        });
+        if (zoomTriggerRef.current) {
+          zoomTriggerRef.current.textContent = `${Math.round(preview.effectiveZoom * 100)}%`;
+        }
         return;
       }
 
       if (pointers.length === 1 && panOriginRef.current && panOriginRef.current.pointerId === e.pointerId) {
         const dx = e.clientX - panOriginRef.current.startClientX;
         const dy = e.clientY - panOriginRef.current.startClientY;
-        const nextScroll = computeOneFingerPanScroll({
-          startScrollLeft: panOriginRef.current.startScrollLeft,
-          startScrollTop: panOriginRef.current.startScrollTop,
-          deltaX: dx,
-          deltaY: dy,
-          zoom: zoomRef.current,
-          viewportWidth: overlayRect.width,
-          viewportHeight: overlayRect.height,
-        });
-        applyScrollPosition(nextScroll.scrollLeft, nextScroll.scrollTop);
+        if (Math.hypot(dx, dy) > 5) {
+          panOriginRef.current.moved = true;
+        }
+        if (panOriginRef.current.moved && zoomRef.current > 1.005) {
+          const nextScroll = computeOneFingerPanScroll({
+            startScrollLeft: panOriginRef.current.startScrollLeft,
+            startScrollTop: panOriginRef.current.startScrollTop,
+            deltaX: dx,
+            deltaY: dy,
+            zoom: zoomRef.current,
+            viewportWidth: overlayRect.width,
+            viewportHeight: overlayRect.height,
+          });
+          applyScrollPosition(nextScroll.scrollLeft, nextScroll.scrollTop);
+        }
       }
     },
-    [isGestureLayerActive, overlayRect, applyScrollPosition]
+    [isGestureLayerActive, overlayRect, tab.id, applyScrollPosition]
   );
 
-  const handleGesturePointerEnd = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
-    activeGesturePointersRef.current.delete(e.pointerId);
-    const remaining = Array.from(activeGesturePointersRef.current.entries());
-    if (remaining.length < 2) {
-      pinchOriginRef.current = null;
-    }
-    if (remaining.length === 1) {
-      const [id, pt] = remaining[0];
-      panOriginRef.current = {
-        pointerId: id,
-        startClientX: pt.x,
-        startClientY: pt.y,
-        startScrollLeft: scrollOffsetRef.current.left,
-        startScrollTop: scrollOffsetRef.current.top,
-      };
-    } else if (remaining.length === 0) {
-      panOriginRef.current = null;
-    }
-  }, []);
+  const handleGesturePointerEnd = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      activeGesturePointersRef.current.delete(e.pointerId);
+      const remaining = Array.from(activeGesturePointersRef.current.entries());
 
-  const handleGestureWheel = useCallback(
-    (e: React.WheelEvent<HTMLDivElement>) => {
-      if (!isGestureLayerActive || !overlayRect) return;
-      if (e.ctrlKey || e.metaKey) {
-        e.preventDefault();
-        const factor = e.deltaY < 0 ? 1.12 : 0.89;
-        const res = computePinchZoomTransform({
-          startDistance: 100,
-          currentDistance: 100 * factor,
-          startZoom: zoomRef.current,
+      if (remaining.length < 2 && pinchOriginRef.current) {
+        const settled = pinchOriginRef.current;
+        pinchOriginRef.current = null;
+        getWebDriveController(tab.id)?.setLiveTransform(null);
+
+        if (overlayRect) {
+          const nextGeom = computeDriveContentGeometry(
+            settled.lastEffectiveZoom,
+            overlayRect.width,
+            overlayRect.height
+          );
+          const nextScroll = computeCommittedPinchScroll({
+            originInStageX: settled.originInStageX,
+            originInStageY: settled.originInStageY,
+            relScale: settled.lastRelScale,
+            targetViewportX: settled.currMidX,
+            targetViewportY: settled.currMidY,
+            stagePaddingLeft: 0,
+            stagePaddingTop: 0,
+            nextContentWidth: nextGeom.contentWidth,
+            nextContentHeight: nextGeom.contentHeight,
+            viewportWidth: overlayRect.width,
+            viewportHeight: overlayRect.height,
+          });
+          zoomRef.current = settled.lastEffectiveZoom;
+          setZoom(settled.lastEffectiveZoom);
+          window.requestAnimationFrame(() => {
+            applyScrollPosition(nextScroll.scrollLeft, nextScroll.scrollTop);
+          });
+        }
+      }
+
+      if (remaining.length === 1) {
+        const [id, pt] = remaining[0];
+        panOriginRef.current = {
+          pointerId: id,
+          pointerType: e.pointerType,
+          startClientX: pt.x,
+          startClientY: pt.y,
           startScrollLeft: scrollOffsetRef.current.left,
           startScrollTop: scrollOffsetRef.current.top,
-          midpointX: e.clientX - overlayRect.left,
-          midpointY: e.clientY - overlayRect.top,
-          viewportWidth: overlayRect.width,
-          viewportHeight: overlayRect.height,
+          moved: true,
+        };
+        return;
+      }
+
+      if (remaining.length === 0) {
+        const endedPan = panOriginRef.current;
+        panOriginRef.current = null;
+        // Clean click/tap without drag -> unlock Drive iframe directly so user can click/scroll inside without any mode button
+        if (endedPan && !endedPan.moved && !spacePanHeld) {
+          setFrameInteractUnlocked(true);
+          if (touchUnlockTimerRef.current !== null) {
+            window.clearTimeout(touchUnlockTimerRef.current);
+            touchUnlockTimerRef.current = null;
+          }
+          // On touch devices (which never fire onMouseLeave), re-arm pinch surface after brief interaction window
+          if (endedPan.pointerType !== 'mouse') {
+            touchUnlockTimerRef.current = window.setTimeout(() => {
+              touchUnlockTimerRef.current = null;
+              setFrameInteractUnlocked(false);
+            }, 3500);
+          }
+        }
+      }
+    },
+    [tab.id, overlayRect, applyScrollPosition, spacePanHeld]
+  );
+
+  const gestureSurfaceElRef = useRef<HTMLDivElement | null>(null);
+
+  const hasOverlayRect = Boolean(overlayRect);
+
+  // Smooth 60fps Ctrl/Cmd+Wheel (Trackpad Pinch) working continuously through 100% + natural scroll
+  useEffect(() => {
+    const gestureEl = gestureSurfaceElRef.current;
+    if (!gestureEl || !isGestureLayerActive || !hasOverlayRect) return;
+
+    const commitWheelZoom = () => {
+      const wg = wheelGestureRef.current;
+      const activeRect = overlayRectRef.current;
+      if (!wg || !activeRect) return;
+      wheelGestureRef.current = null;
+      getWebDriveController(tab.id)?.setLiveTransform(null);
+      const nextZ = clampDriveZoom(wg.targetZoom);
+      const nextGeom = computeDriveContentGeometry(nextZ, activeRect.width, activeRect.height);
+      const nextScroll = computeCommittedPinchScroll({
+        originInStageX: wg.originInStageX,
+        originInStageY: wg.originInStageY,
+        relScale: nextZ / wg.startZoom,
+        targetViewportX: wg.anchorViewX,
+        targetViewportY: wg.anchorViewY,
+        stagePaddingLeft: 0,
+        stagePaddingTop: 0,
+        nextContentWidth: nextGeom.contentWidth,
+        nextContentHeight: nextGeom.contentHeight,
+        viewportWidth: activeRect.width,
+        viewportHeight: activeRect.height,
+      });
+      zoomRef.current = nextZ;
+      setZoom(nextZ);
+      window.requestAnimationFrame(() => {
+        applyScrollPosition(nextScroll.scrollLeft, nextScroll.scrollTop);
+      });
+    };
+
+    const onGestureWheel = (e: WheelEvent) => {
+      const activeRect = overlayRectRef.current;
+      if (!activeRect) return;
+      if (e.ctrlKey || e.metaKey) {
+        e.preventDefault();
+        e.stopPropagation();
+        const mult = computeWheelZoomMultiplier(e.deltaY, e.deltaMode);
+        const anchorViewX = e.clientX - activeRect.left;
+        const anchorViewY = e.clientY - activeRect.top;
+
+        if (!wheelGestureRef.current) {
+          const curZ = zoomRef.current;
+          const geom = computeDriveContentGeometry(curZ, activeRect.width, activeRect.height);
+          wheelGestureRef.current = {
+            startZoom: curZ,
+            targetZoom: clampDriveZoom(curZ * mult),
+            originInStageX: anchorViewX + (geom.scrollable ? scrollOffsetRef.current.left : 0) - geom.offsetX,
+            originInStageY: anchorViewY + (geom.scrollable ? scrollOffsetRef.current.top : 0) - geom.offsetY,
+            anchorViewX,
+            anchorViewY,
+            timerId: null,
+          };
+        } else {
+          if (wheelGestureRef.current.timerId !== null) {
+            window.clearTimeout(wheelGestureRef.current.timerId);
+          }
+          wheelGestureRef.current.targetZoom = clampDriveZoom(wheelGestureRef.current.targetZoom * mult);
+          wheelGestureRef.current.anchorViewX = anchorViewX;
+          wheelGestureRef.current.anchorViewY = anchorViewY;
+        }
+
+        const wg = wheelGestureRef.current;
+        const preview = computeFreeflowPinchPreview({
+          startZoom: wg.startZoom,
+          scaleFactor: wg.targetZoom / wg.startZoom,
+          minZoom: DRIVE_MIN_ZOOM,
+          maxZoom: DRIVE_MAX_ZOOM,
+          originInStageX: wg.originInStageX,
+          originInStageY: wg.originInStageY,
+          panDeltaX: 0,
+          panDeltaY: 0,
         });
-        setZoom(res.zoom);
-        applyScrollPosition(res.scrollLeft, res.scrollTop);
-      } else if (zoomRef.current > 1.01) {
+        getWebDriveController(tab.id)?.setLiveTransform({
+          relScale: preview.relScale,
+          tx: preview.tx,
+          ty: preview.ty,
+        });
+        if (zoomTriggerRef.current) {
+          zoomTriggerRef.current.textContent = `${Math.round(preview.effectiveZoom * 100)}%`;
+        }
+        wg.timerId = window.setTimeout(commitWheelZoom, 140);
+      } else if (zoomRef.current > 1.005) {
+        e.preventDefault();
         const nextScroll = computeOneFingerPanScroll({
           startScrollLeft: scrollOffsetRef.current.left,
           startScrollTop: scrollOffsetRef.current.top,
           deltaX: -e.deltaX,
           deltaY: -e.deltaY,
           zoom: zoomRef.current,
-          viewportWidth: overlayRect.width,
-          viewportHeight: overlayRect.height,
+          viewportWidth: activeRect.width,
+          viewportHeight: activeRect.height,
         });
         applyScrollPosition(nextScroll.scrollLeft, nextScroll.scrollTop);
+      } else if (!spacePanHeld) {
+        // Normal vertical wheel at 100% yields seamlessly into Drive iframe scroll
+        setFrameInteractUnlocked(true);
       }
-    },
-    [isGestureLayerActive, overlayRect, applyScrollPosition]
-  );
+    };
+    gestureEl.addEventListener('wheel', onGestureWheel, { passive: false });
+    return () => {
+      if (wheelGestureRef.current?.timerId) {
+        window.clearTimeout(wheelGestureRef.current.timerId);
+        wheelGestureRef.current = null;
+      }
+      gestureEl.removeEventListener('wheel', onGestureWheel);
+    };
+  }, [isGestureLayerActive, hasOverlayRect, tab.id, applyScrollPosition, spacePanHeld]);
+
+  useEffect(() => {
+    const rootEl = driveRootRef.current;
+    if (!rootEl || viewEngine !== 'live') return;
+    const onRootWheel = (e: WheelEvent) => {
+      if (e.ctrlKey || e.metaKey) {
+        e.preventDefault();
+        const rect = overlayRect || slotHostRef.current?.getBoundingClientRect();
+        const mult = computeWheelZoomMultiplier(e.deltaY, e.deltaMode);
+        applyAnchoredZoom(
+          zoomRef.current * mult,
+          rect ? { x: e.clientX - rect.left, y: e.clientY - rect.top } : undefined
+        );
+      }
+    };
+    rootEl.addEventListener('wheel', onRootWheel, { passive: false });
+    return () => {
+      rootEl.removeEventListener('wheel', onRootWheel);
+    };
+  }, [viewEngine, overlayRect, applyAnchoredZoom]);
 
   // ── Upgraded Markup Canvas Handlers (Pen, Highlight, Eraser, Note Pin) ──────
 
   const eraseAtViewportPoint = useCallback(
     (viewportX: number, viewportY: number) => {
       if (!overlayRect) return;
-      const activePage = pageNumberRef.current;
       const radiusPx = getEraserPixelRadius(markupSize);
+      const currentBucket = pageMarkupBucketRef.current;
       const hitStrokeIds = findStrokesHitByEraser({
-        strokes: markupDataRef.current.strokes.filter((s) => (s.page ?? 1) === activePage),
+        strokes: currentBucket.strokes,
         eraserViewportX: viewportX,
         eraserViewportY: viewportY,
         eraserRadiusPx: radiusPx,
@@ -1041,8 +1354,7 @@ export function CanvasDriveViewer({
       });
 
       const hitPinIds = new Set<string>();
-      for (const pin of markupDataRef.current.pins) {
-        if ((pin.page ?? 1) !== activePage) continue;
+      for (const pin of currentBucket.pins) {
         const pPx = contentNormalizedToViewportPx(
           { x: pin.x, y: pin.y },
           overlayRect.width,
@@ -1060,7 +1372,7 @@ export function CanvasDriveViewer({
 
       const shouldRecordUndo = !eraserSnapshotPushedRef.current;
       eraserSnapshotPushedRef.current = true;
-      commitMarkupChange(
+      commitPageMarkupChange(
         (prev) => ({
           strokes: prev.strokes.filter((s) => !hitStrokeIds.has(s.id)),
           pins: prev.pins.filter((p) => !hitPinIds.has(p.id)),
@@ -1068,7 +1380,7 @@ export function CanvasDriveViewer({
         shouldRecordUndo
       );
     },
-    [overlayRect, markupSize, commitMarkupChange]
+    [overlayRect, markupSize, commitPageMarkupChange]
   );
 
   const handleMarkupPointerDown = useCallback(
@@ -1185,10 +1497,10 @@ export function CanvasDriveViewer({
       const finished = liveStrokeRef.current;
       liveStrokeRef.current = null;
       if (finished && finished.points.length >= 1) {
-        commitMarkupChange((prev) => ({ ...prev, strokes: [...prev.strokes, finished] }), true);
+        commitPageMarkupChange((prev) => ({ ...prev, strokes: [...prev.strokes, finished] }), true);
       }
     },
-    [commitMarkupChange]
+    [commitPageMarkupChange]
   );
 
   const handleCommitPin = useCallback(
@@ -1208,61 +1520,38 @@ export function CanvasDriveViewer({
         text: clean,
         createdAt: Date.now(),
       };
-      commitMarkupChange((prev) => ({ ...prev, pins: [...prev.pins, nextPin] }), true);
+      commitPageMarkupChange((prev) => ({ ...prev, pins: [...prev.pins, nextPin] }), true);
       setPendingPinPos(null);
       setPinDraftText('');
-      showToast('Note pin added to Drive page.', 'success');
+      showToast(`Temporary note pin added on Page ${pageNumber}.`, 'success');
     },
-    [pendingPinPos, pinDraftText, pageNumber, commitMarkupChange, showToast]
+    [pendingPinPos, pinDraftText, pageNumber, commitPageMarkupChange, showToast]
   );
 
   const handleUndoMarkup = useCallback(() => {
-    if (undoStack.length > 0) {
-      const previous = undoStack[undoStack.length - 1];
-      setUndoStack((s) => s.slice(0, -1));
-      setRedoStack((r) => [...r.slice(-29), markupDataRef.current]);
-      setMarkupData(previous);
-      saveDriveMarkup(markupKey, previous);
-      return;
-    }
-    if (markupDataRef.current.strokes.length > 0 || markupDataRef.current.pins.length > 0) {
-      commitMarkupChange(
-        (prev) =>
-          prev.strokes.length > 0
-            ? { ...prev, strokes: prev.strokes.slice(0, -1) }
-            : { ...prev, pins: prev.pins.slice(0, -1) },
-        false
-      );
-    }
-  }, [undoStack, markupKey, commitMarkupChange]);
+    undoDriveTabPageMarkup(tab.id, pageNumberRef.current);
+  }, [tab.id]);
 
   const handleRedoMarkup = useCallback(() => {
-    if (redoStack.length === 0) return;
-    const restored = redoStack[redoStack.length - 1];
-    setRedoStack((r) => r.slice(0, -1));
-    setUndoStack((u) => [...u.slice(-29), markupDataRef.current]);
-    setMarkupData(restored);
-    saveDriveMarkup(markupKey, restored);
-  }, [redoStack, markupKey]);
+    redoDriveTabPageMarkup(tab.id, pageNumberRef.current);
+  }, [tab.id]);
 
   const handleClearMarkup = useCallback(() => {
     const activePage = pageNumberRef.current;
-    const hasCurrentPage =
-      markupDataRef.current.strokes.some((s) => (s.page ?? 1) === activePage) ||
-      markupDataRef.current.pins.some((p) => (p.page ?? 1) === activePage);
-    if (!hasCurrentPage) return;
-    commitMarkupChange(
-      (prev) => ({
-        strokes: prev.strokes.filter((s) => (s.page ?? 1) !== activePage),
-        pins: prev.pins.filter((p) => (p.page ?? 1) !== activePage),
-      }),
-      true
-    );
-    showToast(`Cleared Drive Page ${activePage} annotations.`, 'info');
-  }, [commitMarkupChange, showToast]);
+    if (clearDriveTabPageMarkup(tab.id, activePage)) {
+      showToast(`Cleared temporary markup on Page ${activePage}.`, 'info');
+    }
+  }, [tab.id, showToast]);
+
+  const handleClearAllSessionMarkup = useCallback(() => {
+    if (clearDriveTabAllMarkup(tab.id)) {
+      showToast('Cleared all temporary Drive markup for this window.', 'info');
+    }
+  }, [tab.id, showToast]);
 
   const handleExportPinsToNote = useCallback(() => {
-    if (markupData.pins.length === 0) return;
+    const pinsToExport = getDriveTabAllPins(tab.id);
+    if (pinsToExport.length === 0) return;
     let targetNoteId = selectedNoteId;
     if (!targetNoteId || !notes.some((n) => n.id === targetNoteId)) {
       const created = createAndOpenNoteInCanvas(
@@ -1274,7 +1563,7 @@ export function CanvasDriveViewer({
       targetNoteId = created.id;
       setSelectedNoteId(created.id);
     }
-    const syntheticMarks: PdfHighlightAnnotation[] = markupData.pins.map((p) => ({
+    const syntheticMarks: PdfHighlightAnnotation[] = pinsToExport.map((p) => ({
       id: p.id,
       page: p.page || 1,
       kind: 'sticky',
@@ -1293,9 +1582,9 @@ export function CanvasDriveViewer({
     });
     if (!html) return;
     appendHtmlToNote(targetNoteId, html);
-    showToast(`Exported ${markupData.pins.length} Drive note pin(s) to study note.`, 'success');
+    showToast(`Exported ${pinsToExport.length} Drive note pin(s) to study note.`, 'success');
   }, [
-    markupData.pins,
+    tab.id,
     selectedNoteId,
     notes,
     createAndOpenNoteInCanvas,
@@ -1328,6 +1617,10 @@ export function CanvasDriveViewer({
       if (!insideDrive) return;
 
       if (e.key === 'Escape') {
+        if (zoomPopoverOpen) {
+          setZoomPopoverOpen(false);
+          return;
+        }
         if (pendingPinPos) {
           setPendingPinPos(null);
           return;
@@ -1338,6 +1631,13 @@ export function CanvasDriveViewer({
         }
         return;
       }
+
+      if (e.code === 'Space' && !e.repeat && markupTool === 'off') {
+        e.preventDefault();
+        setSpacePanHeld(true);
+        return;
+      }
+
       if ((e.ctrlKey || e.metaKey) && !e.altKey) {
         const key = e.key.toLowerCase();
         if (key === 'z' && !e.shiftKey) {
@@ -1346,12 +1646,64 @@ export function CanvasDriveViewer({
         } else if ((key === 'z' && e.shiftKey) || key === 'y') {
           e.preventDefault();
           handleRedoMarkup();
+        } else if (key === '=' || key === '+') {
+          e.preventDefault();
+          handleZoomDelta(0.25);
+        } else if (key === '-' || key === '_') {
+          e.preventDefault();
+          handleZoomDelta(-0.25);
+        } else if (key === '0') {
+          e.preventDefault();
+          handleResetZoom();
+        }
+        return;
+      }
+
+      if (!e.ctrlKey && !e.metaKey && !e.altKey) {
+        if (e.key === '+' || e.key === '=') {
+          e.preventDefault();
+          handleZoomDelta(0.25);
+        } else if (e.key === '-' || e.key === '_') {
+          e.preventDefault();
+          handleZoomDelta(-0.25);
+        } else if (e.key === '0') {
+          e.preventDefault();
+          handleResetZoom();
+        } else if (e.key === 'PageDown') {
+          e.preventDefault();
+          handleStepPage('next');
+        } else if (e.key === 'PageUp') {
+          e.preventDefault();
+          handleStepPage('prev');
         }
       }
     };
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.code === 'Space') {
+        setSpacePanHeld(false);
+      }
+    };
+    const onBlur = () => setSpacePanHeld(false);
     window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activeSection, viewEngine, pendingPinPos, markupTool, handleUndoMarkup, handleRedoMarkup]);
+    window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', onBlur);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', onBlur);
+    };
+  }, [
+    activeSection,
+    viewEngine,
+    pendingPinPos,
+    zoomPopoverOpen,
+    markupTool,
+    handleUndoMarkup,
+    handleRedoMarkup,
+    handleZoomDelta,
+    handleResetZoom,
+    handleStepPage,
+  ]);
 
   const ttsPlainTextPages = useMemo(() => {
     if (proxyDoc?.extractedText) {
@@ -1360,12 +1712,12 @@ export function CanvasDriveViewer({
         .map((chunk) => chunk.trim())
         .filter(Boolean);
     }
-    const pinTexts = markupData.pins.map((p) => `Page ${p.page} note: ${p.text}`);
+    const pinTexts = allSessionPins.map((p) => `Page ${p.page} note: ${p.text}`);
     const fallback = [captureText.trim(), ...pinTexts].filter(Boolean);
     return fallback.length > 0
       ? fallback
       : [`${tab.title || driveInfo.displayLabel}. Paste excerpts into Drive Capture to listen aloud.`];
-  }, [proxyDoc?.extractedText, markupData.pins, captureText, tab.title, driveInfo.displayLabel]);
+  }, [proxyDoc?.extractedText, allSessionPins, captureText, tab.title, driveInfo.displayLabel]);
 
   const comfortTintClass =
     comfortMode === 'warm'
@@ -1374,39 +1726,37 @@ export function CanvasDriveViewer({
         ? 'bg-slate-950/28'
         : '';
 
-  const pageStrokes = useMemo(
-    () => markupData.strokes.filter((s) => (s.page ?? 1) === pageNumber),
-    [markupData.strokes, pageNumber]
-  );
-  const pagePins = useMemo(
-    () => markupData.pins.filter((p) => (p.page ?? 1) === pageNumber),
-    [markupData.pins, pageNumber]
-  );
+  const pageStrokes = pageMarkupBucket.strokes;
+  const pagePins = pageMarkupBucket.pins;
+  const canUndoPage = pageMarkupBucket.undoStack.length > 0 || pageStrokes.length > 0 || pagePins.length > 0;
+  const canRedoPage = pageMarkupBucket.redoStack.length > 0;
   const hasPageMarkup = pageStrokes.length > 0 || pagePins.length > 0;
-  const hasAnyMarkup = markupData.strokes.length > 0 || markupData.pins.length > 0;
+  const hasAnySessionMarkup = totalMarkupCounts.totalStrokes > 0 || totalMarkupCounts.totalPins > 0;
   const eraserRadiusPx = getEraserPixelRadius(markupSize);
 
   const shouldRenderPortal =
     Boolean(overlayRect) &&
     showLiveFrame &&
     !portalOccluded &&
-    (comfortMode !== 'original' ||
-      isGestureLayerActive ||
-      isZoomedIn ||
-      markupTool !== 'off' ||
-      hasPageMarkup);
+    (comfortMode !== 'original' || isGestureLayerActive || markupTool !== 'off' || hasPageMarkup);
 
   return (
     <div
       ref={driveRootRef}
+      onMouseLeave={() => {
+        if (frameInteractUnlocked) setFrameInteractUnlocked(false);
+      }}
       data-testid="canvas-drive-viewer"
       data-drive-tab-id={tab.id}
       data-drive-page={pageNumber}
       data-drive-zoom={zoom.toFixed(2)}
       data-drive-gesture-active={isGestureLayerActive ? 'true' : 'false'}
       data-drive-markup-tool={markupTool}
+      data-drive-markup-storage="session-temp"
       data-drive-stroke-count={pageStrokes.length}
-      data-drive-total-stroke-count={markupData.strokes.length}
+      data-drive-pin-count={pagePins.length}
+      data-drive-total-stroke-count={totalMarkupCounts.totalStrokes}
+      data-drive-marked-pages={markedPages.map((m) => m.page).join(',')}
       className="h-full w-full flex flex-col bg-[var(--theme-bg-base)] text-[var(--theme-text-primary)] overflow-hidden select-none"
     >
       {/* Dedicated Drive Studio Control Bar */}
@@ -1475,20 +1825,71 @@ export function CanvasDriveViewer({
             <div className="shrink-0 inline-flex items-center rounded-md border border-[var(--theme-border)] bg-[var(--theme-bg-base)]">
               <button
                 type="button"
+                data-testid="drive-viewer-page-prev"
                 onClick={() => handleStepPage('prev')}
-                title="Previous page"
+                title="Previous page (PageUp)"
                 aria-label="Previous page"
                 className="h-7 w-5 inline-flex items-center justify-center hover:bg-[var(--theme-bg-elevated)] text-[var(--theme-text-secondary)] cursor-pointer"
               >
                 <ChevronLeft className="w-3.5 h-3.5" />
               </button>
-              <span className="px-1 text-[11px] font-mono tabular-nums text-[var(--theme-text-primary)]">
-                P{pageNumber}
-              </span>
+              {pageJumpEditing ? (
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    const parsed = Number.parseInt(pageJumpDraft, 10);
+                    if (Number.isFinite(parsed) && parsed >= 1) {
+                      handleJumpToPage(parsed);
+                    } else {
+                      setPageJumpEditing(false);
+                    }
+                  }}
+                  className="inline-flex items-center"
+                >
+                  <input
+                    type="number"
+                    min={1}
+                    max={9999}
+                    autoFocus
+                    data-testid="drive-viewer-page-jump-input"
+                    value={pageJumpDraft}
+                    onChange={(e) => setPageJumpDraft(e.target.value)}
+                    onBlur={() => {
+                      const parsed = Number.parseInt(pageJumpDraft, 10);
+                      if (Number.isFinite(parsed) && parsed >= 1) {
+                        handleJumpToPage(parsed);
+                      } else {
+                        setPageJumpEditing(false);
+                      }
+                    }}
+                    className="w-11 h-6 px-1 text-center text-[11px] font-mono tabular-nums bg-[var(--theme-bg-surface)] text-[var(--theme-text-primary)] focus:outline-none select-text"
+                  />
+                </form>
+              ) : (
+                <button
+                  type="button"
+                  data-testid="drive-viewer-page-indicator"
+                  onClick={() => {
+                    setPageJumpDraft(String(pageNumber));
+                    setPageJumpEditing(true);
+                  }}
+                  title="Click to jump to a specific page (markup is stored per page)"
+                  className="px-1.5 h-7 text-[11px] font-mono tabular-nums text-[var(--theme-text-primary)] hover:bg-[var(--theme-bg-elevated)] cursor-pointer inline-flex items-center gap-1"
+                >
+                  <span>P{pageNumber}</span>
+                  {hasPageMarkup && (
+                    <span
+                      className="w-1.5 h-1.5 rounded-full bg-amber-500"
+                      title={`Page ${pageNumber} has temporary markup`}
+                    />
+                  )}
+                </button>
+              )}
               <button
                 type="button"
+                data-testid="drive-viewer-page-next"
                 onClick={() => handleStepPage('next')}
-                title="Next page"
+                title="Next page (PageDown)"
                 aria-label="Next page"
                 className="h-7 w-5 inline-flex items-center justify-center hover:bg-[var(--theme-bg-elevated)] text-[var(--theme-text-secondary)] cursor-pointer"
               >
@@ -1500,60 +1901,39 @@ export function CanvasDriveViewer({
               <button
                 type="button"
                 data-testid="drive-viewer-zoom-out"
-                onClick={() => handleZoomDelta(-0.2)}
-                title="Zoom out"
+                onClick={() => handleZoomDelta(-0.25)}
+                disabled={zoom <= DRIVE_MIN_ZOOM + 0.001}
+                title="Zoom out (-)"
                 aria-label="Zoom out"
-                className="h-7 w-5 inline-flex items-center justify-center hover:bg-[var(--theme-bg-elevated)] text-[var(--theme-text-secondary)] cursor-pointer"
+                className="h-7 w-6 inline-flex items-center justify-center hover:bg-[var(--theme-bg-elevated)] text-[var(--theme-text-secondary)] disabled:opacity-35 cursor-pointer"
               >
-                <ZoomOut className="w-3 h-3" />
+                <ZoomOut className="w-3.5 h-3.5" />
               </button>
               <button
+                ref={zoomTriggerRef}
                 type="button"
-                data-testid="drive-viewer-zoom-reset"
-                onClick={handleResetZoom}
-                title="Reset zoom to 100%"
-                className="px-1 h-7 text-[10px] font-mono tabular-nums text-[var(--theme-text-primary)] hover:bg-[var(--theme-bg-elevated)] cursor-pointer"
+                data-testid="drive-viewer-zoom-preset-trigger"
+                onClick={toggleZoomPopover}
+                onDoubleClick={handleResetZoom}
+                title="Click for zoom presets & slider · Double-click to reset to 100%"
+                className={`px-1.5 h-7 text-[11px] font-mono tabular-nums hover:bg-[var(--theme-bg-elevated)] cursor-pointer transition-colors ${
+                  isZoomChanged ? 'text-sky-500 font-bold' : 'text-[var(--theme-text-primary)]'
+                }`}
               >
                 {Math.round(zoom * 100)}%
               </button>
               <button
                 type="button"
                 data-testid="drive-viewer-zoom-in"
-                onClick={() => handleZoomDelta(0.2)}
-                title="Zoom in"
+                onClick={() => handleZoomDelta(0.25)}
+                disabled={zoom >= DRIVE_MAX_ZOOM - 0.001}
+                title="Zoom in (+)"
                 aria-label="Zoom in"
-                className="h-7 w-5 inline-flex items-center justify-center hover:bg-[var(--theme-bg-elevated)] text-[var(--theme-text-secondary)] cursor-pointer"
+                className="h-7 w-6 inline-flex items-center justify-center hover:bg-[var(--theme-bg-elevated)] text-[var(--theme-text-secondary)] disabled:opacity-35 cursor-pointer"
               >
-                <ZoomIn className="w-3 h-3" />
+                <ZoomIn className="w-3.5 h-3.5" />
               </button>
             </div>
-
-            {/* Pinch-Zoom & 1-Finger Pan Gesture Toggle */}
-            <button
-              type="button"
-              data-testid="drive-viewer-zoom-pan-toggle"
-              onClick={() => {
-                setMarkupTool('off');
-                setZoomPanMode((prev) => {
-                  if (prev === 'pan') return isZoomedIn ? 'interact' : 'auto';
-                  if (prev === 'auto' && isZoomedIn) return 'interact';
-                  return 'pan';
-                });
-              }}
-              title={
-                isGestureLayerActive
-                  ? 'Zoom/Pan Gesture Mode ON (2-finger pinch zoom & 1-finger pan). Click to interact directly with Drive.'
-                  : 'Enable 2-finger pinch zoom & 1-finger pan mode'
-              }
-              className={`shrink-0 h-7 px-2 rounded-md border text-[11px] font-semibold inline-flex items-center gap-1 transition-colors cursor-pointer ${
-                isGestureLayerActive
-                  ? 'border-sky-500/60 bg-sky-500/15 text-sky-500'
-                  : 'border-[var(--theme-border)] bg-[var(--theme-bg-base)] text-[var(--theme-text-secondary)] hover:text-[var(--theme-text-primary)]'
-              }`}
-            >
-              <Hand className="w-3.5 h-3.5" />
-              <span className="hidden xl:inline">{isGestureLayerActive ? 'Pan/Zoom' : 'Zoom Mode'}</span>
-            </button>
 
             {/* Reading Comfort Selector */}
             <div className="shrink-0 inline-flex items-center rounded-md border border-[var(--theme-border)] bg-[var(--theme-bg-base)] p-0.5">
@@ -1731,9 +2111,9 @@ export function CanvasDriveViewer({
       {viewEngine === 'live' && markupTool !== 'off' && (
         <div
           data-testid="drive-viewer-markup-toolbar"
-          className="shrink-0 px-3 py-1.5 border-b border-[var(--theme-border)] bg-[var(--theme-bg-elevated)] flex items-center gap-2 flex-wrap"
+          className="shrink-0 px-2.5 py-1.5 border-b border-[var(--theme-border)] bg-[var(--theme-bg-elevated)] flex items-center gap-1.5 flex-nowrap overflow-x-auto no-scrollbar"
         >
-          <span className="text-[11px] font-semibold text-[var(--theme-text-secondary)]">Markup:</span>
+          <span className="text-[11px] font-semibold text-[var(--theme-text-secondary)] shrink-0">Markup:</span>
           {(
             [
               { id: 'pen', label: 'Pen', icon: Pencil },
@@ -1750,7 +2130,7 @@ export function CanvasDriveViewer({
                 setMarkupTool(id);
                 if (id !== 'eraser') setEraserCursor(null);
               }}
-              className={`h-6 px-2 rounded text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer transition-colors ${
+              className={`shrink-0 whitespace-nowrap h-6 px-2 rounded text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer transition-colors ${
                 markupTool === id
                   ? 'bg-[var(--theme-accent)] text-white'
                   : 'bg-[var(--theme-bg-surface)] text-[var(--theme-text-secondary)] border border-[var(--theme-border)] hover:text-[var(--theme-text-primary)]'
@@ -1763,7 +2143,7 @@ export function CanvasDriveViewer({
 
           {/* Stroke / Eraser Size Selector */}
           {markupTool !== 'pin' && (
-            <div className="inline-flex items-center rounded border border-[var(--theme-border)] bg-[var(--theme-bg-surface)] p-0.5 ml-0.5">
+            <div className="shrink-0 inline-flex items-center rounded border border-[var(--theme-border)] bg-[var(--theme-bg-surface)] p-0.5 ml-0.5">
               {(
                 [
                   { id: 'sm', label: 'S' },
@@ -1791,7 +2171,7 @@ export function CanvasDriveViewer({
 
           {/* Color Swatches (for Pen & Highlight) */}
           {(markupTool === 'pen' || markupTool === 'highlight') && (
-            <div className="inline-flex items-center gap-1 ml-0.5">
+            <div className="shrink-0 inline-flex items-center gap-1 ml-0.5">
               {MARKUP_SWATCHES.map((swatch) => (
                 <button
                   key={swatch}
@@ -1807,15 +2187,52 @@ export function CanvasDriveViewer({
             </div>
           )}
 
-          <div className="flex-1" />
+          <div className="flex-1 min-w-[8px]" />
+
+          {/* Per-Page Temporary Session Badge + Marked Pages Quick-Jump */}
+          <span
+            data-testid="drive-markup-temp-badge"
+            title="Per-page temporary markup — stored in memory only while this Drive window stays open in Canvas Study"
+            className="shrink-0 whitespace-nowrap h-6 px-2 rounded border border-amber-500/30 bg-amber-500/10 text-amber-600 dark:text-amber-300 text-[10px] font-semibold inline-flex items-center gap-1"
+          >
+            P{pageNumber} · Temp
+          </span>
+
+          {markedPages.length > 0 && (
+            <div
+              data-testid="drive-markup-pages-strip"
+              className="shrink-0 inline-flex items-center gap-1 max-w-[180px] overflow-x-auto no-scrollbar"
+            >
+              {markedPages.map((mp) => {
+                const count = mp.strokeCount + mp.pinCount;
+                const active = mp.page === pageNumber;
+                return (
+                  <button
+                    key={mp.page}
+                    type="button"
+                    data-testid={`drive-markup-page-pill-${mp.page}`}
+                    onClick={() => handleJumpToPage(mp.page)}
+                    title={`Jump to Page ${mp.page} (${mp.strokeCount} strokes, ${mp.pinCount} pins)`}
+                    className={`shrink-0 h-5 px-1.5 rounded text-[10px] font-mono font-semibold cursor-pointer transition-colors ${
+                      active
+                        ? 'bg-[var(--theme-accent)] text-white'
+                        : 'border border-[var(--theme-border)] bg-[var(--theme-bg-surface)] text-[var(--theme-text-secondary)] hover:text-[var(--theme-text-primary)]'
+                    }`}
+                  >
+                    P{mp.page}·{count}
+                  </button>
+                );
+              })}
+            </div>
+          )}
 
           <button
             type="button"
             data-testid="drive-markup-undo"
             onClick={handleUndoMarkup}
-            disabled={undoStack.length === 0 && !hasAnyMarkup}
-            title="Undo markup"
-            className="h-6 px-2 rounded border border-[var(--theme-border)] bg-[var(--theme-bg-surface)] text-[11px] font-medium inline-flex items-center gap-1 disabled:opacity-40 cursor-pointer"
+            disabled={!canUndoPage}
+            title={`Undo on Page ${pageNumber} (Ctrl+Z)`}
+            className="shrink-0 whitespace-nowrap h-6 px-2 rounded border border-[var(--theme-border)] bg-[var(--theme-bg-surface)] text-[11px] font-medium inline-flex items-center gap-1 disabled:opacity-40 cursor-pointer"
           >
             <Undo2 className="w-3 h-3" />
             Undo
@@ -1824,9 +2241,9 @@ export function CanvasDriveViewer({
             type="button"
             data-testid="drive-markup-redo"
             onClick={handleRedoMarkup}
-            disabled={redoStack.length === 0}
-            title="Redo markup"
-            className="h-6 px-2 rounded border border-[var(--theme-border)] bg-[var(--theme-bg-surface)] text-[11px] font-medium inline-flex items-center gap-1 disabled:opacity-40 cursor-pointer"
+            disabled={!canRedoPage}
+            title={`Redo on Page ${pageNumber} (Ctrl+Shift+Z)`}
+            className="shrink-0 whitespace-nowrap h-6 px-2 rounded border border-[var(--theme-border)] bg-[var(--theme-bg-surface)] text-[11px] font-medium inline-flex items-center gap-1 disabled:opacity-40 cursor-pointer"
           >
             <Redo2 className="w-3 h-3" />
             Redo
@@ -1837,18 +2254,29 @@ export function CanvasDriveViewer({
             onClick={handleClearMarkup}
             disabled={!hasPageMarkup}
             title={`Clear strokes & pins on Page ${pageNumber}`}
-            className="h-6 px-2 rounded border border-red-500/30 bg-red-500/10 text-red-500 text-[11px] font-medium inline-flex items-center gap-1 disabled:opacity-40 cursor-pointer"
+            className="shrink-0 whitespace-nowrap h-6 px-2 rounded border border-red-500/30 bg-red-500/10 text-red-500 text-[11px] font-medium inline-flex items-center gap-1 disabled:opacity-40 cursor-pointer"
           >
             <Trash2 className="w-3 h-3" />
             Clear P{pageNumber}
           </button>
+          {hasAnySessionMarkup && markedPages.length > 1 && (
+            <button
+              type="button"
+              data-testid="drive-markup-clear-all"
+              onClick={handleClearAllSessionMarkup}
+              title="Clear temporary markup across all pages in this Drive window"
+              className="shrink-0 whitespace-nowrap h-6 px-2 rounded border border-red-500/25 bg-transparent hover:bg-red-500/10 text-red-500 text-[10px] font-semibold cursor-pointer"
+            >
+              Clear All ({markedPages.length}p)
+            </button>
+          )}
           <button
             type="button"
             onClick={() => {
               setMarkupTool('off');
               setEraserCursor(null);
             }}
-            className="h-6 px-2 rounded bg-[var(--theme-bg-base)] border border-[var(--theme-border)] text-[11px] font-semibold cursor-pointer"
+            className="shrink-0 whitespace-nowrap h-6 px-2 rounded bg-[var(--theme-bg-base)] border border-[var(--theme-border)] text-[11px] font-semibold cursor-pointer"
           >
             Done
           </button>
@@ -1984,11 +2412,30 @@ export function CanvasDriveViewer({
             <div className="h-full w-full relative">
               {/* Persistent WebDriveLayer mounts into this exact bounding rect */}
               <div ref={slotHostRef} className="h-full w-full relative bg-[var(--theme-bg-base)]">
-                {!frameLoaded && (
-                  <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 pointer-events-none text-[var(--theme-text-muted)]">
-                    <DriveIcon className="w-7 h-7 text-emerald-500/75" />
-                    <span className="text-xs font-medium">Loading {driveInfo.displayLabel}…</span>
+                {disablePortalSlot ? (
+                  <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 p-4 text-center text-[var(--theme-text-muted)]">
+                    <DriveIcon className="w-7 h-7 text-emerald-500/80" />
+                    <span className="text-xs font-semibold text-[var(--theme-text-primary)] truncate max-w-[240px]">
+                      {tab.title || driveInfo.displayLabel}
+                    </span>
+                    <span className="text-[11px]">Active live on your Split / Floating stage</span>
+                    {onFocusInStage && (
+                      <button
+                        type="button"
+                        onClick={onFocusInStage}
+                        className="mt-1 px-3 py-1 rounded-lg bg-[var(--theme-accent)] text-white text-[11px] font-semibold cursor-pointer"
+                      >
+                        Focus in Stage
+                      </button>
+                    )}
                   </div>
+                ) : (
+                  !frameLoaded && (
+                    <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 pointer-events-none text-[var(--theme-text-muted)]">
+                      <DriveIcon className="w-7 h-7 text-emerald-500/75" />
+                      <span className="text-xs font-medium">Loading {driveInfo.displayLabel}…</span>
+                    </div>
+                  )
                 )}
               </div>
             </div>
@@ -2068,11 +2515,11 @@ export function CanvasDriveViewer({
                 </button>
               </div>
 
-              {markupData.pins.length > 0 && (
+              {allSessionPins.length > 0 && (
                 <div className="pt-2 border-t border-[var(--theme-border)] space-y-2">
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-[11px] font-semibold text-[var(--theme-text-secondary)]">
-                      Pinned Notes ({markupData.pins.length})
+                      Temp Session Pins ({allSessionPins.length})
                     </span>
                     <button
                       type="button"
@@ -2084,13 +2531,19 @@ export function CanvasDriveViewer({
                     </button>
                   </div>
                   <div className="space-y-1.5">
-                    {markupData.pins.map((pin) => (
+                    {allSessionPins.map((pin) => (
                       <div
                         key={pin.id}
                         className="p-2 rounded-md border border-[var(--theme-border)] bg-[var(--theme-bg-base)] text-xs space-y-1"
                       >
                         <div className="flex items-center justify-between text-[10px] text-[var(--theme-text-muted)]">
-                          <span className="font-mono">Page {pin.page}</span>
+                          <button
+                            type="button"
+                            onClick={() => handleJumpToPage(pin.page)}
+                            className="font-mono hover:text-[var(--theme-accent)] cursor-pointer"
+                          >
+                            Page {pin.page}
+                          </button>
                           <button
                             type="button"
                             onClick={() => setCaptureText((prev) => (prev ? `${prev}\n${pin.text}` : pin.text))}
@@ -2124,7 +2577,7 @@ export function CanvasDriveViewer({
               top: `${overlayRect.top}px`,
               width: `${overlayRect.width}px`,
               height: `${overlayRect.height}px`,
-              zIndex: slotZIndex + 2,
+              zIndex: slotZIndex + 1,
               clipPath: overlayRect.clipPath,
               opacity: slotOpacity,
               pointerEvents: 'none',
@@ -2139,12 +2592,12 @@ export function CanvasDriveViewer({
             {/* Two-Finger Pinch-Zoom & One-Finger Pan Gesture Capture Surface */}
             {isGestureLayerActive && (
               <div
+                ref={gestureSurfaceElRef}
                 data-testid="drive-viewer-gesture-surface"
                 onPointerDown={handleGesturePointerDown}
                 onPointerMove={handleGesturePointerMove}
                 onPointerUp={handleGesturePointerEnd}
                 onPointerCancel={handleGesturePointerEnd}
-                onWheel={handleGestureWheel}
                 style={{ touchAction: 'none' }}
                 className={`absolute inset-0 pointer-events-auto ${
                   isZoomedIn ? 'cursor-grab active:cursor-grabbing' : 'cursor-zoom-in'
@@ -2217,7 +2670,7 @@ export function CanvasDriveViewer({
                           <button
                             type="button"
                             onClick={() =>
-                              commitMarkupChange(
+                              commitPageMarkupChange(
                                 (prev) => ({
                                   ...prev,
                                   pins: prev.pins.filter((p) => p.id !== pin.id),
@@ -2249,7 +2702,7 @@ export function CanvasDriveViewer({
                     className="absolute z-40 w-56 p-2.5 rounded-lg border border-[var(--theme-border)] bg-[var(--theme-bg-surface)] shadow-xl space-y-2 pointer-events-auto"
                   >
                     <div className="text-[11px] font-semibold text-[var(--theme-text-primary)]">
-                      Pin Note (P{pageNumber})
+                      Temp Pin Note (P{pageNumber})
                     </div>
                     <input
                       type="text"
@@ -2278,45 +2731,84 @@ export function CanvasDriveViewer({
                 )}
               </div>
             )}
+          </div>,
+          document.body
+        )}
 
-            {/* Floating Zoom Mode HUD Pill (Pinch / 1-Finger Pan / Interact Switch) */}
-            {markupTool === 'off' && (isGestureLayerActive || isZoomedIn) && (
-              <div
-                data-testid="drive-viewer-zoom-hud"
-                className="absolute bottom-3 left-1/2 -translate-x-1/2 pointer-events-auto flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-slate-950/82 text-white border border-white/15 shadow-lg backdrop-blur-md text-[11px]"
-              >
-                <span className="font-mono font-bold text-sky-300">{Math.round(zoom * 100)}%</span>
-                <span className="text-slate-300 hidden sm:inline">
-                  {isGestureLayerActive ? '· 2-finger pinch · 1-finger pan' : '· Interact mode'}
-                </span>
-                <button
-                  type="button"
-                  data-testid="drive-viewer-hud-mode-btn"
-                  onClick={() => setZoomPanMode(isGestureLayerActive ? 'interact' : 'pan')}
-                  className="ml-1 inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-white/12 hover:bg-white/22 text-[10px] font-semibold cursor-pointer"
-                >
-                  {isGestureLayerActive ? (
-                    <>
-                      <MousePointerClick className="w-3 h-3" /> Interact
-                    </>
-                  ) : (
-                    <>
-                      <Hand className="w-3 h-3" /> Pan/Zoom
-                    </>
-                  )}
-                </button>
-                {isZoomedIn && (
+      {/* Zoom Presets & Precision Slider Popover (Portaled strictly above iframes) */}
+      {zoomPopoverOpen &&
+        zoomPopoverPos &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            ref={zoomPopoverRef}
+            data-testid="drive-viewer-zoom-popover"
+            style={{
+              position: 'fixed',
+              left: `${zoomPopoverPos.left}px`,
+              top: `${zoomPopoverPos.top}px`,
+              zIndex: Math.max(slotZIndex + 40, 260),
+            }}
+            className="w-[248px] rounded-xl border border-[var(--theme-border)] bg-[var(--theme-bg-surface)]/98 backdrop-blur-xl shadow-2xl p-3 space-y-2.5 text-[var(--theme-text-primary)]"
+          >
+            <div className="flex items-center justify-between">
+              <span className="text-[11px] font-bold uppercase tracking-wider text-[var(--theme-text-muted)]">
+                Drive Zoom
+              </span>
+              <span className="text-xs font-mono font-bold text-[var(--theme-accent)] tabular-nums">
+                {Math.round(zoom * 100)}%
+              </span>
+            </div>
+
+            <input
+              type="range"
+              data-testid="drive-viewer-zoom-slider"
+              min={Math.round(DRIVE_MIN_ZOOM * 100)}
+              max={Math.round(DRIVE_MAX_ZOOM * 100)}
+              step={5}
+              value={Math.round(zoom * 100)}
+              onChange={(e) => applyAnchoredZoom(Number(e.target.value) / 100)}
+              aria-label="Drive zoom percentage"
+              className="w-full accent-[var(--theme-accent)] cursor-pointer"
+            />
+
+            <div className="grid grid-cols-5 gap-1">
+              {DRIVE_ZOOM_PRESETS.map((preset) => {
+                const active = Math.abs(zoom - preset) < 0.02;
+                return (
                   <button
+                    key={preset}
                     type="button"
-                    data-testid="drive-viewer-hud-reset-btn"
-                    onClick={handleResetZoom}
-                    className="px-2 py-0.5 rounded-full bg-sky-500/80 hover:bg-sky-500 text-white text-[10px] font-bold cursor-pointer"
+                    data-testid={`drive-viewer-zoom-preset-${Math.round(preset * 100)}`}
+                    onClick={() => {
+                      applyAnchoredZoom(preset);
+                      setZoomPopoverOpen(false);
+                    }}
+                    className={`h-7 rounded-md text-[10px] font-mono font-semibold cursor-pointer transition-colors ${
+                      active
+                        ? 'bg-[var(--theme-accent)] text-white'
+                        : 'border border-[var(--theme-border)] bg-[var(--theme-bg-base)] hover:bg-[var(--theme-bg-elevated)] text-[var(--theme-text-secondary)] hover:text-[var(--theme-text-primary)]'
+                    }`}
                   >
-                    Reset
+                    {Math.round(preset * 100)}%
                   </button>
-                )}
-              </div>
-            )}
+                );
+              })}
+            </div>
+
+            <div className="flex items-center justify-between pt-1 border-t border-[var(--theme-border)]/70">
+              <span className="text-[10px] text-[var(--theme-text-muted)]">
+                Keys: + / − / 0 · Hold Space to pan
+              </span>
+              <button
+                type="button"
+                data-testid="drive-viewer-zoom-reset"
+                onClick={handleResetZoom}
+                className="h-6 px-2 rounded-md bg-[var(--theme-bg-elevated)] hover:bg-[var(--theme-accent)] hover:text-white text-[10px] font-semibold cursor-pointer transition-colors"
+              >
+                Fit 100%
+              </button>
+            </div>
           </div>,
           document.body
         )}

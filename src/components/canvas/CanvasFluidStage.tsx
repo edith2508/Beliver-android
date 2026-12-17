@@ -1071,6 +1071,7 @@ export function CanvasFluidStage({
     exitSoloFullScreen,
     focusOpenCanvasSlot,
     hideCanvasTabToIdle,
+    lockedTabSet,
     moveTabBetweenSplitAndFloat,
     onOpenLaunchpad,
     onOpenSyncForTab,
@@ -1080,6 +1081,7 @@ export function CanvasFluidStage({
     setOpenCanvasSplit3Focus,
     switchOpenCanvasSides,
     switchOpenCanvasSlotTab,
+    toggleCanvasTabLock,
     toggleTwoSplitVirtualSpace,
   ]);
 

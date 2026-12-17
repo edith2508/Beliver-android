@@ -438,6 +438,26 @@ export interface InnerBrowserTab {
   createdAt: number;
   /** User Keep-Awake lock protecting this inner tab from warm-freeze deep sleep */
   locked?: boolean;
+  /** Pinned compact tab anchored to the left of the tab strip & protected from bulk close */
+  pinned?: boolean;
+}
+
+export interface ClosedBrowserTabRecord {
+  id: string;
+  title: string;
+  url: string;
+  desktopMode: boolean;
+  zoom: number;
+  closedAt: number;
+}
+
+export interface OmniboxSuggestionItem {
+  id: string;
+  kind: 'open-tab' | 'bookmark' | 'history' | 'quick-site';
+  title: string;
+  url: string;
+  subtitle: string;
+  innerTabId?: string;
 }
 
 export interface InnerBrowserPaneState {
@@ -744,6 +764,7 @@ export function readBrowserPaneTabs(
               zoom: typeof t.zoom === 'number' ? Math.max(0.5, Math.min(2.2, t.zoom)) : 1,
               createdAt: typeof t.createdAt === 'number' ? t.createdAt : Date.now(),
               locked: Boolean(t.locked),
+              pinned: Boolean(t.pinned),
             };
           });
         if (sanitizedTabs.length > 0) {
@@ -1134,17 +1155,204 @@ export function duplicateInnerBrowserTab(
 export function closeOtherInnerBrowserTabs(
   state: InnerBrowserPaneState,
   keepInnerTabId: string
-): { nextState: InnerBrowserPaneState; closedTabIds: string[] } {
+): { nextState: InnerBrowserPaneState; closedTabIds: string[]; closedTabs: InnerBrowserTab[] } {
   const keep = state.tabs.find((t) => t.id === keepInnerTabId);
-  if (!keep) return { nextState: state, closedTabIds: [] };
-  const closedTabIds = state.tabs.filter((t) => t.id !== keepInnerTabId).map((t) => t.id);
+  if (!keep) return { nextState: state, closedTabIds: [], closedTabs: [] };
+  const remaining = state.tabs.filter((t) => t.id === keepInnerTabId || Boolean(t.pinned));
+  const closedTabs = state.tabs.filter((t) => t.id !== keepInnerTabId && !t.pinned);
+  const closedTabIds = closedTabs.map((t) => t.id);
   return {
     nextState: {
-      tabs: [keep],
+      tabs: remaining.length > 0 ? remaining : [keep],
       activeTabId: keep.id,
     },
     closedTabIds,
+    closedTabs,
   };
+}
+
+export function closeInnerBrowserTabsToRight(
+  state: InnerBrowserPaneState,
+  pivotInnerTabId: string
+): { nextState: InnerBrowserPaneState; closedTabIds: string[]; closedTabs: InnerBrowserTab[] } {
+  const idx = state.tabs.findIndex((t) => t.id === pivotInnerTabId);
+  if (idx < 0 || idx === state.tabs.length - 1) {
+    return { nextState: state, closedTabIds: [], closedTabs: [] };
+  }
+  const closedTabs: InnerBrowserTab[] = [];
+  const remaining: InnerBrowserTab[] = [];
+  state.tabs.forEach((t, i) => {
+    if (i > idx && !t.pinned) {
+      closedTabs.push(t);
+    } else {
+      remaining.push(t);
+    }
+  });
+  const closedIdSet = new Set(closedTabs.map((t) => t.id));
+  const nextActiveId = closedIdSet.has(state.activeTabId) ? pivotInnerTabId : state.activeTabId;
+  return {
+    nextState: {
+      tabs: remaining,
+      activeTabId: nextActiveId,
+    },
+    closedTabIds: closedTabs.map((t) => t.id),
+    closedTabs,
+  };
+}
+
+export function togglePinInnerBrowserTab(
+  state: InnerBrowserPaneState,
+  innerTabId: string
+): InnerBrowserPaneState {
+  if (!state.tabs.some((t) => t.id === innerTabId)) return state;
+  const toggled = state.tabs.map((t) =>
+    t.id === innerTabId ? { ...t, pinned: !t.pinned } : t
+  );
+  const pinned = toggled.filter((t) => t.pinned);
+  const unpinned = toggled.filter((t) => !t.pinned);
+  return {
+    ...state,
+    tabs: [...pinned, ...unpinned],
+  };
+}
+
+export function pushRecentlyClosedBrowserTabs(
+  existing: ClosedBrowserTabRecord[],
+  closedTabs: InnerBrowserTab[],
+  maxItems = 15
+): ClosedBrowserTabRecord[] {
+  const now = Date.now();
+  const additions: ClosedBrowserTabRecord[] = closedTabs
+    .filter((t) => !isBrowserHomeUrl(t.url) && isSafeHttpUrl(t.url))
+    .map((t, idx) => ({
+      id: `closed-${now}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+      title: formatBrowserTabTitle(t.title, t.url),
+      url: t.url,
+      desktopMode: t.desktopMode,
+      zoom: t.zoom,
+      closedAt: now + idx,
+    }));
+  if (additions.length === 0) return existing;
+  return [...additions.reverse(), ...existing].slice(0, maxItems);
+}
+
+export function popRecentlyClosedBrowserTab(
+  existing: ClosedBrowserTabRecord[]
+): { restored: ClosedBrowserTabRecord | null; remaining: ClosedBrowserTabRecord[] } {
+  if (existing.length === 0) return { restored: null, remaining: existing };
+  const [restored, ...remaining] = existing;
+  return { restored, remaining };
+}
+
+export function buildOmniboxSuggestions(
+  rawQuery: string,
+  sources: {
+    bookmarks: BrowserBookmark[];
+    history: BrowserHistoryEntry[];
+    openTabs: InnerBrowserTab[];
+    activeInnerTabId?: string;
+    quickSites?: BrowserQuickSite[];
+    limit?: number;
+  }
+): OmniboxSuggestionItem[] {
+  const q = (rawQuery || '').trim().toLowerCase();
+  const limit = sources.limit ?? 7;
+  if (!q || q.length < 1) return [];
+
+  const seenUrls = new Set<string>();
+  const scored: Array<{ score: number; item: OmniboxSuggestionItem }> = [];
+
+  const scoreMatch = (title: string, url: string, baseBoost: number): number => {
+    const t = title.toLowerCase();
+    const u = url.toLowerCase();
+    const cleanHost = u.replace(/^https?:\/\/(www\.)?/, '');
+    if (cleanHost.startsWith(q)) return baseBoost + 90;
+    if (t.startsWith(q)) return baseBoost + 75;
+    if (cleanHost.includes(q)) return baseBoost + 50;
+    if (t.includes(q)) return baseBoost + 40;
+    if (u.includes(q)) return baseBoost + 25;
+    return -1;
+  };
+
+  for (const tab of sources.openTabs) {
+    if (tab.id === sources.activeInnerTabId || isBrowserHomeUrl(tab.url)) continue;
+    const score = scoreMatch(tab.title || '', tab.url, 40);
+    if (score >= 0) {
+      const key = `tab:${tab.id}`;
+      seenUrls.add(tab.url.replace(/\/+$/, '').toLowerCase());
+      scored.push({
+        score,
+        item: {
+          id: key,
+          kind: 'open-tab',
+          title: formatBrowserTabTitle(tab.title, tab.url),
+          url: tab.url,
+          subtitle: 'Switch to open tab',
+          innerTabId: tab.id,
+        },
+      });
+    }
+  }
+
+  for (const bm of sources.bookmarks) {
+    const norm = bm.url.replace(/\/+$/, '').toLowerCase();
+    if (seenUrls.has(norm)) continue;
+    const score = scoreMatch(bm.title || '', bm.url, 30);
+    if (score >= 0) {
+      seenUrls.add(norm);
+      scored.push({
+        score,
+        item: {
+          id: `bm:${bm.id}`,
+          kind: 'bookmark',
+          title: bm.title || formatBrowserTabTitle('', bm.url),
+          url: bm.url,
+          subtitle: bm.url.replace(/^https?:\/\/(www\.)?/, '').slice(0, 60),
+        },
+      });
+    }
+  }
+
+  for (const h of sources.history) {
+    const norm = h.url.replace(/\/+$/, '').toLowerCase();
+    if (seenUrls.has(norm)) continue;
+    const score = scoreMatch(h.title || '', h.url, 15);
+    if (score >= 0) {
+      seenUrls.add(norm);
+      scored.push({
+        score,
+        item: {
+          id: `hist:${h.id}`,
+          kind: 'history',
+          title: h.title || formatBrowserTabTitle('', h.url),
+          url: h.url,
+          subtitle: h.url.replace(/^https?:\/\/(www\.)?/, '').slice(0, 60),
+        },
+      });
+    }
+  }
+
+  for (const qs of sources.quickSites || BROWSER_QUICK_SITES) {
+    const norm = qs.url.replace(/\/+$/, '').toLowerCase();
+    if (seenUrls.has(norm)) continue;
+    const score = scoreMatch(qs.title || '', qs.url, 10);
+    if (score >= 0) {
+      seenUrls.add(norm);
+      scored.push({
+        score,
+        item: {
+          id: `qs:${qs.id}`,
+          kind: 'quick-site',
+          title: qs.title,
+          url: qs.url,
+          subtitle: qs.url.replace(/^https?:\/\/(www\.)?/, ''),
+        },
+      });
+    }
+  }
+
+  scored.sort((a, b) => b.score - a.score);
+  return scored.slice(0, limit).map((s) => s.item);
 }
 
 export function extractInnerBrowserTab(
@@ -1716,6 +1924,524 @@ export function subscribeInnerBrowserActivity(listener: () => void): () => void 
   return () => {
     innerBrowserActivityListeners.delete(listener);
   };
+}
+
+// ============================================================================
+// Feature 1: Instant Tab Switcher & Command Search Engine
+// ============================================================================
+
+export type BrowserCommandItemKind =
+  | 'open-tab'
+  | 'closed-tab'
+  | 'tab-group'
+  | 'bookmark'
+  | 'history';
+
+export interface BrowserCommandItem {
+  id: string;
+  kind: BrowserCommandItemKind;
+  title: string;
+  subtitle: string;
+  url?: string;
+  tabId?: string;
+  groupId?: string;
+  closedIndex?: number;
+  isActive?: boolean;
+  isPinned?: boolean;
+  isLocked?: boolean;
+  isSleeping?: boolean;
+  tabCount?: number;
+}
+
+export interface BuildBrowserCommandItemsInput {
+  query: string;
+  tabs: InnerBrowserTab[];
+  activeTabId: string;
+  sleepingTabIds?: Set<string>;
+  recentlyClosedTabs?: Array<{ title: string; url: string; closedAt?: number }>;
+  tabGroups?: BrowserTabGroup[];
+  bookmarks?: BrowserBookmark[];
+  history?: BrowserHistoryEntry[];
+  limit?: number;
+}
+
+function scoreCommandMatch(query: string, title: string, subtitle: string): number {
+  if (!query) return 1;
+  const q = query.toLowerCase();
+  const t = title.toLowerCase();
+  const s = subtitle.toLowerCase();
+  if (t === q) return 100;
+  if (t.startsWith(q)) return 80;
+  if (s.startsWith(q)) return 65;
+  if (t.includes(q)) return 50;
+  if (s.includes(q)) return 35;
+  const tokens = q.split(/\s+/).filter(Boolean);
+  if (tokens.length > 1 && tokens.every((tok) => t.includes(tok) || s.includes(tok))) {
+    return 25;
+  }
+  return 0;
+}
+
+export function buildBrowserCommandItems(
+  input: BuildBrowserCommandItemsInput
+): BrowserCommandItem[] {
+  const q = (input.query || '').trim();
+  const limit = Math.max(6, input.limit ?? 24);
+  const sleeping = input.sleepingTabIds ?? new Set<string>();
+  const scored: Array<{ item: BrowserCommandItem; rank: number; order: number }> = [];
+  let seq = 0;
+
+  const seenUrls = new Set<string>();
+
+  for (const tab of input.tabs) {
+    const isHome = isBrowserHomeUrl(tab.url);
+    const title = tab.title || (isHome ? 'Start Page' : formatBrowserTabTitle('', tab.url));
+    const subtitle = isHome ? 'Start Page' : formatBrowserTabTitle('', tab.url);
+    const match = scoreCommandMatch(q, title, `${subtitle} ${tab.url}`);
+    if (match <= 0) continue;
+    if (!isHome && tab.url) seenUrls.add(tab.url.replace(/\/+$/, '').toLowerCase());
+    const baseBonus = tab.id === input.activeTabId ? 24 : tab.pinned ? 20 : 18;
+    scored.push({
+      item: {
+        id: `cmd-open-${tab.id}`,
+        kind: 'open-tab',
+        title,
+        subtitle,
+        url: tab.url,
+        tabId: tab.id,
+        isActive: tab.id === input.activeTabId,
+        isPinned: Boolean(tab.pinned),
+        isLocked: Boolean(tab.locked),
+        isSleeping: sleeping.has(tab.id),
+      },
+      rank: match + baseBonus,
+      order: seq++,
+    });
+  }
+
+  for (let i = 0; i < (input.recentlyClosedTabs || []).length; i++) {
+    const closed = input.recentlyClosedTabs![i];
+    if (!closed || isBrowserHomeUrl(closed.url)) continue;
+    const title = closed.title || formatBrowserTabTitle('', closed.url);
+    const subtitle = formatBrowserTabTitle('', closed.url);
+    const match = scoreCommandMatch(q, title, `${subtitle} ${closed.url}`);
+    if (match <= 0) continue;
+    scored.push({
+      item: {
+        id: `cmd-closed-${i}-${closed.url}`,
+        kind: 'closed-tab',
+        title,
+        subtitle,
+        url: closed.url,
+        closedIndex: i,
+      },
+      rank: match + 12,
+      order: seq++,
+    });
+  }
+
+  for (const grp of input.tabGroups || []) {
+    const title = grp.name;
+    const subtitle = `${grp.tabs.length} saved tab${grp.tabs.length === 1 ? '' : 's'}`;
+    const tabHints = grp.tabs.map((t) => `${t.title} ${t.url}`).join(' ');
+    const match = scoreCommandMatch(q, title, `${subtitle} ${tabHints}`);
+    if (match <= 0) continue;
+    scored.push({
+      item: {
+        id: `cmd-group-${grp.id}`,
+        kind: 'tab-group',
+        title,
+        subtitle,
+        groupId: grp.id,
+        tabCount: grp.tabs.length,
+      },
+      rank: match + 10,
+      order: seq++,
+    });
+  }
+
+  for (const bm of input.bookmarks || []) {
+    if (!bm.url || isBrowserHomeUrl(bm.url)) continue;
+    const title = bm.title || formatBrowserTabTitle('', bm.url);
+    const subtitle = formatBrowserTabTitle('', bm.url);
+    const match = scoreCommandMatch(q, title, `${subtitle} ${bm.url}`);
+    if (match <= 0) continue;
+    const norm = bm.url.replace(/\/+$/, '').toLowerCase();
+    seenUrls.add(norm);
+    scored.push({
+      item: {
+        id: `cmd-bm-${bm.id}`,
+        kind: 'bookmark',
+        title,
+        subtitle,
+        url: bm.url,
+      },
+      rank: match + 6,
+      order: seq++,
+    });
+  }
+
+  if (q.length > 0) {
+    for (const h of input.history || []) {
+      if (!h.url || isBrowserHomeUrl(h.url)) continue;
+      const norm = h.url.replace(/\/+$/, '').toLowerCase();
+      if (seenUrls.has(norm)) continue;
+      const title = h.title || formatBrowserTabTitle('', h.url);
+      const subtitle = formatBrowserTabTitle('', h.url);
+      const match = scoreCommandMatch(q, title, `${subtitle} ${h.url}`);
+      if (match <= 0) continue;
+      seenUrls.add(norm);
+      scored.push({
+        item: {
+          id: `cmd-hist-${h.id}`,
+          kind: 'history',
+          title,
+          subtitle,
+          url: h.url,
+        },
+        rank: match + 2,
+        order: seq++,
+      });
+    }
+  }
+
+  scored.sort((a, b) => (b.rank !== a.rank ? b.rank - a.rank : a.order - b.order));
+  return scored.slice(0, limit).map((entry) => entry.item);
+}
+
+// ============================================================================
+// Feature 2: Per-Site Research Clips & Study Notes Vault
+// ============================================================================
+
+export type BrowserClipTag = 'key-point' | 'definition' | 'formula' | 'question';
+
+export interface BrowserResearchClip {
+  id: string;
+  url: string;
+  urlKey: string;
+  pageTitle: string;
+  host: string;
+  content: string;
+  tag: BrowserClipTag;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export const BROWSER_CLIPS_STORAGE_KEY = 'beliver_canvas_browser_clips_v1';
+export const BROWSER_CLIPS_CHANGED_EVENT = 'beliver-browser-clips-changed';
+const MAX_BROWSER_RESEARCH_CLIPS = 250;
+
+export function normalizeClipUrlKey(rawUrl: string): string {
+  const trimmed = (rawUrl || '').trim();
+  if (!trimmed || isBrowserHomeUrl(trimmed) || !isSafeHttpUrl(trimmed)) return '';
+  try {
+    const u = new URL(trimmed);
+    const host = u.hostname.toLowerCase().replace(/^www\./, '');
+    const pathname = u.pathname.replace(/\/+$/, '') || '/';
+    const search = u.search || '';
+    return `${u.protocol}//${host}${pathname}${search}`;
+  } catch {
+    return trimmed.replace(/#.*$/, '').replace(/\/+$/, '').toLowerCase();
+  }
+}
+
+export function readBrowserResearchClips(): BrowserResearchClip[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = window.localStorage.getItem(BROWSER_CLIPS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter(
+        (item): item is BrowserResearchClip =>
+          Boolean(item) &&
+          typeof item.id === 'string' &&
+          typeof item.url === 'string' &&
+          typeof item.content === 'string' &&
+          isSafeHttpUrl(item.url)
+      )
+      .slice(0, MAX_BROWSER_RESEARCH_CLIPS);
+  } catch {
+    return [];
+  }
+}
+
+export function writeBrowserResearchClips(clips: BrowserResearchClip[]): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(
+      BROWSER_CLIPS_STORAGE_KEY,
+      JSON.stringify(clips.slice(0, MAX_BROWSER_RESEARCH_CLIPS))
+    );
+    window.dispatchEvent(new CustomEvent(BROWSER_CLIPS_CHANGED_EVENT));
+  } catch {
+    // ignore storage quota failures
+  }
+}
+
+export function addBrowserResearchClip(
+  existing: BrowserResearchClip[],
+  input: {
+    url: string;
+    pageTitle?: string;
+    content: string;
+    tag?: BrowserClipTag;
+  }
+): { clips: BrowserResearchClip[]; added: BrowserResearchClip | null } {
+  const urlKey = normalizeClipUrlKey(input.url);
+  const content = (input.content || '').trim();
+  if (!urlKey || !content) return { clips: existing, added: null };
+
+  const now = Date.now();
+  const host = formatBrowserTabTitle('', input.url);
+  const tag: BrowserClipTag =
+    input.tag && ['key-point', 'definition', 'formula', 'question'].includes(input.tag)
+      ? input.tag
+      : 'key-point';
+  const added: BrowserResearchClip = {
+    id: `bclip-${now}-${Math.random().toString(36).slice(2, 6)}`,
+    url: input.url.trim(),
+    urlKey,
+    pageTitle: (input.pageTitle || '').trim() || host,
+    host,
+    content: content.slice(0, 2000),
+    tag,
+    createdAt: now,
+    updatedAt: now,
+  };
+  return {
+    clips: [added, ...existing].slice(0, MAX_BROWSER_RESEARCH_CLIPS),
+    added,
+  };
+}
+
+export function updateBrowserResearchClip(
+  existing: BrowserResearchClip[],
+  clipId: string,
+  patch: { content?: string; tag?: BrowserClipTag }
+): { clips: BrowserResearchClip[]; updated: boolean } {
+  let updated = false;
+  const next = existing.map((clip) => {
+    if (clip.id !== clipId) return clip;
+    const nextContent =
+      patch.content !== undefined ? patch.content.trim().slice(0, 2000) : clip.content;
+    if (!nextContent) return clip;
+    const nextTag =
+      patch.tag && ['key-point', 'definition', 'formula', 'question'].includes(patch.tag)
+        ? patch.tag
+        : clip.tag;
+    updated = true;
+    return {
+      ...clip,
+      content: nextContent,
+      tag: nextTag,
+      updatedAt: Date.now(),
+    };
+  });
+  return { clips: next, updated };
+}
+
+export function deleteBrowserResearchClip(
+  existing: BrowserResearchClip[],
+  clipId: string
+): BrowserResearchClip[] {
+  return existing.filter((clip) => clip.id !== clipId);
+}
+
+export function getResearchClipsForUrl(
+  clips: BrowserResearchClip[],
+  url: string
+): BrowserResearchClip[] {
+  const key = normalizeClipUrlKey(url);
+  if (!key) return [];
+  return clips.filter((clip) => clip.urlKey === key);
+}
+
+function escapeHtmlText(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+const CLIP_TAG_LABELS: Record<BrowserClipTag, string> = {
+  'key-point': 'Key Point',
+  definition: 'Definition',
+  formula: 'Formula',
+  question: 'Question',
+};
+
+export function formatClipsForStudyNoteHtml(
+  clips: BrowserResearchClip[],
+  sourceTitle: string,
+  sourceUrl: string
+): string {
+  if (clips.length === 0) return '';
+  const safeTitle = escapeHtmlText(sourceTitle || formatBrowserTabTitle('', sourceUrl));
+  const safeUrl = isSafeHttpUrl(sourceUrl) ? escapeHtmlText(sourceUrl) : '';
+  const itemsHtml = clips
+    .map((clip) => {
+      const label = CLIP_TAG_LABELS[clip.tag] || 'Key Point';
+      const body = escapeHtmlText(clip.content).replace(/\n/g, '<br/>');
+      return `<li><strong>[${label}]</strong> ${body}</li>`;
+    })
+    .join('');
+  const linkHtml = safeUrl
+    ? `<p><a href="${safeUrl}" target="_blank" rel="noopener noreferrer">${safeUrl}</a></p>`
+    : '';
+  return `<blockquote><p><strong>Web Research Clips — ${safeTitle}</strong></p><ul>${itemsHtml}</ul>${linkHtml}</blockquote><p></p>`;
+}
+
+export function formatClipsForPlainText(
+  clips: BrowserResearchClip[],
+  sourceTitle: string,
+  sourceUrl: string
+): string {
+  if (clips.length === 0) return '';
+  const lines = [
+    `Web Research Clips — ${sourceTitle || formatBrowserTabTitle('', sourceUrl)}`,
+    `Source: ${sourceUrl}`,
+    '',
+    ...clips.map((c) => `- [${CLIP_TAG_LABELS[c.tag] || 'Key Point'}] ${c.content}`),
+  ];
+  return lines.join('\n');
+}
+
+// ============================================================================
+// Feature 3: Per-Site Reading Comfort & Remembered Zoom Engine
+// ============================================================================
+
+export type BrowserReadingComfortMode = 'original' | 'warm' | 'night' | 'contrast';
+
+export interface BrowserSiteAppearancePref {
+  host: string;
+  comfort: BrowserReadingComfortMode;
+  zoomPct: number;
+  updatedAt: number;
+}
+
+export const BROWSER_SITE_PREFS_STORAGE_KEY = 'beliver_canvas_browser_site_prefs_v1';
+export const BROWSER_SITE_PREFS_CHANGED_EVENT = 'beliver-browser-site-prefs-changed';
+const MAX_BROWSER_SITE_PREFS = 160;
+
+export function normalizeSitePrefHost(rawUrl: string): string | null {
+  const trimmed = (rawUrl || '').trim();
+  if (!trimmed || isBrowserHomeUrl(trimmed) || !isSafeHttpUrl(trimmed)) return null;
+  try {
+    const u = new URL(trimmed);
+    const host = u.hostname.toLowerCase().replace(/^www\./, '');
+    return host || null;
+  } catch {
+    return null;
+  }
+}
+
+export function clampBrowserZoomPct(zoomPct: number): number {
+  if (!Number.isFinite(zoomPct)) return 100;
+  return Math.min(200, Math.max(60, Math.round(zoomPct)));
+}
+
+export function readBrowserSitePrefs(): Record<string, BrowserSiteAppearancePref> {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = window.localStorage.getItem(BROWSER_SITE_PREFS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const clean: Record<string, BrowserSiteAppearancePref> = {};
+    for (const [key, val] of Object.entries(parsed)) {
+      if (!val || typeof val !== 'object') continue;
+      const entry = val as Partial<BrowserSiteAppearancePref>;
+      const comfort: BrowserReadingComfortMode =
+        entry.comfort && ['original', 'warm', 'night', 'contrast'].includes(entry.comfort)
+          ? entry.comfort
+          : 'original';
+      const zoomPct = clampBrowserZoomPct(entry.zoomPct ?? 100);
+      if (comfort === 'original' && zoomPct === 100) continue;
+      clean[key.toLowerCase()] = {
+        host: key.toLowerCase(),
+        comfort,
+        zoomPct,
+        updatedAt: typeof entry.updatedAt === 'number' ? entry.updatedAt : Date.now(),
+      };
+    }
+    return clean;
+  } catch {
+    return {};
+  }
+}
+
+export function writeBrowserSitePrefs(prefs: Record<string, BrowserSiteAppearancePref>): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const entries = Object.values(prefs)
+      .sort((a, b) => b.updatedAt - a.updatedAt)
+      .slice(0, MAX_BROWSER_SITE_PREFS);
+    const trimmed: Record<string, BrowserSiteAppearancePref> = {};
+    for (const entry of entries) {
+      trimmed[entry.host] = entry;
+    }
+    window.localStorage.setItem(BROWSER_SITE_PREFS_STORAGE_KEY, JSON.stringify(trimmed));
+    window.dispatchEvent(new CustomEvent(BROWSER_SITE_PREFS_CHANGED_EVENT));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export function getBrowserSitePref(
+  prefs: Record<string, BrowserSiteAppearancePref>,
+  rawUrl: string
+): BrowserSiteAppearancePref | null {
+  const host = normalizeSitePrefHost(rawUrl);
+  if (!host) return null;
+  return prefs[host] || null;
+}
+
+export function upsertBrowserSitePref(
+  existing: Record<string, BrowserSiteAppearancePref>,
+  rawUrl: string,
+  patch: { comfort?: BrowserReadingComfortMode; zoomPct?: number }
+): Record<string, BrowserSiteAppearancePref> {
+  const host = normalizeSitePrefHost(rawUrl);
+  if (!host) return existing;
+  const prev = existing[host];
+  const comfort =
+    patch.comfort !== undefined ? patch.comfort : prev?.comfort ?? 'original';
+  const zoomPct =
+    patch.zoomPct !== undefined
+      ? clampBrowserZoomPct(patch.zoomPct)
+      : prev?.zoomPct ?? 100;
+
+  if (comfort === 'original' && zoomPct === 100) {
+    if (!prev) return existing;
+    const copy = { ...existing };
+    delete copy[host];
+    return copy;
+  }
+
+  return {
+    ...existing,
+    [host]: {
+      host,
+      comfort,
+      zoomPct,
+      updatedAt: Date.now(),
+    },
+  };
+}
+
+export function resetBrowserSitePref(
+  existing: Record<string, BrowserSiteAppearancePref>,
+  rawUrl: string
+): Record<string, BrowserSiteAppearancePref> {
+  const host = normalizeSitePrefHost(rawUrl);
+  if (!host || !existing[host]) return existing;
+  const copy = { ...existing };
+  delete copy[host];
+  return copy;
 }
 
 

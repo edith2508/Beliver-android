@@ -109,13 +109,14 @@ export function findExistingResourceMatch(
   resources: StudyResource[],
   candidate: { url?: string; linkedEntityId?: string; title?: string }
 ): StudyResource | null {
+  const activeResources = resources.filter((r) => !r.trashed);
   const candidateUrlKey = normalizeResourceUrlKey(candidate.url);
   if (candidateUrlKey) {
-    const matchByUrl = resources.find((r) => normalizeResourceUrlKey(r.url) === candidateUrlKey);
+    const matchByUrl = activeResources.find((r) => normalizeResourceUrlKey(r.url) === candidateUrlKey);
     if (matchByUrl) return matchByUrl;
   }
   if (candidate.linkedEntityId) {
-    const matchByEntity = resources.find((r) => r.linkedEntityId === candidate.linkedEntityId);
+    const matchByEntity = activeResources.find((r) => r.linkedEntityId === candidate.linkedEntityId);
     if (matchByEntity) return matchByEntity;
   }
   return null;
@@ -152,10 +153,14 @@ export function buildCrossResourceRelationships(params: {
     byId.set(ownerId, list);
   };
 
-  const resMap = new Map(resources.map((r) => [r.id, r]));
+  const activeResources = resources.filter((r) => !r.trashed);
+  const activeFlashcards = flashcards.filter((f) => !f.trashed);
+  const activeMcqs = mcqs.filter((m) => !m.trashed);
+
+  const resMap = new Map(activeResources.map((r) => [r.id, r]));
   const noteMap = new Map(notes.filter((n) => !n.trashed).map((n) => [n.id, n]));
-  const fcMap = new Map(flashcards.map((f) => [f.id, f]));
-  const mcqMap = new Map(mcqs.map((m) => [m.id, m]));
+  const fcMap = new Map(activeFlashcards.map((f) => [f.id, f]));
+  const mcqMap = new Map(activeMcqs.map((m) => [m.id, m]));
 
   // 1. Explicit Material Links (bidirectional)
   for (const link of materialLinks) {
@@ -211,7 +216,7 @@ export function buildCrossResourceRelationships(params: {
     for (const src of note.sources) {
       const targetRes =
         (src.entityId ? resMap.get(src.entityId) : undefined) ||
-        (src.url ? resources.find((r) => normalizeResourceUrlKey(r.url) === normalizeResourceUrlKey(src.url)) : undefined);
+        (src.url ? activeResources.find((r) => normalizeResourceUrlKey(r.url) === normalizeResourceUrlKey(src.url)) : undefined);
       if (targetRes) {
         addRel(note.id, {
           id: targetRes.id,
@@ -235,7 +240,7 @@ export function buildCrossResourceRelationships(params: {
 
   // 3. Shared Topic cluster (connect PDF/Video/Note/Flashcard/MCQ within same topic)
   const topicBuckets = new Map<string, RelatedResourceRef[]>();
-  for (const r of resources) {
+  for (const r of activeResources) {
     if (!r.topicId) continue;
     const arr = topicBuckets.get(r.topicId) || [];
     arr.push({
@@ -259,7 +264,7 @@ export function buildCrossResourceRelationships(params: {
     });
     topicBuckets.set(n.topicId, arr);
   }
-  for (const f of flashcards) {
+  for (const f of activeFlashcards) {
     if (!f.topicId) continue;
     const arr = topicBuckets.get(f.topicId) || [];
     if (!arr.some((x) => x.id === f.id)) {
@@ -273,7 +278,7 @@ export function buildCrossResourceRelationships(params: {
       topicBuckets.set(f.topicId, arr);
     }
   }
-  for (const m of mcqs) {
+  for (const m of activeMcqs) {
     if (!m.topicId) continue;
     const arr = topicBuckets.get(m.topicId) || [];
     if (!arr.some((x) => x.id === m.id)) {
@@ -293,7 +298,7 @@ export function buildCrossResourceRelationships(params: {
       for (const b of items) {
         if (a.id !== b.id) {
           addRel(a.id, b);
-          const linkedRes = resMap.get(a.id) || resources.find((r) => r.linkedEntityId === a.id);
+          const linkedRes = resMap.get(a.id) || activeResources.find((r) => r.linkedEntityId === a.id);
           if (linkedRes) addRel(linkedRes.id, b);
           if (fcMap.has(a.id) || mcqMap.has(a.id)) addRel(a.id, b);
         }

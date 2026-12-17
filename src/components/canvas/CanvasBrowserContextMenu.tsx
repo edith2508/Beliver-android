@@ -94,7 +94,7 @@ export function CanvasBrowserContextMenu({
     <div
       data-testid={`browser-context-menu-backdrop-${tabId}`}
       onClick={onClose}
-      className="fixed inset-0 z-[230] bg-slate-950/45 backdrop-blur-[2px] flex items-end sm:items-center justify-center p-3 animate-in fade-in duration-150"
+      className="fixed inset-0 z-[250] bg-slate-950/45 backdrop-blur-[2px] flex items-end sm:items-center justify-center p-3 animate-in fade-in duration-150"
     >
       <div
         role="menu"

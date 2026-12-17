@@ -1653,9 +1653,12 @@ export function gatherAllStudioWindowsPure(prev: CanvasWorkspaceState): CanvasWo
 }
 
 /**
- * Assigns coordinated root stacking z-indices (`40..54` unpinned, `56..68` pinnedOnTop)
- * and `windowZ + 1` to embedded YouTube overlays so pinned floating windows always sit
- * cleanly above unpinned floats while keeping embedded players layered per window.
+ * Assigns coordinated root stacking z-indices with an isolated 5-slot band per floating window:
+ *   windowZ     = base + idx * 5   (floating window frame & titlebar)
+ *   slotZ       = windowZ + 1      (embedded PersistentWebDriveLayer / PersistentYouTubeLayer slot)
+ *   overlayZ    = windowZ + 2      (Drive viewer gesture / markup / HUD portal)
+ *   headroom    = windowZ + 3..4   (in-window transient overlays)
+ * Pinned floating windows always sit cleanly above unpinned floats with zero cross-window bleed.
  */
 export function computeFloatingLayerZOrder(
   floatingWindows: CanvasFloatingWindow[] | undefined
@@ -1669,16 +1672,17 @@ export function computeFloatingLayerZOrder(
 
   const windowZMap: Record<string, number> = {};
   const slotZMap: Record<string, number> = {};
+  const STRIDE = 5;
 
   unpinned.forEach((fw, idx) => {
-    const wz = Math.min(52, 40 + idx * 2);
+    const wz = 40 + idx * STRIDE;
     windowZMap[fw.tabId] = wz;
     slotZMap[fw.tabId] = wz + 1;
   });
 
-  const pinnedBase = Math.max(54, 40 + unpinned.length * 2 + 2);
+  const pinnedBase = Math.max(85, 40 + unpinned.length * STRIDE + STRIDE);
   pinned.forEach((fw, idx) => {
-    const wz = Math.min(68, pinnedBase + idx * 2);
+    const wz = pinnedBase + idx * STRIDE;
     windowZMap[fw.tabId] = wz;
     slotZMap[fw.tabId] = wz + 1;
   });

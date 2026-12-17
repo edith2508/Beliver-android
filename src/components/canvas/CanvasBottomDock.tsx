@@ -279,9 +279,11 @@ export function CanvasBottomDock({
   }, [
     contextTab,
     dismissDockedCanvasTabToIdle,
+    lockedTabSet,
     moveTabBetweenSplitAndFloat,
     settings.dockPinned,
     swapDockedCanvasTabToStage,
+    toggleCanvasTabLock,
   ]);
 
   const isHoverExpanded =
@@ -330,7 +332,7 @@ export function CanvasBottomDock({
       data-dock-expanded={isExpanded ? 'true' : 'false'}
       onMouseEnter={handleMouseEnterZone}
       onMouseLeave={handleMouseLeaveZone}
-      className="pointer-events-none absolute inset-x-0 bottom-0 z-[110] flex flex-col items-center justify-end px-2 pb-1.5 sm:pb-2.5"
+      className="pointer-events-none absolute inset-x-0 bottom-0 z-[180] flex flex-col items-center justify-end px-2 pb-1.5 sm:pb-2.5"
     >
       {/* Tucked Centered Upper Arrow Hovering Button (replaces text "Dock" pill) */}
       {!isExpanded && (

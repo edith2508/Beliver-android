@@ -55,8 +55,9 @@ export function collectUnifiedAnnotations(params: {
   canvasWorkspace?: Pick<CanvasWorkspaceState, 'tabs' | 'materialLinks'>;
 }): UnifiedAnnotation[] {
   const { resources, notes, canvasWorkspace } = params;
+  const activeResources = resources.filter((r) => !r.trashed);
   const items: UnifiedAnnotation[] = [];
-  const resMap = new Map(resources.map((r) => [r.id, r]));
+  const resMap = new Map(activeResources.map((r) => [r.id, r]));
 
   // Build quick lookup of resourceId -> related noteId from note.sources & materialLinks
   const resourceToNoteMap = new Map<string, string>();
@@ -81,7 +82,7 @@ export function collectUnifiedAnnotations(params: {
   }
 
   // 1. Document / PDF / Image Annotations & Bookmarks
-  for (const res of resources) {
+  for (const res of activeResources) {
     const anns = res.annotations || [];
     if (anns.length === 0) continue;
     const sourceKind = mapResourceKindToSourceKind(res.kind);
@@ -120,7 +121,7 @@ export function collectUnifiedAnnotations(params: {
       const linkedRes =
         (src.entityId ? resMap.get(src.entityId) : undefined) ||
         (src.url
-          ? resources.find((r) => normalizeResourceUrlKey(r.url) === normalizeResourceUrlKey(src.url))
+          ? activeResources.find((r) => normalizeResourceUrlKey(r.url) === normalizeResourceUrlKey(src.url))
           : undefined);
       const sourceKind: UnifiedAnnotationSourceKind = linkedRes
         ? mapResourceKindToSourceKind(linkedRes.kind)
@@ -156,7 +157,7 @@ export function collectUnifiedAnnotations(params: {
     const linkedRes =
       resMap.get(tab.entityId) ||
       (tab.url
-        ? resources.find((r) => normalizeResourceUrlKey(r.url) === normalizeResourceUrlKey(tab.url))
+        ? activeResources.find((r) => normalizeResourceUrlKey(r.url) === normalizeResourceUrlKey(tab.url))
         : undefined);
     const inferredNoteId = linkedRes ? resourceToNoteMap.get(linkedRes.id) : undefined;
 
@@ -202,7 +203,7 @@ export function filterUnifiedAnnotationsForNote(params: {
   }
   if (note.topicId) {
     for (const r of resources) {
-      if (r.topicId && r.topicId === note.topicId) linkedResIds.add(r.id);
+      if (!r.trashed && r.topicId && r.topicId === note.topicId) linkedResIds.add(r.id);
     }
   }
 

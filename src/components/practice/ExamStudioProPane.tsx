@@ -576,6 +576,9 @@ export function ExamStudioProPane() {
               }}
               className="w-full px-2.5 py-2 rounded-lg border border-[var(--theme-border)] bg-[var(--theme-bg-elevated)] text-xs font-medium cursor-pointer"
             >
+              {(subjects.length === 0 || !subjectId) && (
+                <option value="">General / All Topics</option>
+              )}
               {subjects.map((s) => (
                 <option key={s.id} value={s.id}>
                   {s.code} — {s.name}
